@@ -1280,7 +1280,7 @@ fn stroke_rounded_aa_mesh_at(
             (Pos2::new(ri, b - bev), egui::vec2(1.0, 0.0)),
             (Pos2::new(ri - bev, b), egui::vec2(0.0, 1.0)),
             (Pos2::new(l + bev, b), egui::vec2(0.0, 1.0)),
-            (Pos2::new(l, b - bev), egui::vec2(-d, d)),
+            (Pos2::new(l, b - bev), egui::vec2(-1.0, 0.0)),
         ]
     } else {
         rounded_path_4(mid_rect, mid_r)

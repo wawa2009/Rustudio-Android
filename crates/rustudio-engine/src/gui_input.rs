@@ -1053,8 +1053,8 @@ impl Gui {
                         let si = enum_u32(d.prop(g, "ScreenInsets"));
                         let eff_safe = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
                         let clip_safe = inp.playing
-                            && boolp(d, g, "ClipToDeviceSafeArea", true)
-                            && matches!(si, Some(1) | Some(2) | None);
+                            && matches!(si, Some(1))
+                            && boolp(d, g, "ClipToDeviceSafeArea", true);
                         let ignore = !inp.playing || matches!(si, Some(0) | Some(1));
                         let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
                         let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, eff_safe, inp.playing);
@@ -1106,13 +1106,12 @@ impl Gui {
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
-                            let eff_safe = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
-                            let clip_safe = inp.playing
-                                && boolp(d, g, "ClipToDeviceSafeArea", true)
-                                && matches!(si, Some(1) | Some(2) | None);
+                            // CoreGui manages its own safe-area padding and relies on full-viewport
+                            // scrims (e.g., SettingsShield) painting edge-to-edge behind cutouts.
+                            let clip_safe = false;
                             let ignore = !inp.playing || matches!(si, Some(0) | Some(1));
                             let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, eff_safe, inp.playing);
+                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, [0.0; 4], inp.playing);
                             roots.push(Root {
                                 on_top: true,
                                 light: 1.0,
@@ -1606,17 +1605,7 @@ impl Gui {
                     // A UIScale under the GUI itself scales offsets and text, not
                     // the canvas (Studio: RoundResultsGui at 1.5 keeps its
                     // full-screen Background, labels 1.5x, still centred).
-                    let mut root_scale = root_ui_scale(d, g);
-                    // In docked Play mode on landscape phones, CoreGui.RobloxGui's desktop SettingsHub
-                    // (~600pt tall) overflows short viewports (~400pt). Scale offsets/text proportionally
-                    // while keeping scale-based backdrops full-viewport.
-                    if w.input.playing
-                        && canvas[1] > 1.0
-                        && canvas[1] < 560.0
-                        && d.dom.get_by_ref(g).is_some_and(|i| i.name == "RobloxGui")
-                    {
-                        root_scale *= (canvas[1] / 600.0).clamp(0.62, 1.0);
-                    }
+                    let root_scale = root_ui_scale(d, g);
                     w.children(
                         g,
                         padded(d, g, canvas_rect, root_scale),

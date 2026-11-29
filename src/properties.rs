@@ -93,6 +93,7 @@ pub struct PropertiesState {
 
 struct RefPicker {
     prop: String,
+    expected_class: Option<String>,
     search: String,
     focus_search: bool,
 }
@@ -785,6 +786,9 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.color_editors_ui(&ctx, &mut edits);
         self.ref_picker_ui(&ctx, &sel, &mut edits);
+        if !edits.is_empty() {
+            ctx.request_repaint();
+        }
         self.apply_prop_edits(&sel, first, edits);
     }
 
@@ -1092,6 +1096,31 @@ impl Editor {
                 };
                 let rich = matches!(self.game.doc.prop(r, "RichText"), Some(Variant::Bool(true)));
                 Some(Variant::String(if rich { strip_rich_text(&raw) } else { raw }))
+            }
+            "AbsoluteCanvasSize" if class == "ScrollingFrame" => {
+                let v = self.game.gui.layout.get(&r).and_then(|b| b.canvas).unwrap_or([0.0, 0.0]);
+                Some(Variant::Vector2(Vector2::new(v[0], v[1])))
+            }
+            "AbsoluteWindowSize" if class == "ScrollingFrame" => {
+                let v = self.game.gui.layout.get(&r).and_then(|b| b.window).unwrap_or([0.0, 0.0]);
+                Some(Variant::Vector2(Vector2::new(v[0], v[1])))
+            }
+            "AbsoluteContentSize" if doc::is_a(class, "UIGridStyleLayout") => {
+                let v = self.game.gui.layout.get(&r).map(|b| b.size).unwrap_or([0.0, 0.0]);
+                Some(Variant::Vector2(Vector2::new(v[0], v[1])))
+            }
+            "AbsoluteCellCount" if class == "UIGridLayout" => {
+                let v = self.game.gui.layout.get(&r).and_then(|b| b.canvas).unwrap_or([0.0, 0.0]);
+                Some(Variant::Vector2(Vector2::new(v[0], v[1])))
+            }
+            "AbsoluteCellSize" if class == "UIGridLayout" => {
+                let v = self.game.gui.layout.get(&r).and_then(|b| b.window).unwrap_or([0.0, 0.0]);
+                Some(Variant::Vector2(Vector2::new(v[0], v[1])))
+            }
+            "TopLeftRadius" | "TopRightRadius" | "BottomRightRadius" | "BottomLeftRadius" if class == "UICorner" => {
+                self.game.doc.dom.get_by_ref(r)
+                    .and_then(|i| i.properties.get(&ustr(name)).cloned())
+                    .or_else(|| self.game.doc.prop(r, "CornerRadius"))
             }
             // Every instance has a UniqueId in Studio; one not saved yet shows
             // its session id.
@@ -1418,12 +1447,13 @@ impl Editor {
                 let items: Vec<(String, u32)> = ty
                     .as_deref()
                     .and_then(|t| {
-                        if let Some(e) = doc::db().enums.get(t) {
-                            let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                        if let Some(v) = rustudio_core::api::get().and_then(|a| a.enums.get(t).cloned()) {
+                            let mut v = v;
                             v.sort_by_key(|(_, n)| *n);
                             Some(v)
                         } else {
-                            let mut v = rustudio_core::api::get()?.enums.get(t)?.clone();
+                            let e = doc::db().enums.get(t)?;
+                            let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
                             v.sort_by_key(|(_, n)| *n);
                             Some(v)
                         }
@@ -1458,6 +1488,14 @@ impl Editor {
                             egui::ScrollArea::vertical()
                                 .max_height(ITEM_H * 12.0)
                                 .auto_shrink([false, true])
+                                .scroll_source(egui::scroll_area::ScrollSource {
+                                    drag: if cfg!(target_os = "android") {
+                                        egui::scroll_area::DragScroll::Never
+                                    } else {
+                                        egui::scroll_area::DragScroll::OnTouch
+                                    },
+                                    ..Default::default()
+                                })
                                 .show(ui, |ui| {
                                     for (k, n) in &items {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
@@ -1813,8 +1851,13 @@ impl Editor {
                 let col = if ro { READ_ONLY } else if mixed { MIXED_COLOR } else { TEXT };
                 Self::value_label(p, v, &shown, col);
                 if clicked_value && !ro {
+                    let expected_class = rustudio_core::api::get()
+                        .and_then(|a| a.lookup(class, name))
+                        .filter(|(_, m)| m.value_type_category == "Class")
+                        .map(|(_, m)| m.value_type_name.clone());
                     self.props.ref_picker = Some(RefPicker {
                         prop: name.to_string(),
+                        expected_class,
                         search: String::new(),
                         focus_search: true,
                     });
@@ -2577,6 +2620,11 @@ impl Editor {
                             let r = inst.referent();
                             if is_parent && forbidden.contains(&r) {
                                 continue;
+                            }
+                            if let Some(ref want) = picker.expected_class {
+                                if !is_parent && !doc::is_a(inst.class.as_str(), want) {
+                                    continue;
+                                }
                             }
                             if !q.is_empty()
                                 && !inst.name.to_lowercase().contains(&q)

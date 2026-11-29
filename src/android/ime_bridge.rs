@@ -118,10 +118,61 @@ fn paint_virtual_cursor(ctx: &egui::Context) {
 static QUEUE: Mutex<Vec<ImeOp>> = Mutex::new(Vec::new());
 
 fn push_op(op: ImeOp) {
-    if let Ok(mut q) = QUEUE.lock() {
-        q.push(op);
+    let should_wake = if let Ok(mut q) = QUEUE.lock() {
+        let was_empty = q.is_empty();
+        // Coalesce consecutive pure-motion hardware mouse packets (ACTION_MOVE = 2, no scroll,
+        // same button_state and capture mode) so 125-1000 Hz mice never flood egui or CTX wakeups.
+        let coalesced = match (&op, q.last_mut()) {
+            (
+                ImeOp::MouseCapture {
+                    action: 2,
+                    button_state: b_new,
+                    action_button: 0,
+                    dx: dx_new,
+                    dy: dy_new,
+                    scroll_x: sx_new,
+                    scroll_y: sy_new,
+                    abs_x: ax_new,
+                    abs_y: ay_new,
+                    is_captured: cap_new,
+                },
+                Some(ImeOp::MouseCapture {
+                    action: 2,
+                    button_state: b_old,
+                    action_button: 0,
+                    dx: dx_old,
+                    dy: dy_old,
+                    scroll_x: sx_old,
+                    scroll_y: sy_old,
+                    abs_x: ax_old,
+                    abs_y: ay_old,
+                    is_captured: cap_old,
+                }),
+            ) if *b_old == *b_new
+                && *cap_old == *cap_new
+                && *sx_new == 0.0
+                && *sy_new == 0.0
+                && *sx_old == 0.0
+                && *sy_old == 0.0 =>
+            {
+                *dx_old += *dx_new;
+                *dy_old += *dy_new;
+                *ax_old = *ax_new;
+                *ay_old = *ay_new;
+                true
+            }
+            _ => false,
+        };
+        if !coalesced {
+            q.push(op);
+        }
+        was_empty
+    } else {
+        true
+    };
+    if should_wake {
+        super::lifecycle::wake();
     }
-    super::lifecycle::wake();
 }
 
 /// Raw JNI bridge called from `crates/rustudio-android/src/lib.rs`.
@@ -611,7 +662,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 }
 
                 let ppp = ctx.pixels_per_point().max(0.5);
-                let delta = egui::vec2(dx / ppp, dy / ppp);
+                // Virtual UI cursor moves in logical points (`dx / ppp`), while 3D camera look
+                // (`Event::MouseMoved`) uses raw unscaled pixels matching desktop `egui-winit`
+                // (restores ~2.75-3x faster, crisp KBM sensitivity in Playtest and Edit mode).
+                let ui_delta = egui::vec2(dx / ppp, dy / ppp);
+                let raw_delta = egui::vec2(dx, dy);
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
                 vm.active = true;
                 vm.is_captured = is_captured;
@@ -653,18 +708,18 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                         target.x = target.x.clamp(screen_rect.min.x, screen_rect.max.x);
                         target.y = target.y.clamp(screen_rect.min.y, screen_rect.max.y);
                     }
-                    if delta.x != 0.0 || delta.y != 0.0 {
-                        raw.events.push(Event::MouseMoved(delta));
+                    if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
+                        raw.events.push(Event::MouseMoved(raw_delta));
                     }
-                    if !right_held && !vm.cursor_hidden && (target != vm.pos || delta.x != 0.0 || delta.y != 0.0) {
+                    if !right_held && !vm.cursor_hidden && (target != vm.pos || ui_delta.x != 0.0 || ui_delta.y != 0.0) {
                         vm.pos = target;
                         vm.drag_pos = vm.pos;
                         raw.events.push(Event::PointerMoved(vm.pos));
                     }
-                } else if delta.x != 0.0 || delta.y != 0.0 {
-                    raw.events.push(Event::MouseMoved(delta));
+                } else if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
+                    raw.events.push(Event::MouseMoved(raw_delta));
                     if !right_held && !vm.cursor_hidden {
-                        vm.pos += delta;
+                        vm.pos += ui_delta;
                         if screen_rect.is_positive() {
                             vm.pos.x = vm.pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
                             vm.pos.y = vm.pos.y.clamp(screen_rect.min.y, screen_rect.max.y);

@@ -352,6 +352,26 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         // Studio's UICorner default; the reflection database has none, and
         // files saved at the default leave it out (Place B's index UI).
         ("UICorner", "CornerRadius") => Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8))),
+        ("UIBlur", "Enabled") => Some(Variant::Bool(true)),
+        ("UIBlur", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
+        ("UIBlur", "Strength") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2))),
+        ("UIBlur", "Transparency") => Some(Variant::Float32(0.0)),
+        ("UIShadow", "Enabled") => Some(Variant::Bool(true)),
+        ("UIShadow", "ShowBehindParent") => Some(Variant::Bool(true)),
+        ("UIShadow", "Transparency") => Some(Variant::Float32(0.5)),
+        ("UIShadow", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(0.0, 0.0, 0.0))),
+        ("UIShadow", "BlurRadius") => Some(Variant::UDim(rbx_dom_weak::types::UDim::new(0.0, 8))),
+        ("UIShadow", "Offset") => Some(Variant::UDim2(rbx_dom_weak::types::UDim2::new(rbx_dom_weak::types::UDim::new(0.0, 0), rbx_dom_weak::types::UDim::new(0.0, 4)))),
+        ("UIShadow", "Spread") => Some(Variant::UDim2(rbx_dom_weak::types::UDim2::new(rbx_dom_weak::types::UDim::new(0.0, 0), rbx_dom_weak::types::UDim::new(0.0, 0)))),
+        ("Path2D", "Visible") => Some(Variant::Bool(true)),
+        ("Path2D", "Thickness") => Some(Variant::Float32(1.0)),
+        ("Path2D", "Color3") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(0.0, 0.0, 0.0))),
+        ("Path2D", "ZIndex") => Some(Variant::Int32(1)),
+        ("Path2D", "Closed") => Some(Variant::Bool(false)),
+        ("UIDragDetector", "Selectable") => Some(Variant::Bool(true)),
+        ("UIGradient", "Scale") => Some(Variant::Float32(1.0)),
+        ("UIGradient", "Type") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
+        ("UIGradient", "TileMode") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         // Every instance's (a plugin reads false: ); the
         // reflection database has no default.
         (_, "RobloxLocked") => Some(Variant::Bool(false)),
@@ -959,7 +979,7 @@ impl Document {
             self.tree_revision += 1;
         }
         let mark = Mark::Prop(r, name);
-        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
+        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable" | "ConditionsSerialize" | "PropertiesSerialize" | "MinSize" | "MaxSize" | "AspectRatioRange" | "PreferredInput" | "PreferredTextSize" | "ReducedMotionEnabled" | "ViewportDisplaySize") {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);
@@ -2001,6 +2021,17 @@ impl Document {
                         };
                         Some((twin, v))
                     })
+                    .or_else(|| {
+                        let Variant::Content(c) = value else { return None };
+                        let uri = match c.value() {
+                            rbx_dom_weak::types::ContentType::Uri(u) => u.clone(),
+                            _ => String::new(),
+                        };
+                        let leg = content_legacy_names(name.as_str())
+                            .into_iter()
+                            .find(|l| has_prop(class.as_str(), l))?;
+                        Some((leg, Variant::ContentId(rbx_dom_weak::types::ContentId::from(uri))))
+                    })
                     .map(|(n, v)| (*r, ustr(n), v))
             })
             .collect();
@@ -2652,21 +2683,31 @@ fn normalize_cframe_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut changed = false;
+    // Cache the next occurrence of each tag so a missing tag (e.g. `<CFrame` in a
+    // 20 MB `.rbxlx` with 30,000 `<CoordinateFrame>`s) is scanned at most once (O(N), not O(N^2)).
+    let mut next_cf = text.find("<CoordinateFrame");
+    let mut next_c = text.find("<CFrame");
 
     while pos < text.len() {
-        let rest = &text[pos..];
-        let next_cf = rest.find("<CoordinateFrame");
-        let next_c = rest.find("<CFrame");
-        let (rel, tag_name) = match (next_cf, next_c) {
+        if let Some(i) = next_cf {
+            if i < pos {
+                next_cf = text[pos..].find("<CoordinateFrame").map(|r| pos + r);
+            }
+        }
+        if let Some(i) = next_c {
+            if i < pos {
+                next_c = text[pos..].find("<CFrame").map(|r| pos + r);
+            }
+        }
+        let (start, tag_name) = match (next_cf, next_c) {
             (Some(a), Some(b)) => if a <= b { (a, "CoordinateFrame") } else { (b, "CFrame") },
             (Some(a), None) => (a, "CoordinateFrame"),
             (None, Some(b)) => (b, "CFrame"),
             (None, None) => {
-                out.push_str(rest);
+                out.push_str(&text[pos..]);
                 break;
             }
         };
-        let start = pos + rel;
         out.push_str(&text[pos..start]);
 
         let after_name = start + 1 + tag_name.len();
@@ -3387,6 +3428,9 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
         "SkyboxUp" => "SkyboxUpContent",
         "SunTextureId" => "SunTextureContent",
         "MoonTextureId" => "MoonTextureContent",
+        "Video" => "VideoContent",
+        "CursorIcon" => "CursorIconContent",
+        "ActivatedCursorIcon" => "ActivatedCursorIconContent",
         _ => return None,
     })
 }
@@ -3394,12 +3438,12 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
 /// The legacy names whose Content twin is `twin` (TextureContent → Texture,
 /// TextureID, TextureId).
 pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
-    const LEGACY: [&str; 28] = [
+    const LEGACY: [&str; 31] = [
         "MeshId", "TextureID", "TextureId", "Texture", "ShirtTemplate", "PantsTemplate", "Graphic",
         "Image", "HoverImage", "PressedImage", "TopImage", "MidImage", "BottomImage",
         "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap", "SoundId", "Asset", "AnimationId",
         "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SunTextureId",
-        "MoonTextureId",
+        "MoonTextureId", "Video", "CursorIcon", "ActivatedCursorIcon",
     ];
     LEGACY.into_iter().filter(|l| content_twin(l) == Some(twin)).collect()
 }

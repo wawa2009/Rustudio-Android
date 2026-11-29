@@ -43,6 +43,7 @@ const PACKAGES: &[(&str, &str)] = &[
     ("extracontent-scripts.zip", "ExtraContent/scripts"),
     ("extracontent-models.zip", "ExtraContent/models"),
     ("extracontent-textures.zip", "ExtraContent/textures"),
+    ("BuiltInPlugins.zip", "BuiltInPlugins"),
 ];
 /// Single files pulled out of a big package by range requests.
 const SINGLE_FILES: &[(&str, &str)] = &[("RobloxStudio.zip", "ReflectionMetadata.xml")];
@@ -140,6 +141,9 @@ pub fn is_fully_cached() -> bool {
         return false;
     }
     if !missing_packages(&root).is_empty() {
+        return false;
+    }
+    if !has_view_selector(&root) || !has_lua_package_assets(&root) || !has_studio_ui_textures(&root) {
         return false;
     }
     SINGLE_FILES.iter().all(|(_, f)| root.join(f).is_file())

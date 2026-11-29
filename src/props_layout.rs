@@ -150,7 +150,7 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if m.kind != rustudio_core::api::Kind::Property || found.iter().any(|f| f.1 == *name) {
                 continue;
             }
-            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || (c == "StyleQuery" && m.category == "Conditions");
+            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || (c == "StyleQuery" && m.category == "Conditions") || (c == "Path2D" && name == "Transparency");
             if m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name) {
                 continue;
             }

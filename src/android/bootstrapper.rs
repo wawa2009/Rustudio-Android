@@ -128,47 +128,41 @@ impl Bootstrapper {
                 let card_rect = Rect::from_center_size(avail.center(), Vec2::new(card_w, card_h));
 
                 let painter = ui.painter();
-                // Soft outer glow & card surface.
-                painter.rect_filled(
-                    card_rect.expand(1.0),
-                    CornerRadius::same(14),
-                    Color32::from_rgba_unmultiplied(0, 162, 255, 28),
-                );
-                painter.rect_filled(card_rect, CornerRadius::same(12), CARD_BG);
+                // Sharp, professional Roblox Studio-style window frame (no bubbly rounded corners).
+                painter.rect_filled(card_rect, CornerRadius::same(2), CARD_BG);
                 painter.rect_stroke(
                     card_rect,
-                    CornerRadius::same(12),
+                    CornerRadius::same(2),
                     Stroke::new(1.0, CARD_BORDER),
                     egui::StrokeKind::Inside,
                 );
 
-                // Top Studio blue accent strip.
+                // Crisp 2px top Studio blue accent bar.
                 let strip = Rect::from_min_size(
                     card_rect.min,
-                    Vec2::new(card_rect.width(), 3.0),
+                    Vec2::new(card_rect.width(), 2.0),
                 );
-                painter.rect_filled(strip, CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, STUDIO_BLUE);
+                painter.rect_filled(strip, CornerRadius::ZERO, STUDIO_BLUE);
 
-                let inner = card_rect.shrink2(Vec2::new(28.0, 24.0));
+                let inner = card_rect.shrink2(Vec2::new(24.0, 22.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
-                        // Brand mark: tilted Roblox Studio-style blue square emblem.
-                        let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
-                        draw_studio_emblem(ui.painter(), badge_rect.center(), 20.0);
+                        // Authentic Rustudio app logo (assets/icons/rustudio-256.png).
+                        crate::icons::logo(ui, 48.0);
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Rustudio")
-                                .font(FontId::proportional(24.0))
+                            RichText::new("RUSTUDIO")
+                                .font(FontId::proportional(21.0))
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.label(
-                            RichText::new(format!("v{}  ·  Android Studio", env!("CARGO_PKG_VERSION")))
-                                .font(FontId::proportional(11.5))
+                            RichText::new(format!("v{}  |  Android Edition", env!("CARGO_PKG_VERSION")))
+                                .font(FontId::monospace(11.0))
                                 .color(TEXT_SECONDARY),
                         );
-                        ui.add_space(18.0);
+                        ui.add_space(16.0);
 
                         match self.phase.clone() {
                             Phase::CheckingUpdates => {
@@ -442,37 +436,16 @@ impl Bootstrapper {
     }
 }
 
-fn draw_studio_emblem(painter: &egui::Painter, center: Pos2, radius: f32) {
-    let angle = -0.22f32;
-    let (s, c) = angle.sin_cos();
-    let rot = |v: Vec2| Pos2::new(center.x + v.x * c - v.y * s, center.y + v.x * s + v.y * c);
-    let outer = [
-        rot(Vec2::new(-radius, -radius)),
-        rot(Vec2::new(radius, -radius)),
-        rot(Vec2::new(radius, radius)),
-        rot(Vec2::new(-radius, radius)),
-    ];
-    painter.add(egui::Shape::convex_polygon(outer.to_vec(), STUDIO_BLUE, Stroke::NONE));
-    let ir = radius * 0.34;
-    let inner = [
-        rot(Vec2::new(-ir, -ir)),
-        rot(Vec2::new(ir, -ir)),
-        rot(Vec2::new(ir, ir)),
-        rot(Vec2::new(-ir, ir)),
-    ];
-    painter.add(egui::Shape::convex_polygon(inner.to_vec(), CARD_BG, Stroke::NONE));
-}
-
 fn draw_progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, time_secs: f32) {
     let w = ui.available_width().max(180.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), TRACK_BG);
+    painter.rect_filled(rect, CornerRadius::same(1), TRACK_BG);
     match fraction {
         Some(f) => {
             let fill_w = (rect.width() * f.clamp(0.0, 1.0)).max(6.0);
             let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-            painter.rect_filled(fill, CornerRadius::same(4), STUDIO_BLUE);
+            painter.rect_filled(fill, CornerRadius::same(1), STUDIO_BLUE);
         }
         None => {
             let bar_w = rect.width() * 0.32;
@@ -483,7 +456,7 @@ fn draw_progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, time_secs: f32) {
                 Pos2::new(rect.left() + travel * eased, rect.top()),
                 Vec2::new(bar_w, rect.height()),
             );
-            painter.rect_filled(fill, CornerRadius::same(4), STUDIO_BLUE);
+            painter.rect_filled(fill, CornerRadius::same(1), STUDIO_BLUE);
         }
     }
 }
@@ -491,13 +464,13 @@ fn draw_progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, time_secs: f32) {
 fn primary_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(Color32::WHITE))
         .fill(STUDIO_BLUE)
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(2))
         .min_size(Vec2::new(width, 34.0));
     let resp = ui.add(btn);
     if resp.hovered() {
         ui.painter().rect_filled(
             resp.rect,
-            CornerRadius::same(6),
+            CornerRadius::same(2),
             Color32::from_rgba_unmultiplied(STUDIO_BLUE_HOVER.r(), STUDIO_BLUE_HOVER.g(), STUDIO_BLUE_HOVER.b(), 30),
         );
     }
@@ -508,7 +481,7 @@ fn secondary_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Respons
     let btn = egui::Button::new(RichText::new(label).size(13.0).color(TEXT_PRIMARY))
         .fill(TRACK_BG)
         .stroke(Stroke::new(1.0, CARD_BORDER))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(2))
         .min_size(Vec2::new(width, 34.0));
     ui.add(btn)
 }

@@ -90,6 +90,7 @@ pub struct AnimEditorState {
     looping: bool,
     speed: f32,
     time: f32,
+    timeline_length: f32,
     last_tick: Option<Instant>,
 
     // Pose snapshot for restoring rest pose on Stop / Close
@@ -121,6 +122,9 @@ impl AnimEditorState {
     pub fn has_publish_dialog(&self) -> bool {
         self.publish.is_some()
     }
+    pub fn active_rig_ref(&self) -> Option<Ref> {
+        self.rig_ref
+    }
 }
 
 impl Default for AnimEditorState {
@@ -144,6 +148,7 @@ impl Default for AnimEditorState {
             looping: true,
             speed: 1.0,
             time: 0.0,
+            timeline_length: 2.0,
             last_tick: None,
 
             active_pose_rig: None,
@@ -254,6 +259,7 @@ fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
 #[derive(Clone)]
 struct RigJointInfo {
     motor: Ref,
+    part1: Ref,
     motor_name: String,
     part0_name: String,
     part1_name: String,
@@ -275,6 +281,7 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             .unwrap_or_else(|| j.name.clone());
         out.push(RigJointInfo {
             motor: j.motor,
+            part1: j.part1,
             motor_name: j.name.clone(),
             part0_name: p0,
             part1_name: p1,
@@ -288,12 +295,18 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                     Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
                     _ => String::new(),
                 };
-                let p1 = match doc.prop(inst.referent(), "Part1") {
-                    Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_else(|| inst.name.clone()),
-                    _ => inst.name.clone(),
+                let p1_ref = match doc.prop(inst.referent(), "Part1") {
+                    Some(Variant::Ref(r)) => r,
+                    _ => Ref::none(),
                 };
+                let p1 = doc
+                    .dom
+                    .get_by_ref(p1_ref)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| inst.name.clone());
                 out.push(RigJointInfo {
                     motor: inst.referent(),
+                    part1: p1_ref,
                     motor_name: inst.name.clone(),
                     part0_name: p0,
                     part1_name: p1,
@@ -1456,7 +1469,7 @@ impl Editor {
             if let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
                 if self.game.doc.exists(rig_r) && self.game.doc.exists(clip_r) {
                     let kfs = read_keyframes(&self.game.doc, clip_r);
-                    let dur = clip_duration(&kfs);
+                    let dur = clip_duration(&kfs).max(self.ui.anim.timeline_length);
                     self.ui.anim.time += dt * self.ui.anim.speed;
                     if self.ui.anim.time > dur {
                         if self.ui.anim.looping {
@@ -1759,7 +1772,11 @@ impl Editor {
         };
 
         let kfs = read_keyframes(&self.game.doc, clip_r);
-        let duration = clip_duration(&kfs);
+        let kfs_dur = clip_duration(&kfs);
+        if kfs_dur > self.ui.anim.timeline_length {
+            self.ui.anim.timeline_length = kfs_dur;
+        }
+        let duration = self.ui.anim.timeline_length.clamp(0.5, 120.0);
 
         // Transport bar: separate Play & Pause (prevents stray/double tap from immediately
         // toggling Play back off after 1 frame), Stop, Loop, Speed, Scrub slider, + Add / Delete Keyframe.
@@ -1812,6 +1829,24 @@ impl Editor {
                     }
                 });
 
+            ui.label(RichText::new("Len:").small().color(theme::TEXT_DIM));
+            let len_dv = ui.add(
+                egui::DragValue::new(&mut self.ui.anim.timeline_length)
+                    .range(0.5..=120.0)
+                    .speed(0.1)
+                    .suffix("s")
+                    .max_decimals(2),
+            );
+            if len_dv.changed() {
+                self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.5, 120.0);
+                if self.ui.anim.time > self.ui.anim.timeline_length {
+                    self.ui.anim.time = self.ui.anim.timeline_length;
+                }
+            }
+            if ui.small_button("+1s").on_hover_text("Extend animation length by 1 second").clicked() {
+                self.ui.anim.timeline_length = (self.ui.anim.timeline_length + 1.0).min(120.0);
+            }
+            let duration = self.ui.anim.timeline_length.clamp(0.5, 120.0);
             let slider = ui.add(
                 egui::Slider::new(&mut self.ui.anim.time, 0.0..=duration)
                     .suffix("s")
@@ -1881,6 +1916,12 @@ impl Editor {
                         };
                         if ui.selectable_label(sel, label).clicked() {
                             self.ui.anim.selected_joint = Some(j.part1_name.clone());
+                            if self.game.doc.exists(j.part1) {
+                                self.game.doc.selection = vec![j.part1];
+                                if self.tool == crate::app::Tool::Select {
+                                    self.tool = crate::app::Tool::Rotate;
+                                }
+                            }
                         }
                     }
                 });
@@ -3174,6 +3215,7 @@ impl Editor {
     /// Renders the Animation Editor inside a dockable/floating `Tab::AnimEditor`
     /// with vertical scrolling and the offline official-plugin notice banner.
     pub fn anim_editor_panel_ui(&mut self, ui: &mut egui::Ui) {
+        self.ui.anim.anim_open = true;
         self.ui.anim.anim_open = true;
         if !rustudio_core::studio_content::builtin_plugins_installed() {
             egui::Frame::new()

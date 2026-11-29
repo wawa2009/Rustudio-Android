@@ -292,7 +292,23 @@ impl Editor {
     }
 
     /// Clicking a part inside a Model selects the outermost Model below Workspace.
+    /// When the Animation Editor is open with an active rig, clicking a limb part of that rig
+    /// selects the individual limb directly so it can be posed/animated with 3D gizmos.
     fn selection_target(&self, r: Ref) -> Ref {
+        if self.ui.anim.anim_open {
+            if let Some(rig_r) = self.ui.anim.active_rig_ref() {
+                let mut cur = r;
+                while let Some(parent) = self.game.doc.dom.get_by_ref(cur).map(|i| i.parent()) {
+                    if parent == rig_r {
+                        return r;
+                    }
+                    if parent.is_none() || parent == self.game.doc.dom.root_ref() {
+                        break;
+                    }
+                    cur = parent;
+                }
+            }
+        }
         let stop = self.game.doc.default_parent();
         let mut target = r;
         let mut cur = r;

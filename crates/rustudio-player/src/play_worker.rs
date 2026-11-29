@@ -1203,6 +1203,14 @@ impl ThreadedPlay {
                     Err(mpsc::RecvTimeoutError::Timeout) => return Receive::Pending,
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
                 }
+            } else if cfg!(target_os = "android") && !rustudio_engine::debugger::is_paused() {
+                // Short 3ms grace wait catches PlayWorker frames finishing 1-2ms after VSync,
+                // preventing stale-pose 0° -> 2x camera-jump judder during KBM mouse look.
+                match pending.recv_timeout(std::time::Duration::from_millis(3)) {
+                    Ok(frame) => Some(frame),
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Receive::Pending,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
             } else {
                 match pending.try_recv() {
                     Ok(frame) => Some(frame),

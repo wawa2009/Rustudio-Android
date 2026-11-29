@@ -165,18 +165,13 @@ get["GuiService.ReducedMotionEnabled"] = function()
     return (__rs_user_game_settings and __rs_user_game_settings.ReducedMotion) == true
 end
 get["GuiService.ViewportDisplaySize"] = function()
-    local w, h = G.view()
-    local short = math.min(w, h)
-    if short < 600 then return Enum.DisplaySize.Small end
-    if short >= 1000 then return Enum.DisplaySize.Large end
     return Enum.DisplaySize.Medium
 end
 LM.GetGuiInset = function()
-    local sl, st, sr, sb = G.device_safe_insets()
-    local top = if G.topbar_off() then st else math.max(gs_state.global_inset[2] or 58, st)
-    local left = math.max(gs_state.global_inset[1] or 0, sl)
-    local right = math.max(gs_state.global_inset[3] or 0, sr)
-    local bottom = math.max(gs_state.global_inset[4] or 0, sb)
+    local top = if G.topbar_off() then 0 else (gs_state.global_inset[2] or 58)
+    local left = gs_state.global_inset[1] or 0
+    local right = gs_state.global_inset[3] or 0
+    local bottom = gs_state.global_inset[4] or 0
     return Vector2.new(left, top), Vector2.new(right, bottom)
 end
 get["GuiService.IsWindows"] = function() return true end
@@ -1363,13 +1358,18 @@ local function drag_step(kind, x, y)
                 local delta_u = if is_relative or style == Enum.UIDragDetectorDragStyle.Scriptable then du else du - (drag.base_du or UDim2.new())
                 local np = drag.start_pos + delta_u
                 local b = dd.BoundingUI
-                if b and b:IsA("GuiObject") then
-                    -- Keep the object inside the bounding object.
+                if b and b:IsA("GuiBase2d") then
+                    -- Keep the object inside the bounding GuiBase2d (supports both GuiObject and ScreenGui).
                     local bp, bs, os = b.AbsolutePosition, b.AbsoluteSize, o.AbsoluteSize
                     local cur = o.AbsolutePosition
-                    local want = cur + Vector2.new((np.X.Offset - o.Position.X.Offset), (np.Y.Offset - o.Position.Y.Offset))
-                    local cx = math.clamp(want.X, bp.X, bp.X + bs.X - os.X) - want.X
-                    local cy = math.clamp(want.Y, bp.Y, bp.Y + bs.Y - os.Y) - want.Y
+                    local pw = if o.Parent and o.Parent:IsA("GuiBase2d") then o.Parent.AbsoluteSize.X else 0
+                    local ph = if o.Parent and o.Parent:IsA("GuiBase2d") then o.Parent.AbsoluteSize.Y else 0
+                    local want = cur + Vector2.new(
+                        (np.X.Scale - o.Position.X.Scale) * pw + (np.X.Offset - o.Position.X.Offset),
+                        (np.Y.Scale - o.Position.Y.Scale) * ph + (np.Y.Offset - o.Position.Y.Offset)
+                    )
+                    local cx = math.clamp(want.X, bp.X, math.max(bp.X, bp.X + bs.X - os.X)) - want.X
+                    local cy = math.clamp(want.Y, bp.Y, math.max(bp.Y, bp.Y + bs.Y - os.Y)) - want.Y
                     np = np + UDim2.fromOffset(cx, cy)
                 end
                 o.Position = np
@@ -1778,10 +1778,20 @@ methods["StyleSheet.SetDerives"] = function(s, list)
     sheet_derives[s] = copy(list)
     styles_dirty = true
 end
+local SQ_DOM_CONDS = {
+    "MinSize", "MaxSize", "AspectRatioRange",
+    "PreferredInput", "PreferredTextSize", "ReducedMotionEnabled", "ViewportDisplaySize",
+}
 local function conds_of(q)
     local t = query_conds[q]
     if not t then
         t = G.style_serialized(q, "ConditionsSerialize") or {}
+        for _, k in SQ_DOM_CONDS do
+            local ok, v = pcall(function() return q[k] end)
+            if ok and v ~= nil and t[k] == nil then
+                t[k] = v
+            end
+        end
         query_conds[q] = t
     end
     return t
@@ -2099,7 +2109,8 @@ local function step_styles(style_rev, w, h, hover_sig)
             table.clear(watched_sheets)
             G.style_watch_reset({})
         end
-        styles_dirty = false
+        if style_rev ~= last_style_rev then table.clear(query_conds) end
+    styles_dirty = false
         return
     end
     if style_recheck_frames > 0 then

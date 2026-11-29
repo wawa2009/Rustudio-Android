@@ -527,12 +527,13 @@ impl Walk<'_, '_> {
         // (it shows the 3D view behind it, which changes every frame)
         self.gui.no_cache = Some("uiblur");
         let Some(origin) = self.screen else { return };
-        let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(0) {
+        let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(2) {
             0 => 4.0,
             1 => 8.0,
             _ => 16.0,
         } * me.scale;
-        let tint = color(d, b, "Color", [1.0, 1.0, 1.0]);
+        let raw_tint = color(d, b, "Color", [1.0, 1.0, 1.0]);
+        let tint = [raw_tint[0] * me.tint[0], raw_tint[1] * me.tint[1], raw_tint[2] * me.tint[2]];
         let keep = (1.0 - num(d, b, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
         if keep <= 0.0 {
             return;

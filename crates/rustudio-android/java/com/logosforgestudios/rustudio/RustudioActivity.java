@@ -663,6 +663,9 @@ public class RustudioActivity extends NativeActivity {
     }
 
     private void registerInputDeviceListener() {
+        if (inputDeviceListener != null) {
+            return;
+        }
         try {
             inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
             if (inputManager == null) {
