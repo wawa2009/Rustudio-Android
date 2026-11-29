@@ -102,7 +102,3 @@ We strictly respect Roblox's Terms of Use and **do not tolerate** rule-breaking,
 rustudio is an independent project. It is not made, endorsed or supported by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox Corporation.
 
 This repository doesn't redistribute Roblox Studio or its content. Studio's built-in content (fonts, textures, avatar parts, `ReflectionMetadata.xml`) is downloaded from Roblox's CDN on first launch and is never redistributed here.
-
-## License
-
-MIT License (see [LICENSE-MIT](LICENSE-MIT)). Vendored crates in `vendor/` keep their own licenses.
