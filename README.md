@@ -4,10 +4,6 @@
 
 <h1 align="center">rustudio (Android)</h1>
 
-<p align="center">
-  <a href="https://discord.gg/8EX6cpgsRx"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
-</p>
-
 **A native Android Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters,
 touch controls, and GUIs, directly on your Android device.
@@ -102,7 +98,3 @@ We strictly respect Roblox's Terms of Use and **do not tolerate** rule-breaking,
 rustudio is an independent project. It is not made, endorsed or supported by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox Corporation.
 
 This repository doesn't redistribute Roblox Studio or its content. Studio's built-in content (fonts, textures, avatar parts, `ReflectionMetadata.xml`) is downloaded from Roblox's CDN on first launch and is never redistributed here.
-
-## License
-
-MIT License (see [LICENSE-MIT](LICENSE-MIT)). Vendored crates in `vendor/` keep their own licenses.
