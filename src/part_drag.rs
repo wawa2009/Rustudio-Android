@@ -753,6 +753,9 @@ impl Editor {
             return false;
         };
         let target = self.pick(rect, p, false).unwrap_or(raw);
+        if self.ui.anim.anim_open && (self.is_active_rig_part(raw) || self.is_active_rig_part(target)) {
+            return false;
+        }
         if !self.game.doc.selection.contains(&target) {
             if add {
                 let mut sel = self.game.doc.selection.clone();
@@ -979,6 +982,9 @@ impl Editor {
         self.game.scene.sync(&mut self.game.doc);
         let mut made = Vec::new();
         for &a in moved {
+            if self.ui.anim.anim_open && self.is_active_rig_part(a) {
+                continue;
+            }
             let Some(sa) = self.game.scene.get(a).map(|sp| self.solid_of(sp)) else { continue };
             let ra = sa.size.length() / 2.0;
             let others: Vec<(Ref, Solid)> = self.game
@@ -990,7 +996,11 @@ impl Editor {
                 .map(|sp| (sp.r, self.solid_of(sp)))
                 .collect();
             for (b, sb) in others {
-                if joined(&self.game.doc, a, b) || in_humanoid_model(&self.game.doc, a) || in_humanoid_model(&self.game.doc, b) {
+                if (self.ui.anim.anim_open && self.is_active_rig_part(b))
+                    || joined(&self.game.doc, a, b)
+                    || in_humanoid_model(&self.game.doc, a)
+                    || in_humanoid_model(&self.game.doc, b)
+                {
                     continue;
                 }
                 let Some((c0, c1)) = joint_between(&sa, &sb) else { continue };

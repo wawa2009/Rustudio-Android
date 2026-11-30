@@ -2125,7 +2125,8 @@ impl Gui {
                         .cloned();
                     let top_sink = under.iter().rev().find(|h| h.textbox || h.active || h.drag).cloned();
                     let top_press = under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag).cloned();
-                    // A finger anywhere else ends text editing.
+                    // A finger anywhere else ends text editing (unless IME is mid-resize settle).
+                    if !crate::touch_input::is_ime_resizing() {
                     if let Some(f) = self.focus.filter(|f| sb_hit.is_some() || top_press.as_ref().is_none_or(|t| t.r != *f)) {
                         let mut sh = super::share();
                         sh.focus_events.push((f, false, false, Some((1, x, y))));
@@ -2137,6 +2138,7 @@ impl Gui {
                         self.tb_sel = -1;
                         self.tb_selecting = None;
                         self.tb_held_key = None;
+                    }
                     }
                     let now_t = std::time::Instant::now();
                     if let Some(ref sh_hit) = sb_hit {
@@ -2577,7 +2579,8 @@ impl Gui {
                         under.iter().filter(|h| h.sink).map(q).collect::<Vec<_>>().join("; ")
                     );
                 }
-                // Clicking anywhere else ends text editing.
+                // Clicking anywhere else ends text editing (unless IME is mid-resize settle).
+                if !crate::touch_input::is_ime_resizing() {
                 if let Some(f) = self
                     .focus
                     .filter(|f| top.as_ref().is_none_or(|t| t.r != *f))
@@ -2593,6 +2596,7 @@ impl Gui {
                     self.tb_sel = -1;
                     self.tb_selecting = None;
                     self.tb_held_key = None;
+                }
                 }
                 // Clicking a ScrollingFrame scrollbar thumb begins thumb dragging and consumes
                 // the click so it does not leak to underlying GUI buttons.

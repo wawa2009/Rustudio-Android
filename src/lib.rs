@@ -101,6 +101,7 @@ pub mod group_icons;
 pub mod ui_shots;
 pub mod viewport;
 pub mod viewport_menu;
+pub mod virtual_mouse;
 
 use std::path::PathBuf;
 

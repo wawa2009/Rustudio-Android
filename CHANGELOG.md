@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.0.9-r2 (2026-11-30)
+
+A major stability, input, Animation Editor, and display-ergonomics update over `v1.0.9r1`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842767`) for seamless in-place upgrades.
+
+### Highlights & Fixes
+- **Resilient Asset Downloader (`setup.rbxcdn.com`)**:
+  - Removed the 120-second global timeout that aborted large packages (such as `BuiltInPlugins.zip`, Package 13/14) on mobile networks.
+  - Added streaming `.part-{pkg}` downloads with HTTP `Range` resume (`206`/`416`/`200`), file-backed ZIP unpacking (eliminating full-ZIP heap buffering), 6-attempt exponential-backoff retries with fresh sockets, and `.studio-partial/.version` pinning so completed packages 1–13/14 are preserved across retries.
+- **Roblox Cloud / XML Place Loader (`StartElement(Y)`)**:
+  - Replaced `normalize_cframe_xml` with an XML-aware `normalize_roblox_xml` pass normalizing 14 composite Roblox XML types (`CoordinateFrame`, `CFrame`, `OptionalCoordinateFrame`, `Vector3`, `Vector3int16`, `Vector2`, `Vector2int16`, `UDim`, `UDim2`, `Rect2D`, `Ray`, `Color3`, `PhysicalProperties`, `Font`) into canonical child order while preserving `<![CDATA[...]]>`, scripts, and comments untouched.
+- **Android Soft Keyboard (IME) Auto-Dismiss Fix**:
+  - Fixed the `RustudioActivity.setNativeImeOpen` focus race against `captureView`, eliminated the API 30+ push-vs-poll inset race, added `OPEN_GRACE` (1500 ms), `UNFOCUS_DEBOUNCE` (500 ms), and `RESIZE_GRACE` (350 ms) guards so tapping toolbar/inspector/dialog text inputs keeps the Android keyboard stably open.
+- **Color Picker & Modal Touch Isolation**:
+  - Unified `rustudio_modal_open` across all pickers and popups (`ColorDialog`, `BrickPopup`, `ColorSequenceDialog`, `NumberSequenceDialog`, `RefPicker`, `InsertPopup`), upgraded backdrops to `Sense::click_and_drag()`, registered draggable picker surfaces in `direct_drag`, and gated 3D viewport gestures/picking on `press_origin()` + `!modal_open`.
+- **Viewport Overlay Controls (10-Second Hold-to-Hide & Touch-Origin Filtering)**:
+  - Enforced strict `DOWN`-origin filtering on `EditorJoystick` and `ViewSelector` so viewport drags sweeping across controls are completely ignored.
+  - Added a reliable 10-second stationary hold-to-hide gesture with a circular progress indicator, persisted visibility in Studio Settings, and 1-tap re-enable in the `View` menu.
+- **Animation Editor & Rig Interaction**:
+  - Added `AnimationController`, `Animator`, and `Bone` rig detection with priority root resolution and rigid `Weld` filtering.
+  - Upgraded 3D viewport rig posing to joint-space gizmos (`Part0.CFrame * C0`) with real-time FK propagation, atomic undo steps, blocked surface-drag detachment, and 3D joint pivot/skeleton overlays.
+  - Fixed `Constant` easing + added `CubicV2`, added draggable timeline keyframe retiming, cached Euler slider drag angles to prevent gimbal flips, removed the `1.0s` minimum clip duration floor, and guarded `PublishStatus` against non-Animation uploads.
+- **Virtual Mouse Pointer Mode (Unified KBM Pipeline)**:
+  - Added a KBM-unified Virtual Mouse Mode with an on-screen pointer, draggable padded touchpad widget (1-finger move, tap LMB, 2-finger scroll, LMB/Drag-Lock/RMB/MMB buttons, quick collapse pill, auto-hide on IME or physical mouse), and full Studio Settings persistence without interfering with direct touch or hardware KBM.
+- **Android Display Camera Cutout Support**:
+  - Added persistent `Display Cutout` mode in Studio Settings (`Extend & pad UI (Recommended)`, `Avoid cutout (letterbox)`, `Full bleed (ignore cutout)`) backed by Android `WindowInsets` / `DisplayCutout` APIs and instant safe-area inset propagation across landscape rotations.
+
 ## v1.0.9r1 (2026-11-29)
 
 A hotfix and polish release over `v1.0.9`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842766`) for seamless in-place upgrades.

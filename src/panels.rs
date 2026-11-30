@@ -93,6 +93,7 @@ pub const PLACEMENTS: &[Placement] = &[
     // Documents: the centre group.
     row("viewport", "Viewport", Center, &[], 0.0),
     row("script", "Script", Center, &[], 0.0),
+    row("subplace", "Place", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
     // Left: Explorer with Toolbox tabbed right beside it; Right: Properties.
     row("explorer", "Explorer", Left, &[], 0.24),
@@ -187,6 +188,7 @@ impl Tab {
             Tab::FileSync => "file_sync",
             Tab::Profiler => "microprofiler",
             Tab::Script(_) => "script",
+            Tab::Subplace(_) => "subplace",
             Tab::Plugin(n) => crate::plugin_host::widgets_ui::slot_key(*n),
         }
     }
@@ -258,7 +260,7 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
     // Where it was last.
     match homes.get(key) {
         Some(Home::With(with)) => {
-            for k in with.iter().filter(|k| *k != "viewport" && *k != "script") {
+            for k in with.iter().filter(|k| *k != "viewport" && *k != "script" && *k != "subplace") {
                 if let Some(n) = node_of(tree, k) {
                     tree.set_focused_node(n);
                     tree.push_to_focused_leaf(tab);
@@ -734,7 +736,7 @@ impl Panels {
                 }
             }
             DockMove::PopOut(tab) => {
-                if tab == Tab::Viewport {
+                if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
                     return;
                 }
                 // Already alone in a window: just raise it.
@@ -764,7 +766,7 @@ impl Panels {
                         return;
                     }
                 }
-                if tab == Tab::Viewport {
+                if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
                     return;
                 }
                 let dest_key = self.popped[dest].key.clone();
@@ -802,15 +804,23 @@ impl Panels {
             let Some(tree) = surface.node_tree() else { continue };
             let mut tabs: Vec<Tab> = tree.tabs().copied().collect();
 
-            // The 3D view never leaves the main window.
-            if let Some(i) = tabs.iter().position(|t| *t == Tab::Viewport) {
-                tabs.remove(i);
-                place(dock, Tab::Viewport, &self.homes);
+            // The 3D view and subplace tabs never leave the main window.
+            let mut keep_in_main = Vec::new();
+            tabs.retain(|t| {
+                if matches!(t, Tab::Viewport | Tab::Subplace(_)) {
+                    keep_in_main.push(*t);
+                    false
+                } else {
+                    true
+                }
+            });
+            for t in keep_in_main {
+                place(dock, t, &self.homes);
             }
             let Some(first) = tabs.first().copied() else { continue };
             let mut new = DockState::new(vec![]);
             *new.main_surface_mut() = tree.clone();
-            new.retain_tabs(|t| *t != Tab::Viewport);
+            new.retain_tabs(|t| !matches!(t, Tab::Viewport | Tab::Subplace(_)));
             let size = rect
                 .filter(|r| r.is_finite() && r.width() > 50.0)
                 .map(|r| [r.width() * zoom, r.height() * zoom])

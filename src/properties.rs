@@ -88,10 +88,10 @@ pub struct PropertiesState {
     /// Inline "Add Attribute" editor state when the Attributes `+` button is active.
     adding_attr: Option<AddingAttr>,
     /// Searchable modal picker for `Variant::Ref` properties (including `Parent`).
-    ref_picker: Option<RefPicker>,
+    pub(crate) ref_picker: Option<RefPicker>,
 }
 
-struct RefPicker {
+pub(crate) struct RefPicker {
     prop: String,
     expected_class: Option<String>,
     search: String,
@@ -2564,7 +2564,7 @@ impl Editor {
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                let (_, bresp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let (_, bresp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
                 ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
                 if bresp.clicked() {
                     close = true;

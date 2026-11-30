@@ -170,6 +170,19 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeIme
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeDisplayCutoutInsets(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    rustudio::android::ime_bridge::on_display_cutout_insets(left, top, right, bottom);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnLifecycle(
     _env: *mut c_void,
     _class: *mut c_void,

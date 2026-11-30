@@ -1110,11 +1110,34 @@ impl AssetManager {
             theme::TEXT_DIM,
         );
 
+        // Direct one-tap "Open" pill button on Place cards (touch-friendly).
+        let mut clicked_open = false;
+        if entry.kind == AssetKind::Place {
+            let open_r = Rect::from_min_size(
+                Pos2::new(thumb_r.max.x - 50.0, thumb_r.max.y - 26.0),
+                Vec2::new(46.0, 22.0),
+            );
+            let oresp = ui.interact(open_r, ui.id().with(("am_open_place", entry.id)), Sense::click());
+            let pill_bg = if oresp.hovered() {
+                Color32::from_rgb(76, 152, 255)
+            } else if selected {
+                theme::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(36, 118, 224, 230)
+            };
+            ui.painter().rect_filled(open_r, 11.0, pill_bg);
+            ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), Color32::WHITE);
+            if oresp.clicked() {
+                clicked_open = true;
+                self.actions.push(Action::OpenPlace(entry.id));
+            }
+        }
+
         // Selection, double-click, drag-and-drop.
-        if !clicked_audio && resp.clicked() {
+        if !clicked_audio && !clicked_open && resp.clicked() {
             self.handle_select(ui, entry.id, visible);
         }
-        if !clicked_audio && resp.double_clicked() {
+        if !clicked_audio && !clicked_open && resp.double_clicked() {
             if entry.kind == AssetKind::Place {
                 self.actions.push(Action::OpenPlace(entry.id));
             } else {
@@ -1262,7 +1285,12 @@ impl AssetManager {
                 }
 
                 let mut cx = r.min.x;
-                let name_clip = Rect::from_min_size(Pos2::new(cx + 34.0, r.min.y), Vec2::new((w_name - 38.0).max(40.0), row_h));
+                let mut clicked_open = false;
+                let open_reserve = if entry.kind == AssetKind::Place { 56.0 } else { 0.0 };
+                let name_clip = Rect::from_min_size(
+                    Pos2::new(cx + 34.0, r.min.y),
+                    Vec2::new((w_name - 38.0 - open_reserve).max(40.0), row_h),
+                );
                 ui.painter().with_clip_rect(name_clip).text(
                     Pos2::new(cx + 34.0, r.center().y),
                     Align2::LEFT_CENTER,
@@ -1270,6 +1298,26 @@ impl AssetManager {
                     FontId::proportional(12.0),
                     if selected { Color32::WHITE } else { theme::TEXT },
                 );
+                if entry.kind == AssetKind::Place {
+                    let open_r = Rect::from_min_size(
+                        Pos2::new(cx + w_name - 52.0, r.center().y - 10.0),
+                        Vec2::new(46.0, 20.0),
+                    );
+                    let oresp = ui.interact(open_r, ui.id().with(("am_list_open_place", entry.id)), Sense::click());
+                    let pill_bg = if oresp.hovered() {
+                        Color32::from_rgb(76, 152, 255)
+                    } else if selected {
+                        theme::ACCENT
+                    } else {
+                        Color32::from_rgba_unmultiplied(36, 118, 224, 230)
+                    };
+                    ui.painter().rect_filled(open_r, 10.0, pill_bg);
+                    ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), Color32::WHITE);
+                    if oresp.clicked() {
+                        clicked_open = true;
+                        self.actions.push(Action::OpenPlace(entry.id));
+                    }
+                }
                 cx += w_name;
 
                 if w_type > 0.0 {
@@ -1293,10 +1341,10 @@ impl AssetManager {
                     ui.painter().text(Pos2::new(cx + 8.0, r.center().y), Align2::LEFT_CENTER, format!("{}", entry.usages.len()), FontId::proportional(11.5), theme::TEXT_DIM);
                 }
 
-                if resp.clicked() {
+                if !clicked_open && resp.clicked() {
                     self.handle_select(ui, entry.id, visible);
                 }
-                if resp.double_clicked() {
+                if !clicked_open && resp.double_clicked() {
                     if entry.kind == AssetKind::Place {
                         self.actions.push(Action::OpenPlace(entry.id));
                     } else {

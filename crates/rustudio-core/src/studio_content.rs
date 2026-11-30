@@ -23,10 +23,12 @@
 //! the View Selector follow, and are made good at a later start if they
 //! don't.
 
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// (package, folder it unpacks into, relative to the Studio root).
 const PACKAGES: &[(&str, &str)] = &[
@@ -362,27 +364,276 @@ pub fn spawn_background_install_if_missing() {
     });
 }
 
+const MAX_PACKAGE_ATTEMPTS: u32 = 6;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+
 fn agent() -> ureq::Agent {
-    use std::time::Duration;
-    // A slow connection may take what it takes for an 18 MB package; a
-    // dead one (a phone that changed networks, a process thawed after a
-    // while in the background) must fail within the minute so the next
-    // try can go on where this one stopped, not sit on a socket for as
-    // long as the kernel retransmits.
-    // One agent (connection pool) for the whole install.
+    // Streaming download agent: no global/body timeout so large packages like
+    // BuiltInPlugins.zip are never killed mid-transfer on slow mobile links,
+    // while resolve/connect/response/per-read timeouts still catch dead sockets.
     static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         let config = ureq::Agent::config_builder()
             .timeout_resolve(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_per_read(Some(Duration::from_secs(20)))
-            .timeout_global(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_recv_body(None)
+            .timeout_global(None)
             .max_idle_connections_per_host(4)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build();
         rustudio_account::http::agent(config)
     });
     AGENT.clone()
+}
+
+/// Short-timeout agent for small metadata/version/HEAD requests.
+fn meta_agent() -> ureq::Agent {
+    static META_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        let config = ureq::Agent::config_builder()
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .max_idle_connections_per_host(4)
+            .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+            .build();
+        rustudio_account::http::agent(config)
+    });
+    META_AGENT.clone()
+}
+
+fn sub_bytes_done(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = BYTES_DONE.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match BYTES_DONE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn retry_backoff_delay(attempt: u32) -> Duration {
+    // Exponential backoff: 1s, 2s, 4s, 8s, 16s + 0..500ms jitter.
+    let base_secs = 1u64 << attempt.saturating_sub(1).min(4);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let jitter_ms = (nanos % 500) as u64;
+    Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms)
+}
+
+fn write_marker_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("rustudio_tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn parse_content_range_total(header: &str, expected_start: u64) -> Option<Option<u64>> {
+    let prefix = format!("bytes {expected_start}-");
+    if !header.starts_with(&prefix) {
+        return None;
+    }
+    let total = header
+        .rsplit_once('/')
+        .and_then(|(_, t)| t.trim().parse::<u64>().ok());
+    Some(total)
+}
+
+fn download_to_part_once(
+    agent: &ureq::Agent,
+    url: &str,
+    part_path: &Path,
+    force_close: bool,
+    total_registered: &mut bool,
+    bytes_counted: &mut u64,
+) -> Result<(), String> {
+    if let Some(dir) = part_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let existing = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    let mut req = agent.get(url);
+    if force_close {
+        req = req.header("Connection", "close");
+    }
+    if existing > 0 {
+        req = req.header("Range", &format!("bytes={existing}-"));
+    }
+    let mut resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(416)) => {
+            if existing > 0 {
+                if let Ok(total) = content_length(&meta_agent(), url) {
+                    if existing == total {
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = File::create(part_path);
+            sub_bytes_done(*bytes_counted);
+            *bytes_counted = 0;
+            return Err(format!("{url}: HTTP 416 Range Not Satisfiable"));
+        }
+        Err(e) => return Err(format!("{url}: {e}")),
+    };
+
+    let status = resp.status().as_u16();
+    let resp_content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+
+    let (file, mut cur_len, expected_total) = match status {
+        206 if existing > 0 => {
+            let cr = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("{url}: HTTP 206 missing Content-Range"))?;
+            let Some(range_total) = parse_content_range_total(cr, existing) else {
+                return Err(format!(
+                    "{url}: unexpected Content-Range '{cr}' (expected 'bytes {existing}-...')"
+                ));
+            };
+            let expected_total = range_total
+                .or_else(|| resp_content_len.map(|cl| existing.saturating_add(cl)));
+            if !*total_registered {
+                if let Some(rem) = expected_total
+                    .map(|t| t.saturating_sub(existing))
+                    .or(resp_content_len)
+                {
+                    BYTES_TOTAL.fetch_add(rem, Ordering::Relaxed);
+                    *total_registered = true;
+                }
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part_path)
+                .map_err(|e| format!("{}: {e}", part_path.display()))?;
+            (file, existing, expected_total)
+        }
+        200 => {
+            if existing > 0 && *bytes_counted > 0 {
+                sub_bytes_done(*bytes_counted);
+                *bytes_counted = 0;
+            }
+            if !*total_registered {
+                if let Some(len) = resp_content_len {
+                    BYTES_TOTAL.fetch_add(len, Ordering::Relaxed);
+                    *total_registered = true;
+                }
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(part_path)
+                .map_err(|e| format!("{}: {e}", part_path.display()))?;
+            (file, 0u64, resp_content_len)
+        }
+        other => return Err(format!("{url}: unexpected HTTP {other}")),
+    };
+
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, file);
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("{}: {e}", part_path.display()))?;
+                cur_len += n as u64;
+                BYTES_DONE.fetch_add(n as u64, Ordering::Relaxed);
+                *bytes_counted += n as u64;
+                if cur_len > (1 << 30) {
+                    let _ = writer.flush();
+                    return Err(format!("{url}: response exceeded 1 GiB limit"));
+                }
+            }
+            Err(e) => {
+                let _ = writer.flush();
+                return Err(format!("{url}: {e}"));
+            }
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("{}: {e}", part_path.display()))?;
+    if let Some(expected) = expected_total {
+        if cur_len < expected {
+            return Err(format!("{url}: premature EOF ({cur_len}/{expected} bytes)"));
+        }
+    }
+    Ok(())
+}
+
+fn download_and_unpack_with_retry<F>(
+    agent: &ureq::Agent,
+    url: &str,
+    part_path: &Path,
+    mut unpack: F,
+) -> Result<(), String>
+where
+    F: FnMut(&mut File) -> Result<(), String>,
+{
+    let mut total_registered = false;
+    let mut bytes_counted = 0u64;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_PACKAGE_ATTEMPTS {
+        let force_close = attempt > 1;
+        if let Err(e) = download_to_part_once(
+            agent,
+            url,
+            part_path,
+            force_close,
+            &mut total_registered,
+            &mut bytes_counted,
+        ) {
+            // Preserve .part file across transient network failures so the next
+            // attempt resumes via HTTP Range.
+            last_err = e;
+            if attempt < MAX_PACKAGE_ATTEMPTS {
+                std::thread::sleep(retry_backoff_delay(attempt));
+                continue;
+            }
+            return Err(last_err);
+        }
+
+        let unpack_res = File::open(part_path)
+            .map_err(|e| format!("{}: {e}", part_path.display()))
+            .and_then(|mut file| unpack(&mut file));
+        match unpack_res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // Corrupt or truncated archive on disk: discard .part before retrying.
+                let _ = std::fs::remove_file(part_path);
+                sub_bytes_done(bytes_counted);
+                bytes_counted = 0;
+                last_err = e;
+                if attempt < MAX_PACKAGE_ATTEMPTS {
+                    std::thread::sleep(retry_backoff_delay(attempt));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
@@ -492,17 +743,24 @@ fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Res
         if kind == "textures" && vs_textures_ready {
             continue;
         }
-        let url = format!("{CDN}/{version}-studiocontent-{kind}.zip");
-        let bytes = get(agent, &url, None)?;
-        let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
-        for entry in &zip.entries {
-            let Some((dir, file)) = entry.name.split_once(['\\', '/']) else { continue };
-            if dir != "ViewSelector" || file.is_empty() || file.contains(['\\', '/']) {
-                continue;
+        let pkg = format!("studiocontent-{kind}.zip");
+        let url = format!("{CDN}/{version}-{pkg}");
+        let part_path = root.join(format!(".part-{pkg}"));
+        let dest_dir = root.join("StudioContent").join(kind);
+        download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+            let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
+            for entry in &zip.entries {
+                let Some((dir, name)) = entry.name.split_once(['\\', '/']) else { continue };
+                if dir != "ViewSelector" || name.is_empty() || name.contains(['\\', '/']) {
+                    continue;
+                }
+                let data = Zip::read_entry_file(file, entry)
+                    .map_err(|e| format!("{url} {}: {e}", entry.name))?;
+                write_file(&dest_dir, &entry.name, &data)?;
             }
-            let data = zip.read(&bytes, entry).map_err(|e| format!("{url} {}: {e}", entry.name))?;
-            write_file(&root.join("StudioContent").join(kind), &entry.name, &data)?;
-        }
+            Ok(())
+        })?;
+        let _ = std::fs::remove_file(&part_path);
     }
     has_view_selector(root).then_some(()).ok_or_else(|| "Studio packages are missing View Selector files".into())
 }
@@ -531,17 +789,23 @@ fn has_lua_package_assets(root: &Path) -> bool {
 }
 
 fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
-    let url = format!("{CDN}/{version}-extracontent-luapackages.zip");
-    let bytes = get(agent, &url, None)?;
-    let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
+    let pkg = "extracontent-luapackages.zip";
+    let url = format!("{CDN}/{version}-{pkg}");
+    let part_path = root.join(format!(".part-{pkg}"));
     let base = root.join("ExtraContent/LuaPackages");
-    for e in &zip.entries {
-        if e.name.ends_with(['/', '\\']) || !is_lua_package_asset(&e.name) {
-            continue;
+    download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+        let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
+        for e in &zip.entries {
+            if e.name.ends_with(['/', '\\']) || !is_lua_package_asset(&e.name) {
+                continue;
+            }
+            let data = Zip::read_entry_file(file, e)
+                .map_err(|err| format!("{url} {}: {err}", e.name))?;
+            write_file(&base, &e.name, &data)?;
         }
-        let data = zip.read(&bytes, e).map_err(|err| format!("{url} {}: {err}", e.name))?;
-        write_file(&base, &e.name, &data)?;
-    }
+        Ok(())
+    })?;
+    let _ = std::fs::remove_file(&part_path);
     has_lua_package_assets(root)
         .then_some(())
         .ok_or_else(|| "Studio packages are missing LuaPackages UI assets".into())
@@ -558,71 +822,119 @@ fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -
         ("studiocontent-textures.zip", "StudioContent/textures"),
     ] {
         let url = format!("{CDN}/{version}-{pkg}");
-        let bytes = get(agent, &url, None)?;
-        let zip = Zip::parse(&bytes).map_err(|e| format!("{url}: {e}"))?;
+        let part_path = root.join(format!(".part-{pkg}"));
         let base = root.join(sub);
-        for e in &zip.entries {
-            if e.name.ends_with(['/', '\\']) {
-                continue;
+        download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+            let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
+            for e in &zip.entries {
+                if e.name.ends_with(['/', '\\']) {
+                    continue;
+                }
+                let data = Zip::read_entry_file(file, e)
+                    .map_err(|err| format!("{url} {}: {err}", e.name))?;
+                write_file(&base, &e.name, &data)?;
             }
-            let data = zip.read(&bytes, e).map_err(|err| format!("{url} {}: {err}", e.name))?;
-            write_file(&base, &e.name, &data)?;
-        }
+            Ok(())
+        })?;
+        let _ = std::fs::remove_file(&part_path);
     }
     has_studio_ui_textures(root)
         .then_some(())
         .ok_or_else(|| "Studio packages are missing Studio UI textures".into())
 }
 
+/// If `.studio-partial/.version` already contains a valid `version-*` stamp
+/// and at least one `.done-*` marker is present, pin to that in-progress
+/// version so retries never wipe completed packages 1–13/14 when Roblox
+/// publishes a newer Studio build mid-download.
+fn pinned_partial_version(partial: &Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(partial.join(".version")).ok()?;
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split_whitespace();
+    let ver = parts.next().and_then(studio_version)?;
+    let rev = parts.next();
+    if let Some(r) = rev {
+        if r != CONTENT_REVISION {
+            return None;
+        }
+    }
+    let has_done = std::fs::read_dir(partial)
+        .ok()?
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".done-"));
+    if has_done {
+        Some((ver.to_owned(), format!("{ver} {CONTENT_REVISION}")))
+    } else {
+        None
+    }
+}
+
 pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     let agent = agent();
-    let v: serde_json::Value = serde_json::from_slice(&get(&agent, VERSION_URL, None)?)
-        .map_err(|e| format!("version answer: {e}"))?;
-    let version = v["clientVersionUpload"]
-        .as_str()
-        .and_then(studio_version)
-        .ok_or("version answer has no clientVersionUpload")?
-        .to_string();
-    progress(&format!("Studio {} ({version})", v["version"].as_str().unwrap_or("?")));
-
+    let meta = meta_agent();
     let dest = install_dir();
-    if std::fs::read_to_string(dest.join(MARKER)).is_ok_and(|s| s.trim() == format!("{version} {CONTENT_REVISION}")) {
-        install_missing_packages(&agent, &version, &dest, progress)?;
-        if !has_view_selector(&dest) {
-            progress("downloading Studio View Selector");
-            install_view_selector(&agent, &version, &dest)?;
-        }
-        if !has_lua_package_assets(&dest) {
-            progress("downloading Studio LuaPackages UI assets");
-            install_lua_package_assets(&agent, &version, &dest)?;
-        }
-        if !has_studio_ui_textures(&dest) {
-            progress("downloading Studio UI textures");
-            install_studio_ui_textures(&agent, &version, &dest)?;
-        }
-        progress("already installed");
-        return Ok(version);
-    }
     let parent = dest.parent().ok_or("bad install dir")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    // The download goes on where an earlier run stopped (a phone's app is
-    // killed when it leaves the screen for a while; a flaky connection): the
-    // unpacked packages stay in one partial folder, each marked when whole,
-    // until the whole content is there. Another Studio version starts over.
     let partial = parent.join(".studio-partial");
-    let stamp = format!("{version} {CONTENT_REVISION}");
-    if !std::fs::read_to_string(partial.join(".version")).is_ok_and(|s| s.trim() == stamp) {
-        let _ = std::fs::remove_dir_all(&partial);
-    }
-    std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-    std::fs::write(partial.join(".version"), format!("{stamp}\n")).map_err(|e| e.to_string())?;
 
-    // The packages a few at a time (each is one request; on a phone's
-    // connection the wait for each is mostly latency, and the biggest is
-    // 18 MB, so three in flight stay well within memory).
+    let (version, stamp, resuming_partial) = if let Some((pinned_ver, pinned_stamp)) = pinned_partial_version(&partial) {
+        progress(&format!("Resuming Studio ({pinned_ver})"));
+        (pinned_ver, pinned_stamp, true)
+    } else {
+        let v: serde_json::Value = serde_json::from_slice(&get(&meta, VERSION_URL, None)?)
+            .map_err(|e| format!("version answer: {e}"))?;
+        let version = v["clientVersionUpload"]
+            .as_str()
+            .and_then(studio_version)
+            .ok_or("version answer has no clientVersionUpload")?
+            .to_string();
+        progress(&format!("Studio {} ({version})", v["version"].as_str().unwrap_or("?")));
+
+        let stamp = format!("{version} {CONTENT_REVISION}");
+        if std::fs::read_to_string(dest.join(MARKER)).is_ok_and(|s| s.trim() == stamp) {
+            install_missing_packages(&agent, &version, &dest, progress)?;
+            if !has_view_selector(&dest) {
+                progress("downloading Studio View Selector");
+                install_view_selector(&agent, &version, &dest)?;
+            }
+            if !has_lua_package_assets(&dest) {
+                progress("downloading Studio LuaPackages UI assets");
+                install_lua_package_assets(&agent, &version, &dest)?;
+            }
+            if !has_studio_ui_textures(&dest) {
+                progress("downloading Studio UI textures");
+                install_studio_ui_textures(&agent, &version, &dest)?;
+            }
+            progress("already installed");
+            return Ok(version);
+        }
+
+        // The download goes on where an earlier run stopped (a phone's app is
+        // killed when it leaves the screen for a while; a flaky connection): the
+        // unpacked packages stay in one partial folder, each marked when whole,
+        // until the whole content is there. Another Studio version starts over
+        // only when no packages have completed yet.
+        let same_partial = std::fs::read_to_string(partial.join(".version"))
+            .is_ok_and(|s| s.trim() == stamp);
+        if !same_partial {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        (version, stamp, same_partial)
+    };
+
+    std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+    write_marker_atomic(&partial.join(".version"), &format!("{stamp}\n"))?;
+
+    // The packages a few at a time (each streams directly to disk via .part-{pkg}
+    // so three in flight stay well within memory even for large packages).
     let result = (|| -> Result<(), String> {
         let total = PACKAGES.len();
-        reset_progress(total as u32);
+        if resuming_partial {
+            PACKAGES_DONE.store(0, Ordering::Relaxed);
+            PACKAGES_TOTAL.store(total as u32, Ordering::Relaxed);
+        } else {
+            reset_progress(total as u32);
+        }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|scope| {
@@ -678,7 +990,8 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     if let Ok(rd) = std::fs::read_dir(&partial) {
         for e in rd.flatten() {
             let n = e.file_name();
-            if n == ".version" || n.to_string_lossy().starts_with(".done-") {
+            let lossy = n.to_string_lossy();
+            if n == ".version" || lossy.starts_with(".done-") || lossy.starts_with(".part-") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -703,19 +1016,26 @@ const PARALLEL_PACKAGES: usize = 3;
 /// How many retired textures are fetched at once.
 const PARALLEL_LEGACY: usize = 2;
 
-/// One package: downloaded, unpacked under `into`, and `done` written.
+/// One package: streamed to `.part-{pkg}` with Range resume and retries,
+/// unpacked directly from `File`, `done` written atomically, then `.part-{pkg}` removed.
 fn install_package(agent: &ureq::Agent, version: &str, pkg: &str, into: &Path, done: &Path) -> Result<(), String> {
     let url = format!("{CDN}/{version}-{pkg}");
-    let bytes = get(agent, &url, None)?;
-    let zip = Zip::parse(&bytes).map_err(|e| format!("{pkg}: {e}"))?;
-    for e in &zip.entries {
-        if e.name.ends_with(['/', '\\']) {
-            continue;
+    let part_path = done.parent().unwrap_or(into).join(format!(".part-{pkg}"));
+    download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+        let zip = Zip::parse_file(file).map_err(|e| format!("{pkg}: {e}"))?;
+        for e in &zip.entries {
+            if e.name.ends_with(['/', '\\']) {
+                continue;
+            }
+            let data = Zip::read_entry_file(file, e)
+                .map_err(|err| format!("{pkg} {}: {err}", e.name))?;
+            write_file(into, &e.name, &data)?;
         }
-        let data = zip.read(&bytes, e).map_err(|err| format!("{pkg} {}: {err}", e.name))?;
-        write_file(into, &e.name, &data)?;
-    }
-    std::fs::write(done, "").map_err(|e| e.to_string())
+        Ok(())
+    })?;
+    write_marker_atomic(done, "")?;
+    let _ = std::fs::remove_file(&part_path);
+    Ok(())
 }
 
 /// The editor's extras, into an installed `root`: the retired textures
@@ -798,7 +1118,7 @@ fn fetch_one(agent: &ureq::Agent, url: &str, file: &str) -> Result<Vec<u8>, Stri
 
 /// Several files out of a remote zip, reading the central directory once.
 fn fetch_many<'a>(agent: &ureq::Agent, url: &str, files: &[&'a str]) -> Result<Vec<(&'a str, Vec<u8>)>, String> {
-    let size = content_length(agent, url)?;
+    let size = content_length(&meta_agent(), url)?;
     let tail_len = size.min(65_536 + 22);
     let tail = get(agent, url, Some((size - tail_len, size - 1)))?;
     let (cd_off, cd_len) = Zip::end_record(&tail).map_err(|e| format!("{url}: {e}"))?;
@@ -852,12 +1172,35 @@ fn u32_at(b: &[u8], i: usize) -> Result<u32, String> {
 }
 
 impl Zip {
+    #[allow(dead_code)]
     fn parse(bytes: &[u8]) -> Result<Zip, String> {
         let (off, len) = Self::end_record(bytes)?;
         let cd = bytes
             .get(off as usize..(off + len) as usize)
             .ok_or("central directory out of range")?;
         Ok(Zip { entries: Self::central(cd)? })
+    }
+
+    fn parse_file(file: &mut File) -> Result<Zip, String> {
+        let size = file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("seek zip: {e}"))?;
+        let tail_len = size.min(65_536 + 22);
+        file.seek(SeekFrom::Start(size - tail_len))
+            .map_err(|e| format!("seek zip tail: {e}"))?;
+        let mut tail = vec![0u8; tail_len as usize];
+        file.read_exact(&mut tail)
+            .map_err(|e| format!("read zip tail: {e}"))?;
+        let (off, len) = Self::end_record(&tail)?;
+        if off.checked_add(len).is_none_or(|end| end > size) {
+            return Err("central directory out of range".into());
+        }
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| format!("seek central directory: {e}"))?;
+        let mut cd = vec![0u8; len as usize];
+        file.read_exact(&mut cd)
+            .map_err(|e| format!("read central directory: {e}"))?;
+        Ok(Zip { entries: Self::central(&cd)? })
     }
 
     /// (central directory offset, length) from the tail of a zip.
@@ -900,8 +1243,58 @@ impl Zip {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     fn read(&self, bytes: &[u8], e: &Entry) -> Result<Vec<u8>, String> {
         Self::read_entry(bytes, e)
+    }
+
+    fn read_entry_file(file: &mut File, e: &Entry) -> Result<Vec<u8>, String> {
+        file.seek(SeekFrom::Start(e.offset))
+            .map_err(|err| format!("seek local header: {err}"))?;
+        let mut hdr = [0u8; 30];
+        file.read_exact(&mut hdr)
+            .map_err(|err| format!("read local header: {err}"))?;
+        if &hdr[0..4] != b"PK\x03\x04" {
+            return Err("bad local header".into());
+        }
+        let nl = u16_at(&hdr, 26)? as u64;
+        let el = u16_at(&hdr, 28)? as u64;
+        let start = e
+            .offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(nl))
+            .and_then(|v| v.checked_add(el))
+            .ok_or("entry data out of range")?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| format!("seek entry data: {err}"))?;
+        let mut limited = Read::take(file, e.comp_size);
+        let cap = (e.size as usize).min(64 * 1024 * 1024);
+        let data = match e.method {
+            0 => {
+                let mut out = Vec::with_capacity(cap);
+                limited
+                    .read_to_end(&mut out)
+                    .map_err(|err| format!("read stored entry: {err}"))?;
+                if out.len() as u64 != e.comp_size {
+                    return Err("entry data out of range".into());
+                }
+                out
+            }
+            8 => {
+                let mut out = Vec::with_capacity(cap);
+                flate2::read::DeflateDecoder::new(limited)
+                    .read_to_end(&mut out)
+                    .map_err(|err| format!("inflate: {err}"))?;
+                out
+            }
+            m => return Err(format!("compression method {m} not supported")),
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        if data.len() as u64 != e.size || crc.sum() != e.crc {
+            return Err("checksum mismatch".into());
+        }
+        Ok(data)
     }
 
     /// The entry's data, given bytes where its local header starts at `e.offset`.

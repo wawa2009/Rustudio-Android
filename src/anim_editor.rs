@@ -84,6 +84,8 @@ pub struct AnimEditorState {
     clip_ref: Option<Ref>,
     selected_joint: Option<String>,
     selected_kf_time: Option<f32>,
+    dragging_kf: Option<(Ref, f32, f32)>,
+    pose_euler_cache: Option<(String, Vec3)>,
 
     // Playback state
     pub playing: bool,
@@ -125,6 +127,9 @@ impl AnimEditorState {
     pub fn active_rig_ref(&self) -> Option<Ref> {
         self.rig_ref
     }
+    pub fn selected_joint_name(&self) -> Option<&str> {
+        self.selected_joint.as_deref()
+    }
 }
 
 impl Default for AnimEditorState {
@@ -143,6 +148,8 @@ impl Default for AnimEditorState {
             clip_ref: None,
             selected_joint: None,
             selected_kf_time: None,
+            dragging_kf: None,
+            pose_euler_cache: None,
 
             playing: false,
             looping: true,
@@ -187,6 +194,14 @@ const ACCESSORY_ATTACH_TARGETS: [(&str, &str); 6] = [
 // DOM Inspection Helpers
 // ---------------------------------------------------------------------------
 
+fn is_rig_controller_class(class: &str) -> bool {
+    matches!(class, "Humanoid" | "AnimationController" | "Animator")
+}
+
+fn is_animatable_joint_class(class: &str) -> bool {
+    matches!(class, "Motor6D" | "AnimationConstraint")
+}
+
 fn is_rig_model(doc: &Document, r: Ref) -> bool {
     let Some(inst) = doc.dom.get_by_ref(r) else {
         return false;
@@ -194,9 +209,30 @@ fn is_rig_model(doc: &Document, r: Ref) -> bool {
     if inst.class != "Model" {
         return false;
     }
-    doc.dom.descendants_of(r).any(|d| {
-        d.referent() != r && matches!(d.class.as_str(), "Humanoid" | "Motor6D" | "AnimationConstraint")
-    })
+    let mut stack: Vec<Ref> = inst.children().to_vec();
+    while let Some(cur) = stack.pop() {
+        let Some(d) = doc.dom.get_by_ref(cur) else {
+            continue;
+        };
+        if matches!(
+            d.class.as_str(),
+            "Humanoid" | "AnimationController" | "Animator" | "Motor6D" | "AnimationConstraint" | "Bone"
+        ) {
+            return true;
+        }
+        // Stop descent at nested rig boundaries (nested Models that own a Humanoid,
+        // AnimationController, or Animator) so nested rigs do not leak together.
+        if d.class == "Model"
+            && doc
+                .dom
+                .descendants_of(cur)
+                .any(|sub| sub.referent() != cur && is_rig_controller_class(sub.class.as_str()))
+        {
+            continue;
+        }
+        stack.extend_from_slice(d.children());
+    }
+    false
 }
 
 fn find_all_rigs(doc: &Document) -> Vec<(Ref, String)> {
@@ -269,6 +305,12 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
     let rig = Rig::read(doc, rig_r);
     let mut out = Vec::new();
     for j in &rig.joints {
+        if !doc
+            .class_of(j.motor)
+            .is_some_and(|c| is_animatable_joint_class(&c))
+        {
+            continue;
+        }
         let p0 = doc
             .dom
             .get_by_ref(j.part0)
@@ -288,9 +330,9 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
         });
     }
     if out.is_empty() {
-        // Fallback: list all Motor6D descendants even if HumanoidRootPart is missing
+        // Fallback: list Motor6D / AnimationConstraint descendants even if root is missing
         for inst in doc.dom.descendants_of(rig_r) {
-            if inst.class == "Motor6D" {
+            if is_animatable_joint_class(inst.class.as_str()) {
                 let p0 = match doc.prop(inst.referent(), "Part0") {
                     Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
                     _ => String::new(),
@@ -324,15 +366,17 @@ enum PoseEasingStyle {
     Cubic,
     Elastic,
     Bounce,
+    CubicV2,
 }
 
 impl PoseEasingStyle {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Linear,
         Self::Constant,
         Self::Cubic,
         Self::Elastic,
         Self::Bounce,
+        Self::CubicV2,
     ];
 
     fn label(self) -> &'static str {
@@ -342,6 +386,7 @@ impl PoseEasingStyle {
             Self::Cubic => "Cubic",
             Self::Elastic => "Elastic",
             Self::Bounce => "Bounce",
+            Self::CubicV2 => "CubicV2",
         }
     }
 
@@ -354,8 +399,9 @@ impl PoseEasingStyle {
         match code {
             1 => Self::Constant,
             2 => Self::Elastic,
-            3 | 5 => Self::Cubic,
+            3 => Self::Cubic,
             4 => Self::Bounce,
+            5 => Self::CubicV2,
             _ => Self::Linear,
         }
     }
@@ -367,6 +413,7 @@ impl PoseEasingStyle {
             Self::Elastic => 2,
             Self::Cubic => 3,
             Self::Bounce => 4,
+            Self::CubicV2 => 5,
         };
         Variant::Enum(Enum::from_u32(code))
     }
@@ -417,7 +464,7 @@ fn ease_in_curve(style: PoseEasingStyle, t: f32) -> f32 {
     match style {
         PoseEasingStyle::Linear => t,
         PoseEasingStyle::Constant => if t >= 1.0 { 1.0 } else { 0.0 },
-        PoseEasingStyle::Cubic => t * t * t,
+        PoseEasingStyle::Cubic | PoseEasingStyle::CubicV2 => t * t * t,
         PoseEasingStyle::Elastic => {
             if t <= 0.0 || t >= 1.0 {
                 return t;
@@ -448,8 +495,8 @@ fn evaluate_easing(alpha: f32, style: PoseEasingStyle, dir: PoseEasingDirection)
     match style {
         PoseEasingStyle::Linear => a,
         PoseEasingStyle::Constant => match dir {
-            PoseEasingDirection::In => 1.0,
-            PoseEasingDirection::Out => 0.0,
+            PoseEasingDirection::In => if a >= 1.0 { 1.0 } else { 0.0 },
+            PoseEasingDirection::Out => if a <= 0.0 { 0.0 } else { 1.0 },
             PoseEasingDirection::InOut => if a >= 0.5 { 1.0 } else { 0.0 },
         },
         _ => match dir {
@@ -604,7 +651,7 @@ fn parse_roblox_asset_id(input: &str) -> Option<u64> {
 }
 
 fn clip_duration(kfs: &[KeyframeData]) -> f32 {
-    kfs.iter().map(|k| k.time).fold(0.0f32, f32::max).max(1.0)
+    kfs.iter().map(|k| k.time).fold(0.0f32, f32::max)
 }
 
 fn slerp_xform(a: Xform, b: Xform, alpha: f32) -> Xform {
@@ -762,11 +809,12 @@ impl Editor {
                 }
             }
             let joints = rig_joints(&self.game.doc, rig_r);
-            // If user selected a specific limb part of the rig in the 3D viewport, focus that joint.
+            // If user selected a specific limb part (or motor) of the rig in the 3D viewport, focus that joint by Ref.
             if let Some(&sel) = self.game.doc.selection.first() {
-                if let Some(inst) = self.game.doc.dom.get_by_ref(sel) {
-                    if joints.iter().any(|j| j.part1_name == inst.name) {
-                        self.ui.anim.selected_joint = Some(inst.name.clone());
+                if let Some(j) = joints.iter().find(|j| j.part1 == sel || j.motor == sel) {
+                    if self.ui.anim.selected_joint.as_deref() != Some(j.part1_name.as_str()) {
+                        self.ui.anim.selected_joint = Some(j.part1_name.clone());
+                        self.ui.anim.pose_euler_cache = None;
                     }
                 }
             }
@@ -806,6 +854,157 @@ impl Editor {
         self.ui.anim.saved_part_cframes = saved;
     }
 
+    /// Returns true if `r` is the active Animation Editor rig or a descendant of it.
+    pub(crate) fn is_active_rig_part(&self, r: Ref) -> bool {
+        if !self.ui.anim.anim_open {
+            return false;
+        }
+        let Some(rig_r) = self.ui.anim.rig_ref else {
+            return false;
+        };
+        if !self.game.doc.exists(rig_r) {
+            return false;
+        }
+        r == rig_r || self.game.doc.is_ancestor(rig_r, r)
+    }
+
+    /// Finds the active rig's animatable `Motor6D`/`AnimationConstraint` joint whose `part1 == part_r`.
+    pub(crate) fn active_rig_joint_for_part(
+        &self,
+        part_r: Ref,
+    ) -> Option<(Ref, rustudio_engine::rig::Joint)> {
+        if !self.ui.anim.anim_open {
+            return None;
+        }
+        let rig_r = self.ui.anim.rig_ref?;
+        if !self.game.doc.exists(rig_r) {
+            return None;
+        }
+        let rig = Rig::read(&self.game.doc, rig_r);
+        let joint = rig.joints.into_iter().find(|j| {
+            j.part1 == part_r
+                && self
+                    .game
+                    .doc
+                    .class_of(j.motor)
+                    .is_some_and(|c| is_animatable_joint_class(&c))
+        })?;
+        Some((rig_r, joint))
+    }
+
+    /// Returns the world-space joint pivot (`Part0.CFrame * C0`) and joint-space axes for `part_r`.
+    pub(crate) fn active_rig_joint_pivot(&self, part_r: Ref) -> Option<(Vec3, Mat3)> {
+        let (_rig_r, j) = self.active_rig_joint_for_part(part_r)?;
+        let p0 = self
+            .game
+            .scene
+            .get(j.part0)
+            .map(|sp| sp.xf)
+            .unwrap_or_else(|| part_cframe(&self.game.doc, j.part0));
+        let pivot = rustudio_engine::ltypes::cf_mul(&p0, &j.c0);
+        Some((pivot.pos, pivot.rot))
+    }
+
+    /// Syncs 3D viewport selection of a rig limb to `selected_joint` by `Ref` and auto-switches
+    /// `Tool::Select -> Tool::Rotate` for immediate posing while the Animation Editor is open.
+    pub(crate) fn on_viewport_select_rig_part(&mut self, r: Ref) {
+        if !self.ui.anim.anim_open {
+            return;
+        }
+        if let Some((_rig_r, j)) = self.active_rig_joint_for_part(r) {
+            if let Some(p1_name) = self.game.doc.dom.get_by_ref(j.part1).map(|i| i.name.clone()) {
+                if self.ui.anim.selected_joint.as_deref() != Some(p1_name.as_str()) {
+                    self.ui.anim.selected_joint = Some(p1_name);
+                    self.ui.anim.pose_euler_cache = None;
+                }
+            }
+            if self.tool == crate::app::Tool::Select {
+                self.tool = crate::app::Tool::Rotate;
+            }
+        }
+    }
+
+    /// Begins a joint-space 3D gizmo drag on `part_r`, returning `(rig_r, motor, part1, part1_name, start_transform)`.
+    pub(crate) fn begin_rig_joint_drag(&mut self, part_r: Ref) -> Option<(Ref, Ref, Ref, String, Xform)> {
+        let (rig_r, j) = self.active_rig_joint_for_part(part_r)?;
+        let p1_name = self.game.doc.dom.get_by_ref(j.part1)?.name.clone();
+        self.ui.anim.playing = false;
+        self.ui.anim.last_tick = None;
+        self.ui.anim.pose_euler_cache = None;
+        self.ensure_pose_snapshot(rig_r);
+        let start_transform = match self.game.doc.prop(j.motor, "Transform") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            },
+        };
+        Some((rig_r, j.motor, j.part1, p1_name, start_transform))
+    }
+
+    /// Updates `Motor6D.Transform` live during a 3D gizmo drag and propagates FK to all child limbs.
+    pub(crate) fn apply_live_joint_transform(&mut self, rig_r: Ref, motor: Ref, xf: Xform) {
+        if !self.game.doc.exists(rig_r) || !self.game.doc.exists(motor) {
+            return;
+        }
+        self.ensure_pose_snapshot(rig_r);
+        self.game
+            .doc
+            .set_prop_live(motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+        let rig = Rig::read(&self.game.doc, rig_r);
+        let mut transforms: HashMap<Ref, Xform> = HashMap::new();
+        for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| is_animatable_joint_class(&c))
+            {
+                continue;
+            }
+            let t = if j.motor == motor {
+                xf
+            } else {
+                match self.game.doc.prop(j.motor, "Transform") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    },
+                }
+            };
+            transforms.insert(j.motor, t);
+        }
+        if rig.root.is_some() {
+            let root_xf = self
+                .ui
+                .anim
+                .rest_root
+                .unwrap_or_else(|| part_cframe(&self.game.doc, rig.root));
+            let solved = rig.solve(root_xf, &transforms);
+            write_pose(&mut self.game.doc, &solved, None);
+        }
+    }
+
+    /// Commits a clean undo step for a 3D joint gizmo pose edit, auto-creating a default clip
+    /// if `clip_ref` is `None` so the rig is never permanently corrupted.
+    pub(crate) fn commit_joint_pose_edit(&mut self, rig_r: Ref, joint_name: &str, xf: Xform) {
+        if !self.game.doc.exists(rig_r) {
+            return;
+        }
+        if self.ui.anim.clip_ref.is_none_or(|c| !self.game.doc.exists(c)) {
+            self.create_new_clip(rig_r);
+        }
+        let Some(clip_r) = self.ui.anim.clip_ref else {
+            return;
+        };
+        let t = (self.ui.anim.time * 100.0).round() / 100.0;
+        self.write_joint_pose_inner(clip_r, t, joint_name, xf, false);
+        self.ui.anim.selected_joint = Some(joint_name.to_string());
+        self.ui.anim.pose_euler_cache = None;
+        self.apply_live_pose(rig_r, clip_r);
+    }
+
     /// Evaluates the active clip at `self.ui.anim.time` and poses the rig live in the 3D viewport.
     fn apply_live_pose(&mut self, rig_r: Ref, clip_r: Ref) {
         self.ensure_pose_snapshot(rig_r);
@@ -815,6 +1014,14 @@ impl Editor {
 
         let mut transforms: HashMap<Ref, Xform> = HashMap::new();
         for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| is_animatable_joint_class(&c))
+            {
+                continue;
+            }
             let p1_name = self
                 .game
                 .doc
@@ -869,15 +1076,25 @@ impl Editor {
             return;
         }
         let Some(rig_r) = self.ui.anim.rig_ref else { return };
-        let Some(clip_r) = self.ui.anim.clip_ref else { return };
-        if !self.game.doc.exists(rig_r) || !self.game.doc.exists(clip_r) {
+        if !self.game.doc.exists(rig_r) {
             return;
         }
+        if self.ui.anim.clip_ref.is_none_or(|c| !self.game.doc.exists(c)) {
+            self.create_new_clip(rig_r);
+        }
+        let Some(clip_r) = self.ui.anim.clip_ref else { return };
         let rig = Rig::read(&self.game.doc, rig_r);
         let t = (self.ui.anim.time * 100.0).round() / 100.0;
         let mut any_captured = false;
         for &part_r in moved_parts {
-            let Some(j) = rig.joints.iter().find(|j| j.part1 == part_r) else {
+            let Some(j) = rig.joints.iter().find(|j| {
+                j.part1 == part_r
+                    && self
+                        .game
+                        .doc
+                        .class_of(j.motor)
+                        .is_some_and(|c| is_animatable_joint_class(&c))
+            }) else {
                 continue;
             };
             let Some(p1_name) = self.game.doc.dom.get_by_ref(j.part1).map(|i| i.name.clone()) else {
@@ -899,7 +1116,7 @@ impl Editor {
                 &rustudio_engine::ltypes::cf_mul(&inv_p0_c0, &p1),
                 &j.c1,
             );
-            self.write_joint_pose(clip_r, t, &p1_name, transform);
+            self.write_joint_pose_inner(clip_r, t, &p1_name, transform, false);
             self.ui.anim.selected_joint = Some(p1_name);
             any_captured = true;
         }
@@ -941,6 +1158,75 @@ impl Editor {
         self.ui.anim.saved_part_cframes.clear();
     }
 
+    /// Builds a complete `Keyframe` + nested `Pose` hierarchy in memory so it inserts in one atomic undo step.
+    fn build_keyframe_builder(
+        &self,
+        rig_r: Option<Ref>,
+        time: f32,
+        poses: &HashMap<String, Xform>,
+    ) -> InstanceBuilder {
+        let mut root_name = "HumanoidRootPart".to_string();
+        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_part1s: Vec<String> = Vec::new();
+        if let Some(rr) = rig_r {
+            let rig = Rig::read(&self.game.doc, rr);
+            if let Some(rn) = self.game.doc.dom.get_by_ref(rig.root).map(|i| i.name.clone()) {
+                root_name = rn;
+            }
+            for j in rig_joints(&self.game.doc, rr) {
+                children_map
+                    .entry(j.part0_name.clone())
+                    .or_default()
+                    .push(j.part1_name.clone());
+                all_part1s.push(j.part1_name);
+            }
+        }
+
+        fn build_pose(
+            name: &str,
+            children_map: &HashMap<String, Vec<String>>,
+            poses: &HashMap<String, Xform>,
+            visited: &mut std::collections::HashSet<String>,
+        ) -> InstanceBuilder {
+            visited.insert(name.to_string());
+            let xf = poses.get(name).copied().unwrap_or(Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            });
+            let mut b = InstanceBuilder::new("Pose")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
+                .with_property("Weight", Variant::Float32(1.0));
+            if let Some(kids) = children_map.get(name) {
+                for kid in kids {
+                    if !visited.contains(kid) {
+                        b.add_child(build_pose(kid, children_map, poses, visited));
+                    }
+                }
+            }
+            b
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        let mut root_pose = build_pose(&root_name, &children_map, poses, &mut visited);
+        for p1 in &all_part1s {
+            if !visited.contains(p1) {
+                root_pose.add_child(build_pose(p1, &children_map, poses, &mut visited));
+            }
+        }
+        // Ensure any explicitly requested pose name not in the joint list is still included.
+        for name in poses.keys() {
+            if !visited.contains(name) {
+                root_pose.add_child(build_pose(name, &children_map, poses, &mut visited));
+            }
+        }
+
+        InstanceBuilder::new("Keyframe")
+            .with_name("Keyframe")
+            .with_property("Time", Variant::Float32(time))
+            .with_child(root_pose)
+    }
+
     /// Creates a new KeyframeSequence inside `AnimSaves` (creating the Folder if needed) with t = 0.0.
     fn create_new_clip(&mut self, rig_r: Ref) {
         let anim_saves = self
@@ -965,179 +1251,90 @@ impl Editor {
 
         let existing = find_clips(&self.game.doc, Some(rig_r)).len();
         let clip_name = format!("Animation{}", existing + 1);
+        let kf_builder = self.build_keyframe_builder(Some(rig_r), 0.0, &HashMap::new());
         let clip_r = self.game.doc.insert(
             anim_saves,
             InstanceBuilder::new("KeyframeSequence")
                 .with_name(clip_name)
-                .with_property("Loop", Variant::Bool(true)),
+                .with_property("Loop", Variant::Bool(true))
+                .with_child(kf_builder),
         );
-        let kf_r = self.game.doc.insert(
-            clip_r,
-            InstanceBuilder::new("Keyframe")
-                .with_name("Keyframe")
-                .with_property("Time", Variant::Float32(0.0)),
-        );
-        // Add initial Pose for HumanoidRootPart or first joint
-        let root_pose = self.game.doc.insert(
-            kf_r,
-            InstanceBuilder::new("Pose")
-                .with_name("HumanoidRootPart")
-                .with_property("CFrame", Variant::CFrame(cframe_identity()))
-                .with_property("Weight", Variant::Float32(1.0)),
-        );
-        let joints = rig_joints(&self.game.doc, rig_r);
-        let mut pose_by_part: std::collections::HashMap<String, Ref> = std::collections::HashMap::new();
-        pose_by_part.insert("HumanoidRootPart".to_string(), root_pose);
-        for _pass in 0..joints.len().max(1) {
-            let mut progress = false;
-            for j in &joints {
-                if pose_by_part.contains_key(&j.part1_name) {
-                    continue;
-                }
-                if let Some(&parent_pose) = pose_by_part.get(&j.part0_name) {
-                    let pr = self.game.doc.insert(
-                        parent_pose,
-                        InstanceBuilder::new("Pose")
-                            .with_name(j.part1_name.clone())
-                            .with_property("CFrame", Variant::CFrame(cframe_identity()))
-                            .with_property("Weight", Variant::Float32(1.0)),
-                    );
-                    pose_by_part.insert(j.part1_name.clone(), pr);
-                    progress = true;
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-        for j in &joints {
-            if !pose_by_part.contains_key(&j.part1_name) {
-                let pr = self.game.doc.insert(
-                    root_pose,
-                    InstanceBuilder::new("Pose")
-                        .with_name(j.part1_name.clone())
-                        .with_property("CFrame", Variant::CFrame(cframe_identity()))
-                        .with_property("Weight", Variant::Float32(1.0)),
-                );
-                pose_by_part.insert(j.part1_name.clone(), pr);
-            }
-        }
         self.ui.anim.clip_ref = Some(clip_r);
         self.ui.anim.time = 0.0;
         self.ui.anim.selected_kf_time = Some(0.0);
         self.ui.anim.looping = true;
     }
 
-    /// Finds an existing Keyframe near `time` or creates a new one (copying current evaluated poses).
+    /// Finds an existing Keyframe near `time` or creates a new one atomically (copying current evaluated poses).
     fn ensure_keyframe_at(&mut self, clip_r: Ref, time: f32) -> Ref {
         let kfs = read_keyframes(&self.game.doc, clip_r);
         if let Some(existing) = kfs.iter().find(|k| (k.time - time).abs() < 0.01) {
             return existing.kf_ref;
         }
         let evaluated = evaluate_clip(&kfs, time);
-        let kf_r = self.game.doc.insert(
-            clip_r,
-            InstanceBuilder::new("Keyframe")
-                .with_name("Keyframe")
-                .with_property("Time", Variant::Float32(time)),
-        );
-        let root_pose = self.game.doc.insert(
-            kf_r,
-            InstanceBuilder::new("Pose")
-                .with_name("HumanoidRootPart")
-                .with_property("CFrame", Variant::CFrame(cframe_identity()))
-                .with_property("Weight", Variant::Float32(1.0)),
-        );
-        if let Some(rig_r) = self.ui.anim.rig_ref {
-            let joints = rig_joints(&self.game.doc, rig_r);
-            let mut pose_by_part: std::collections::HashMap<String, Ref> = std::collections::HashMap::new();
-            pose_by_part.insert("HumanoidRootPart".to_string(), root_pose);
-            for _pass in 0..joints.len().max(1) {
-                let mut progress = false;
-                for j in &joints {
-                    if pose_by_part.contains_key(&j.part1_name) {
-                        continue;
-                    }
-                    if let Some(&parent_pose) = pose_by_part.get(&j.part0_name) {
-                        let xf = evaluated.get(&j.part1_name).copied().unwrap_or(Xform {
-                            pos: Vec3::ZERO,
-                            rot: Mat3::IDENTITY,
-                        });
-                        let pr = self.game.doc.insert(
-                            parent_pose,
-                            InstanceBuilder::new("Pose")
-                                .with_name(j.part1_name.clone())
-                                .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
-                                .with_property("Weight", Variant::Float32(1.0)),
-                        );
-                        pose_by_part.insert(j.part1_name.clone(), pr);
-                        progress = true;
-                    }
-                }
-                if !progress {
-                    break;
-                }
-            }
-            for j in &joints {
-                if !pose_by_part.contains_key(&j.part1_name) {
-                    let xf = evaluated.get(&j.part1_name).copied().unwrap_or(Xform {
-                        pos: Vec3::ZERO,
-                        rot: Mat3::IDENTITY,
-                    });
-                    let pr = self.game.doc.insert(
-                        root_pose,
-                        InstanceBuilder::new("Pose")
-                            .with_name(j.part1_name.clone())
-                            .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
-                            .with_property("Weight", Variant::Float32(1.0)),
-                    );
-                    pose_by_part.insert(j.part1_name.clone(), pr);
-                }
-            }
-        }
-        kf_r
+        let kf_builder = self.build_keyframe_builder(self.ui.anim.rig_ref, time, &evaluated);
+        self.game.doc.insert(clip_r, kf_builder)
     }
 
-    /// Writes `xf` into the `Pose` named `joint_name` at `time`, creating Keyframe/Pose if needed.
+    /// Writes `xf` into the `Pose` named `joint_name` at `time`, creating Keyframe/Pose in a single undo step.
     fn write_joint_pose(&mut self, clip_r: Ref, time: f32, joint_name: &str, xf: Xform) {
-        let kf_r = self.ensure_keyframe_at(clip_r, time);
-        let existing_pose = self
-            .game
-            .doc
-            .dom
-            .descendants_of(kf_r)
-            .find(|i| i.class == "Pose" && i.name == joint_name)
-            .map(|i| i.referent());
-        let cf = Variant::CFrame(xf.to_cframe());
-        if let Some(pr) = existing_pose {
-            self.game.doc.set_props(
-                "Edit Pose",
-                vec![
-                    (pr, ustr("CFrame"), cf),
-                    (pr, ustr("Weight"), Variant::Float32(1.0)),
-                ],
-                Some(format!("pose:{pr:?}")),
-            );
-        } else {
-            let parent = self
+        self.write_joint_pose_inner(clip_r, time, joint_name, xf, true);
+    }
+
+    fn write_joint_pose_inner(
+        &mut self,
+        clip_r: Ref,
+        time: f32,
+        joint_name: &str,
+        xf: Xform,
+        merge: bool,
+    ) {
+        let kfs = read_keyframes(&self.game.doc, clip_r);
+        if let Some(existing) = kfs.iter().find(|k| (k.time - time).abs() < 0.01) {
+            let kf_r = existing.kf_ref;
+            let existing_pose = self
                 .game
                 .doc
                 .dom
-                .get_by_ref(kf_r)
-                .and_then(|i| {
-                    i.children()
-                        .iter()
-                        .copied()
-                        .find(|&c| self.game.doc.class_of(c).as_deref() == Some("Pose"))
-                })
-                .unwrap_or(kf_r);
-            self.game.doc.insert(
-                parent,
-                InstanceBuilder::new("Pose")
-                    .with_name(joint_name)
-                    .with_property("CFrame", cf)
-                    .with_property("Weight", Variant::Float32(1.0)),
-            );
+                .descendants_of(kf_r)
+                .find(|i| i.class == "Pose" && i.name == joint_name)
+                .map(|i| i.referent());
+            let cf = Variant::CFrame(xf.to_cframe());
+            if let Some(pr) = existing_pose {
+                self.game.doc.set_props(
+                    "Edit Pose",
+                    vec![
+                        (pr, ustr("CFrame"), cf),
+                        (pr, ustr("Weight"), Variant::Float32(1.0)),
+                    ],
+                    if merge { Some(format!("pose:{pr:?}")) } else { None },
+                );
+            } else {
+                let parent = self
+                    .game
+                    .doc
+                    .dom
+                    .get_by_ref(kf_r)
+                    .and_then(|i| {
+                        i.children()
+                            .iter()
+                            .copied()
+                            .find(|&c| self.game.doc.class_of(c).as_deref() == Some("Pose"))
+                    })
+                    .unwrap_or(kf_r);
+                self.game.doc.insert(
+                    parent,
+                    InstanceBuilder::new("Pose")
+                        .with_name(joint_name)
+                        .with_property("CFrame", cf)
+                        .with_property("Weight", Variant::Float32(1.0)),
+                );
+            }
+        } else {
+            let mut evaluated = evaluate_clip(&kfs, time);
+            evaluated.insert(joint_name.to_string(), xf);
+            let kf_builder = self.build_keyframe_builder(self.ui.anim.rig_ref, time, &evaluated);
+            self.game.doc.insert(clip_r, kf_builder);
         }
     }
 
@@ -1278,12 +1475,24 @@ impl Editor {
             .dom
             .get_by_ref(clip_r)
             .and_then(|c| {
-                c.children().iter().copied().find(|&ch| {
-                    self.game.doc.dom.get_by_ref(ch).is_some_and(|i| {
-                        i.class == "Keyframe"
-                            && matches!(i.properties.get(&ustr("Time")), Some(Variant::Float32(t)) if (*t - time).abs() < 0.005)
+                c.children()
+                    .iter()
+                    .copied()
+                    .filter_map(|ch| {
+                        let i = self.game.doc.dom.get_by_ref(ch)?;
+                        if i.class != "Keyframe" {
+                            return None;
+                        }
+                        let t = match i.properties.get(&ustr("Time")) {
+                            Some(Variant::Float32(t)) => *t,
+                            Some(Variant::Float64(t)) => *t as f32,
+                            _ => 0.0,
+                        };
+                        let dist = (t - time).abs();
+                        (dist < 0.05).then_some((ch, dist))
                     })
-                })
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(ch, _)| ch)
             })
         else {
             return;
@@ -1335,25 +1544,27 @@ impl Editor {
                     match res {
                         Ok(id) => {
                             pub_dlg.status = PublishStatus::Success(id);
-                            let anim_id = format!("rbxassetid://{id}");
-                            if let Some(clip_r) = self.ui.anim.clip_ref {
-                                if let Some(inst) = self.game.doc.dom.get_by_ref(clip_r) {
-                                    let clip_name = inst.name.clone();
-                                    let existing_anim = self.ui.anim.rig_ref.and_then(|rr| {
-                                        self.game.doc.dom.descendants_of(rr)
-                                            .find(|d| d.class == "Animation" && d.name == clip_name)
-                                            .map(|d| d.referent())
-                                    });
-                                    let val = Variant::ContentId(rbx_dom_weak::types::ContentId::from(anim_id.clone()));
-                                    if let Some(ar) = existing_anim {
-                                        self.game.doc.set_props("Update AnimationId", vec![(ar, ustr("AnimationId"), val)], None);
-                                    } else if let Some(rr) = self.ui.anim.rig_ref {
-                                        self.game.doc.insert(
-                                            rr,
-                                            InstanceBuilder::new("Animation")
-                                                .with_name(clip_name)
-                                                .with_property("AnimationId", val),
-                                        );
+                            if pub_dlg.asset_type == "Animation" {
+                                let anim_id = format!("rbxassetid://{id}");
+                                if let Some(clip_r) = self.ui.anim.clip_ref {
+                                    if let Some(inst) = self.game.doc.dom.get_by_ref(clip_r) {
+                                        let clip_name = inst.name.clone();
+                                        let existing_anim = self.ui.anim.rig_ref.and_then(|rr| {
+                                            self.game.doc.dom.descendants_of(rr)
+                                                .find(|d| d.class == "Animation" && d.name == clip_name)
+                                                .map(|d| d.referent())
+                                        });
+                                        let val = Variant::ContentId(rbx_dom_weak::types::ContentId::from(anim_id.clone()));
+                                        if let Some(ar) = existing_anim {
+                                            self.game.doc.set_props("Update AnimationId", vec![(ar, ustr("AnimationId"), val)], None);
+                                        } else if let Some(rr) = self.ui.anim.rig_ref {
+                                            self.game.doc.insert(
+                                                rr,
+                                                InstanceBuilder::new("Animation")
+                                                    .with_name(clip_name)
+                                                    .with_property("AnimationId", val),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1469,7 +1680,7 @@ impl Editor {
             if let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
                 if self.game.doc.exists(rig_r) && self.game.doc.exists(clip_r) {
                     let kfs = read_keyframes(&self.game.doc, clip_r);
-                    let dur = clip_duration(&kfs).max(self.ui.anim.timeline_length);
+                    let dur = clip_duration(&kfs).max(self.ui.anim.timeline_length).max(0.05);
                     self.ui.anim.time += dt * self.ui.anim.speed;
                     if self.ui.anim.time > dur {
                         if self.ui.anim.looping {
@@ -1776,7 +1987,7 @@ impl Editor {
         if kfs_dur > self.ui.anim.timeline_length {
             self.ui.anim.timeline_length = kfs_dur;
         }
-        let duration = self.ui.anim.timeline_length.clamp(0.5, 120.0);
+        let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
 
         // Transport bar: separate Play & Pause (prevents stray/double tap from immediately
         // toggling Play back off after 1 frame), Stop, Loop, Speed, Scrub slider, + Add / Delete Keyframe.
@@ -1832,13 +2043,13 @@ impl Editor {
             ui.label(RichText::new("Len:").small().color(theme::TEXT_DIM));
             let len_dv = ui.add(
                 egui::DragValue::new(&mut self.ui.anim.timeline_length)
-                    .range(0.5..=120.0)
-                    .speed(0.1)
+                    .range(0.1..=120.0)
+                    .speed(0.05)
                     .suffix("s")
                     .max_decimals(2),
             );
             if len_dv.changed() {
-                self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.5, 120.0);
+                self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.1, 120.0);
                 if self.ui.anim.time > self.ui.anim.timeline_length {
                     self.ui.anim.time = self.ui.anim.timeline_length;
                 }
@@ -1846,7 +2057,7 @@ impl Editor {
             if ui.small_button("+1s").on_hover_text("Extend animation length by 1 second").clicked() {
                 self.ui.anim.timeline_length = (self.ui.anim.timeline_length + 1.0).min(120.0);
             }
-            let duration = self.ui.anim.timeline_length.clamp(0.5, 120.0);
+            let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
             let slider = ui.add(
                 egui::Slider::new(&mut self.ui.anim.time, 0.0..=duration)
                     .suffix("s")
@@ -1976,32 +2187,134 @@ impl Editor {
             );
         }
 
-        // Scrub by clicking/dragging timeline
-        if resp.clicked() || resp.dragged() {
+        // Diamond markers hit-testing, selection, horizontal retiming drag, and timeline scrubbing
+        let cy = rect.max.y - 12.0;
+        let hit_radius = if cfg!(target_os = "android") { 16.0 } else { 11.0 };
+        let find_hit_kf = |pos: Pos2| -> Option<(Ref, f32)> {
+            kfs.iter()
+                .filter_map(|kf| {
+                    let dx = (time_to_x(kf.time) - pos.x).abs();
+                    let dy = (cy - pos.y).abs();
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    (dist <= hit_radius).then_some((kf.kf_ref, kf.time, dist))
+                })
+                .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(kr, t, _)| (kr, t))
+        };
+
+        if resp.drag_started() {
+            let start_pos = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos());
+            if let Some(pos) = start_pos {
+                if let Some((kf_r, kf_t)) = find_hit_kf(pos) {
+                    self.ui.anim.dragging_kf = Some((kf_r, kf_t, kf_t));
+                    self.ui.anim.selected_kf_time = Some(kf_t);
+                    self.ui.anim.time = kf_t;
+                    self.ui.anim.playing = false;
+                    self.ui.anim.last_tick = None;
+                    self.ui.anim.pose_euler_cache = None;
+                    self.apply_live_pose(rig_r, clip_r);
+                }
+            }
+        }
+
+        if resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let frac = ((pos.x - (rect.min.x + pad_x)) / track_w).clamp(0.0, 1.0);
-                self.ui.anim.time = frac * duration;
+                if let Some((kf_r, orig_t, _cur_t)) = self.ui.anim.dragging_kf {
+                    let new_t = ((frac * duration) * 100.0).round() / 100.0;
+                    self.ui.anim.dragging_kf = Some((kf_r, orig_t, new_t));
+                    self.game
+                        .doc
+                        .set_prop_live(kf_r, ustr("Time"), Variant::Float32(new_t));
+                    self.ui.anim.time = new_t;
+                    self.ui.anim.selected_kf_time = Some(new_t);
+                    self.ui.anim.playing = false;
+                    self.ui.anim.last_tick = None;
+                    self.ui.anim.pose_euler_cache = None;
+                    self.apply_live_pose(rig_r, clip_r);
+                } else {
+                    self.ui.anim.time = frac * duration;
+                    self.ui.anim.playing = false;
+                    self.ui.anim.last_tick = None;
+                    self.ui.anim.pose_euler_cache = None;
+                    self.apply_live_pose(rig_r, clip_r);
+                }
+            }
+        }
+
+        if resp.drag_stopped()
+            || (!ui.input(|i| i.pointer.primary_down()) && self.ui.anim.dragging_kf.is_some())
+        {
+            if let Some((kf_r, orig_t, new_t)) = self.ui.anim.dragging_kf.take() {
+                if (new_t - orig_t).abs() > 1e-4 {
+                    self.game.doc.record_props(
+                        "Retime Keyframe",
+                        vec![(
+                            kf_r,
+                            ustr("Time"),
+                            Some(Variant::Float32(orig_t)),
+                            Variant::Float32(new_t),
+                        )],
+                    );
+                }
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+
+        if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some((_kf_r, kf_t)) = find_hit_kf(pos) {
+                    self.ui.anim.selected_kf_time = Some(kf_t);
+                    self.ui.anim.time = kf_t;
+                } else {
+                    let frac = ((pos.x - (rect.min.x + pad_x)) / track_w).clamp(0.0, 1.0);
+                    self.ui.anim.time = frac * duration;
+                    self.ui.anim.selected_kf_time = None;
+                }
                 self.ui.anim.playing = false;
                 self.ui.anim.last_tick = None;
+                self.ui.anim.pose_euler_cache = None;
                 self.apply_live_pose(rig_r, clip_r);
             }
         }
 
         // Diamond markers for each keyframe + event flags for KeyframeMarkers
-        let cy = rect.max.y - 12.0;
         let event_col = Color32::from_rgb(80, 210, 240);
+        let dragging_kf_ref = self.ui.anim.dragging_kf.map(|(r, _, _)| r);
         for kf in kfs {
-            let x = time_to_x(kf.time);
-            let is_near = (kf.time - self.ui.anim.time).abs() < 0.025;
-            let fill = if is_near { theme::SELECT } else { theme::WARN };
-            let r = 5.5;
+            let kf_time = match self.ui.anim.dragging_kf {
+                Some((dr, _, cur_t)) if dr == kf.kf_ref => cur_t,
+                _ => kf.time,
+            };
+            let x = time_to_x(kf_time);
+            let is_dragged = dragging_kf_ref == Some(kf.kf_ref);
+            let is_selected = is_dragged
+                || self
+                    .ui
+                    .anim
+                    .selected_kf_time
+                    .is_some_and(|st| (kf_time - st).abs() < 0.01);
+            let is_near = (kf_time - self.ui.anim.time).abs() < 0.025;
+            let fill = if is_selected || is_near {
+                theme::SELECT
+            } else {
+                theme::WARN
+            };
+            let r = if is_selected { 6.5 } else { 5.5 };
+            let stroke = if is_selected {
+                Stroke::new(1.5, Color32::WHITE)
+            } else {
+                Stroke::new(1.0, Color32::BLACK)
+            };
             let pts = vec![
                 Pos2::new(x, cy - r),
                 Pos2::new(x + r, cy),
                 Pos2::new(x, cy + r),
                 Pos2::new(x - r, cy),
             ];
-            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.0, Color32::BLACK)));
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
 
             if !kf.markers.is_empty() {
                 let flag = vec![
@@ -2051,9 +2364,13 @@ impl Editor {
             pos: Vec3::ZERO,
             rot: Mat3::IDENTITY,
         });
-        let mut rot = cur_xf.orientation_deg();
+        let mut rot = match &self.ui.anim.pose_euler_cache {
+            Some((cached_joint, cached_rot)) if cached_joint == &joint_name => *cached_rot,
+            _ => cur_xf.orientation_deg(),
+        };
         let mut pos = cur_xf.pos;
         let mut changed = false;
+        let mut any_dragging = false;
 
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Pose: {joint_name}")).strong());
@@ -2061,6 +2378,7 @@ impl Editor {
                 rot = Vec3::ZERO;
                 pos = Vec3::ZERO;
                 changed = true;
+                self.ui.anim.pose_euler_cache = None;
             }
         });
 
@@ -2078,7 +2396,10 @@ impl Editor {
                     }
                     let r = ui.add(sl);
                     slider_rects.push(r.rect.expand(8.0));
-                    if r.dragged() || r.drag_stopped() || (r.changed() && r.has_focus()) {
+                    if r.dragged() {
+                        any_dragging = true;
+                    }
+                    if r.changed() {
                         changed = true;
                     }
                 };
@@ -2108,6 +2429,12 @@ impl Editor {
                 ui.end_row();
             });
         self.game.touch.zones.direct_drag.extend(slider_rects);
+
+        if any_dragging {
+            self.ui.anim.pose_euler_cache = Some((joint_name.clone(), rot));
+        } else {
+            self.ui.anim.pose_euler_cache = None;
+        }
 
         if changed {
             let new_xf = Xform::from_orientation_deg(pos, rot);
@@ -3215,7 +3542,6 @@ impl Editor {
     /// Renders the Animation Editor inside a dockable/floating `Tab::AnimEditor`
     /// with vertical scrolling and the offline official-plugin notice banner.
     pub fn anim_editor_panel_ui(&mut self, ui: &mut egui::Ui) {
-        self.ui.anim.anim_open = true;
         self.ui.anim.anim_open = true;
         if !rustudio_core::studio_content::builtin_plugins_installed() {
             egui::Frame::new()

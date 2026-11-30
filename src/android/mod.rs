@@ -250,6 +250,7 @@ pub fn run(app: AndroidApp) {
     // desktop run keeps them; src/studio_settings.rs).
     crate::studio_settings::init(true);
     rustudio_core::rustudio_settings::init(true);
+    jni::set_display_cutout_mode(rustudio_core::rustudio_settings::display_cutout_mode() == "avoid");
     // A place or model this activity was started with (VIEW intent,
     // content: URI): copied into the app's folder and opened.
     let open = storage::launch_file(&app);

@@ -100,6 +100,14 @@ const MIN_HEIGHT: f32 = 120.0;
 /// Nothing has wanted the keyboard this long: it is asked down. Longer
 /// than a field's focus is away between two frames or two fields.
 const HIDE_AFTER: Duration = Duration::from_millis(250);
+/// Grace period after asking the soft keyboard to open during which `follow()`
+/// will never force-surrender focus due to transient `visible=false` readings.
+const OPEN_GRACE: Duration = Duration::from_millis(1500);
+/// Debounce window for transient `WindowFocused(false)` blips during IME attach.
+const UNFOCUS_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Short settle window after a significant keyboard height change so trailing
+/// pointer events from layout shifts do not drop text focus.
+const RESIZE_GRACE: Duration = Duration::from_millis(350);
 
 /// Set for the frame after the room for the keyboard changed (`reveal`).
 static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -125,6 +133,14 @@ pub struct Keyboard {
     last_read: Option<(KeyboardState, u32)>,
     /// Last `(visible, bottom_inset_px)` pushed by API 30+ `OnApplyWindowInsetsListener`.
     last_pushed_ime: Option<(bool, i32)>,
+    /// Once API 30+ push inset events arrive, stop letting stale 100 ms polls overwrite `last_read`.
+    push_insets_seen: bool,
+    /// When the keyboard was last asked to open (for `OPEN_GRACE`).
+    opened_at: Option<Instant>,
+    /// When a `WindowFocused(false)` event began (debounced so IME attach blips don't reset state).
+    unfocused_since: Option<Instant>,
+    /// When `height_px` last changed significantly (for `RESIZE_GRACE`).
+    last_resize_at: Option<Instant>,
     /// Since when the readings have been down while visible / room is made.
     zero_since: Option<Instant>,
     /// What the keyboard is up for.
@@ -244,18 +260,44 @@ impl Keyboard {
     /// With the inset, egui's bottom panels end above the keyboard: the
     /// status bar rose with it and sat over the very box being typed
     /// into, the view slid up by the keyboard's height behind it.
+    /// True briefly after a significant keyboard height transition so trailing
+    /// pointer events from layout shifts do not drop text focus.
+    pub fn is_resizing(&self) -> bool {
+        self.last_resize_at.is_some_and(|t| t.elapsed() < RESIZE_GRACE)
+    }
+
     pub fn before_frame(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, textbox: bool, game_box: bool) {
         CHANGED.store(false, Ordering::Relaxed);
+        let now = Instant::now();
+        if raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))) {
+            self.unfocused_since = None;
+        }
         if raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
-            self.shown = false;
-            self.visible = false;
-            self.last_want = None;
-            self.suppress_reopen = None;
-            self.unwanted_since = None;
-            self.up_for = None;
-            self.zero_since = None;
+            let in_open_grace = self.opened_at.is_some_and(|t| now.duration_since(t) < OPEN_GRACE);
+            if !in_open_grace {
+                self.unfocused_since.get_or_insert(now);
+                ctx.request_repaint_after(UNFOCUS_DEBOUNCE);
+            }
+        }
+        if let Some(since) = self.unfocused_since {
+            let in_open_grace = self.opened_at.is_some_and(|t| now.duration_since(t) < OPEN_GRACE);
+            if in_open_grace {
+                self.unfocused_since = None;
+            } else if now.duration_since(since) >= UNFOCUS_DEBOUNCE {
+                self.shown = false;
+                self.visible = false;
+                self.last_want = None;
+                self.suppress_reopen = None;
+                self.unwanted_since = None;
+                self.up_for = None;
+                self.zero_since = None;
+                self.opened_at = None;
+                self.unfocused_since = None;
+            }
         }
         if let Some(pushed) = super::ime_bridge::ime_visibility() {
+            self.push_insets_seen = true;
+            self.asked = None;
             if self.last_pushed_ime != Some(pushed) {
                 self.last_pushed_ime = Some(pushed);
                 let st = KeyboardState {
@@ -276,16 +318,17 @@ impl Keyboard {
             || self.height_px > 0
             || self.last_read.is_some_and(|(s, _)| s.visible || s.height_px > 0);
         if watching {
-            let now = Instant::now();
             match want {
                 Some(_) if self.focus_since.is_none() => self.focus_since = Some(now),
                 None => self.focus_since = None,
                 _ => {}
             }
-            self.take_answer(now);
-            if self.asked.is_none() && self.polled.is_none_or(|t| now.duration_since(t) >= POLL) {
-                self.polled = Some(now);
-                self.asked = Some((now, super::jni::keyboard_height_later()));
+            if !self.push_insets_seen {
+                self.take_answer(now);
+                if self.asked.is_none() && self.polled.is_none_or(|t| now.duration_since(t) >= POLL) {
+                    self.polled = Some(now);
+                    self.asked = Some((now, super::jni::keyboard_height_later()));
+                }
             }
             // The keyboard slides in after the focus (and out after it):
             // keep looking while it matters, input or none.
@@ -299,9 +342,34 @@ impl Keyboard {
             self.up_for = None;
             self.focus_since = None;
         }
+        let resizing = self.is_resizing();
+        rustudio_engine::touch_input::set_ime_resizing(resizing);
+        if resizing {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // Every frame, down (zero) or up: egui keeps the last inset given.
-        let bottom = if self.over { 0.0 } else { self.room(ctx) };
-        raw.safe_area_insets = Some(SafeAreaInsets(MarginF32 { left: 0.0, right: 0.0, top: 0.0, bottom }));
+        // Preserve display cutout safe-area insets on left/top/right/bottom when
+        // display_cutout_mode == "safe_pad".
+        let (cut_l, cut_t, cut_r, cut_b) =
+            if rustudio_core::rustudio_settings::display_cutout_mode() == "safe_pad" {
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let px = super::jni::display_cutout_insets();
+                (
+                    (px[0].max(0) as f32) / ppp,
+                    (px[1].max(0) as f32) / ppp,
+                    (px[2].max(0) as f32) / ppp,
+                    (px[3].max(0) as f32) / ppp,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+        let kb_bottom = if self.over { 0.0 } else { self.room(ctx) };
+        raw.safe_area_insets = Some(SafeAreaInsets(MarginF32 {
+            left: cut_l,
+            right: cut_r,
+            top: cut_t,
+            bottom: kb_bottom.max(cut_b),
+        }));
     }
 
     fn record_read(&mut self, state: KeyboardState) {
@@ -367,6 +435,10 @@ impl Keyboard {
             self.set_height(0);
             return;
         };
+        if self.opened_at.is_some_and(|t| now.duration_since(t) < OPEN_GRACE) {
+            self.zero_since = None;
+            return;
+        }
         let since = *self.zero_since.get_or_insert(now);
         if now.duration_since(since) < HIDDEN_FOR {
             // The hide and show of a focus move, or the slide out of a
@@ -392,6 +464,7 @@ impl Keyboard {
         self.suppress_reopen = Some(want);
         self.up_for = None;
         self.zero_since = None;
+        self.opened_at = None;
         self.set_height(0);
     }
 
@@ -415,6 +488,8 @@ impl Keyboard {
         match (want, self.shown) {
             (Some(w), false) => {
                 self.shown = true;
+                self.opened_at = Some(now);
+                self.unfocused_since = None;
                 self.last_want = Some(w);
                 self.unwanted_since = None;
                 log::info!("soft keyboard asked up for {}", match w {
@@ -435,6 +510,7 @@ impl Keyboard {
                 let for_ms = now.duration_since(since);
                 if for_ms >= HIDE_AFTER {
                     self.shown = false;
+                    self.opened_at = None;
                     self.last_want = None;
                     self.unwanted_since = None;
                     log::info!("soft keyboard asked down: nothing to type into for {} ms", for_ms.as_millis());
@@ -449,6 +525,10 @@ impl Keyboard {
 
     fn set_height(&mut self, px: i32) {
         if px != self.height_px {
+            let significant = (px - self.height_px).abs() >= 24 || (px > 0) != (self.height_px > 0);
+            if significant {
+                self.last_resize_at = Some(Instant::now());
+            }
             // Down by the keyboard's own Back as well as by `soft_input`:
             // the navigation bar it brought up goes with it.
             if px <= 0 && self.height_px > 0 {

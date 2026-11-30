@@ -37,6 +37,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
@@ -90,6 +91,7 @@ public class RustudioActivity extends NativeActivity {
     private InputManager inputManager = null;
     private InputManager.InputDeviceListener inputDeviceListener = null;
     private boolean imeOpen = false;
+    private int displayCutoutModePref = 1;
     private static final String PREF_LAST_EXIT_TS = "last_exit_info_ts_v1";
     private float lastUncapturedMouseX = Float.NaN;
     private float lastUncapturedMouseY = Float.NaN;
@@ -112,6 +114,7 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeHardwareMouseDetected(boolean active);
     static native void nativePointerCaptureChanged(boolean hasCapture);
     static native void nativeImeVisibility(boolean visible, int bottomInsetPx);
+    static native void nativeDisplayCutoutInsets(int left, int top, int right, int bottom);
     static native void nativeOnLifecycle(int state);
     static native void nativeOnTrimMemory(int level);
     static native void nativeOnSafDocumentCreated(String uri);
@@ -134,53 +137,86 @@ public class RustudioActivity extends NativeActivity {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
         w.setBackgroundDrawable(new ColorDrawable(darkBg));
-        w.setStatusBarColor(darkBg);
-        w.setNavigationBarColor(darkBg);
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= 29) {
             w.setStatusBarContrastEnforced(false);
             w.setNavigationBarContrastEnforced(false);
         }
         if (Build.VERSION.SDK_INT >= 30) {
             WindowManager.LayoutParams lp = w.getAttributes();
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            lp.layoutInDisplayCutoutMode = (displayCutoutModePref == 0)
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             w.setAttributes(lp);
-            w.setDecorFitsSystemWindows(false);
+            if (!imeOpen) {
+                w.setDecorFitsSystemWindows(false);
+            }
         } else if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = w.getAttributes();
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            lp.layoutInDisplayCutoutMode = (displayCutoutModePref == 0)
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             w.setAttributes(lp);
         }
         View decor = w.getDecorView();
         if (decor != null) {
             decor.setBackgroundColor(darkBg);
-            if (Build.VERSION.SDK_INT >= 30) {
-                if (!imeListenerInstalled) {
-                    imeListenerInstalled = true;
-                    decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-                        @Override
-                        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                            if (insets != null) {
+            if (Build.VERSION.SDK_INT >= 28 && !imeListenerInstalled) {
+                imeListenerInstalled = true;
+                decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                        if (insets != null) {
+                            if (Build.VERSION.SDK_INT >= 30) {
                                 boolean visible = insets.isVisible(WindowInsets.Type.ime());
                                 int bottom = Math.max(0, insets.getInsets(WindowInsets.Type.ime()).bottom);
-                                nativeImeVisibility(visible, bottom);
+                                try {
+                                    nativeImeVisibility(visible, bottom);
+                                } catch (Throwable ignored) {
+                                }
+                                android.graphics.Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+                                try {
+                                    nativeDisplayCutoutInsets(
+                                            Math.max(0, cut.left),
+                                            Math.max(0, cut.top),
+                                            Math.max(0, cut.right),
+                                            Math.max(0, cut.bottom)
+                                    );
+                                } catch (Throwable ignored) {
+                                }
+                            } else if (Build.VERSION.SDK_INT >= 28) {
+                                android.view.DisplayCutout dc = insets.getDisplayCutout();
+                                int l = dc != null ? Math.max(0, dc.getSafeInsetLeft()) : 0;
+                                int t = dc != null ? Math.max(0, dc.getSafeInsetTop()) : 0;
+                                int r = dc != null ? Math.max(0, dc.getSafeInsetRight()) : 0;
+                                int b = dc != null ? Math.max(0, dc.getSafeInsetBottom()) : 0;
+                                try {
+                                    nativeDisplayCutoutInsets(l, t, r, b);
+                                } catch (Throwable ignored) {
+                                }
                             }
-                            return v.onApplyWindowInsets(insets);
                         }
-                    });
+                        return v.onApplyWindowInsets(insets);
+                    }
+                });
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (!imeOpen) {
+                    WindowInsetsController ctrl = decor.getWindowInsetsController();
+                    if (ctrl != null) {
+                        ctrl.setSystemBarsAppearance(
+                                0,
+                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        );
+                        ctrl.setSystemBarsBehavior(
+                                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        );
+                        ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                    }
                 }
-                WindowInsetsController ctrl = decor.getWindowInsetsController();
-                if (ctrl != null) {
-                    ctrl.setSystemBarsAppearance(
-                            0,
-                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    );
-                    ctrl.setSystemBarsBehavior(
-                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    );
-                    ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                }
-            } else {
+            } else if (!imeOpen) {
                 decor.setSystemUiVisibility(
                         View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
@@ -344,6 +380,22 @@ public class RustudioActivity extends NativeActivity {
             hardwareMouseActive = false;
             nativeHardwareMouseDetected(false);
         }
+    }
+
+    /** Called from Rust JNI (src/android/jni.rs) to switch display cutout mode (0 = NEVER, 1 = ALWAYS/SHORT_EDGES). */
+    public void setDisplayCutoutMode(final int mode) {
+        final int clamped = (mode == 0) ? 0 : 1;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                displayCutoutModePref = clamped;
+                applyDarkFullscreenWindow();
+                Window w = getWindow();
+                if (w != null && w.getDecorView() != null) {
+                    w.getDecorView().requestApplyInsets();
+                }
+            }
+        });
     }
 
     /** Called from Rust JNI (src/android/jni.rs) to request or release capture on captureView. */
@@ -1240,13 +1292,15 @@ public class RustudioActivity extends NativeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            applyDarkFullscreenWindow();
-            if (hardwareMouseActive) {
-                activateHardwareMouseCapture();
+            if (!imeOpen) {
+                applyDarkFullscreenWindow();
+                if (hardwareMouseActive) {
+                    activateHardwareMouseCapture();
+                }
             }
         } else {
             releaseHardwareMouseCapture(false);
-            if (imeView != null) {
+            if (imeView != null && !imeOpen) {
                 imeView.resetComposing();
             }
         }
@@ -1385,18 +1439,34 @@ public class RustudioActivity extends NativeActivity {
                 imeOpen = open;
                 if (open) {
                     releaseHardwareMouseCapture(false);
+                    if (captureView != null) {
+                        captureView.setFocusable(false);
+                        captureView.setFocusableInTouchMode(false);
+                    }
                     imeView.resetComposing();
                     imeView.setFocusable(true);
                     imeView.setFocusableInTouchMode(true);
-                    imeView.requestFocus();
-                    imm.restartInput(imeView);
-                    imm.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT);
+                    imeView.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!imeOpen || imeView == null) {
+                                return;
+                            }
+                            imeView.requestFocus();
+                            imm.restartInput(imeView);
+                            imm.showSoftInput(imeView, 0);
+                        }
+                    });
                 } else {
+                    imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
                     imeView.resetComposing();
                     imeView.clearFocus();
                     imeView.setFocusable(false);
                     imeView.setFocusableInTouchMode(false);
-                    imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
+                    if (captureView != null) {
+                        captureView.setFocusable(true);
+                        captureView.setFocusableInTouchMode(true);
+                    }
                     if (hardwareMouseActive) {
                         activateHardwareMouseCapture();
                     }

@@ -185,17 +185,25 @@ impl Game {
     ) -> Option<Vec2> {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
+        let modal_open = rustudio_engine::touch_input::is_modal_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let origin_on_overlay = ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
         let secondary_down = ctx.input(|i| i.pointer.secondary_down());
         let raw_delta = raw_mouse_delta(ctx);
         // When Android hardware-mouse RMB locks cursor position and emits only
         // Event::MouseMoved(delta), egui would otherwise wait 0.8s (max_click_duration)
         // before firing drag_started_by. Start look_grab immediately on first motion.
-        let raw_drag_started = secondary_down
+        let raw_drag_started = !modal_open
+            && !origin_on_overlay
+            && secondary_down
             && raw_delta.is_some_and(|d| d.length_sq() > 0.0)
             && ctx
                 .input(|i| i.pointer.press_origin())
                 .is_some_and(|p| resp.rect.contains(p));
-        if (resp.drag_started_by(PointerButton::Secondary) || raw_drag_started) && self.look_grab.is_none() {
+        if !modal_open && !origin_on_overlay && (resp.drag_started_by(PointerButton::Secondary) || raw_drag_started) && self.look_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.press_origin())
                 .or(resp.hover_pos())
@@ -226,7 +234,7 @@ impl Game {
         let Some(grab) = self.look_grab.as_mut() else {
             return None;
         };
-        if !secondary_down {
+        if !secondary_down || modal_open {
             let (start, confined, moved) = (grab.start, grab.confined, grab.moving > 0);
             self.look_grab = None;
             if moved {

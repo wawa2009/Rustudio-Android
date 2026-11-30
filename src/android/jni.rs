@@ -1019,6 +1019,71 @@ pub fn hardware_input_devices() -> Result<HardwareInput> {
     })
 }
 
+/// Sets Android window `layoutInDisplayCutoutMode` via `RustudioActivity.setDisplayCutoutMode`.
+/// `avoid_cutout == true` uses `LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER` (0),
+/// `false` uses `ALWAYS` (API 30+) / `SHORT_EDGES` (API 28-29) (1).
+pub fn set_display_cutout_mode(avoid_cutout: bool) {
+    if sdk_int() < 28 {
+        return;
+    }
+    let mode = if avoid_cutout { 0 } else { 1 };
+    let _ = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setDisplayCutoutMode"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(mode)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Current display cutout insets `[left, top, right, bottom]` in physical pixels.
+/// Prefers the instant push from `OnApplyWindowInsetsListener`, falling back to
+/// `getRootWindowInsets()` before the first callback arrives.
+pub fn display_cutout_insets() -> [i32; 4] {
+    if let Some(px) = super::ime_bridge::display_cutout_insets_px() {
+        return px;
+    }
+    if sdk_int() < 28 {
+        return [0; 4];
+    }
+    with_activity(|env, activity| {
+        let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+        let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+        let insets = env
+            .call_method(&decor, jni_str!("getRootWindowInsets"), jni_sig!("()Landroid/view/WindowInsets;"), &[])?
+            .l()?;
+        if insets.is_null() {
+            return Ok([0; 4]);
+        }
+        if sdk_int() >= 30 {
+            let cutout = env
+                .call_static_method(jni_str!("android/view/WindowInsets$Type"), jni_str!("displayCutout"), jni_sig!("()I"), &[])?
+                .i()?;
+            let (l, t, r, b) = read_insets(env, &insets, cutout)?;
+            Ok([l.max(0), t.max(0), r.max(0), b.max(0)])
+        } else {
+            let cutout = env
+                .call_method(&insets, jni_str!("getDisplayCutout"), jni_sig!("()Landroid/view/DisplayCutout;"), &[])?
+                .l()?;
+            if cutout.is_null() {
+                return Ok([0; 4]);
+            }
+            let get = |env: &mut Env, name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
+                env.call_method(&cutout, name, jni_sig!("()I"), &[])?.i()
+            };
+            Ok([
+                get(env, jni_str!("getSafeInsetLeft"))?.max(0),
+                get(env, jni_str!("getSafeInsetTop"))?.max(0),
+                get(env, jni_str!("getSafeInsetRight"))?.max(0),
+                get(env, jni_str!("getSafeInsetBottom"))?.max(0),
+            ])
+        }
+    })
+    .unwrap_or([0; 4])
+}
+
 /// Requests or releases Android API 26+ pointer capture on RustudioActivity's captureView.
 pub fn set_pointer_capture(capture: bool) {
     if sdk_int() < 26 {

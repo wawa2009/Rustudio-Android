@@ -565,6 +565,358 @@ fn read_skin(
     Some(Skin { bones, corner_bones, corner_weights, corner_vertex, vertex_bones, vertex_weights })
 }
 
+/// Bone definition for [`encode_mesh_v4_skinned`]: name, optional parent bone
+/// index, and bind-pose frame in mesh space (rotation matrix + position).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinBoneInput {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub rot: glam::Mat3,
+    pub pos: Vec3,
+}
+
+/// Per-vertex skinning envelope for [`encode_mesh_v4_skinned`]: up to four
+/// `(bone_index, weight)` influences.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SkinWeightInput {
+    pub bones: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+/// Quantizes up to 4 float weights into `u8` values that sum to exactly 255
+/// (falling back to `[255, 0, 0, 0]` on bone 0 if all weights are zero).
+fn quantize_skin_weights(input: SkinWeightInput, num_bones: usize) -> ([u16; 4], [u8; 4]) {
+    let mut clean_bones = [0u16; 4];
+    let mut clean_w = [0.0f32; 4];
+    let mut sum = 0.0f32;
+    for k in 0..4 {
+        let w = input.weights[k];
+        if w.is_finite() && w > 0.0 && (input.bones[k] as usize) < num_bones {
+            clean_bones[k] = input.bones[k];
+            clean_w[k] = w;
+            sum += w;
+        }
+    }
+    if sum <= 1e-6 {
+        return ([0, 0, 0, 0], [255, 0, 0, 0]);
+    }
+    let mut raw = [0.0f32; 4];
+    let mut q = [0u8; 4];
+    let mut q_sum = 0u32;
+    for k in 0..4 {
+        raw[k] = (clean_w[k] / sum) * 255.0;
+        q[k] = raw[k].floor().clamp(0.0, 255.0) as u8;
+        q_sum += q[k] as u32;
+    }
+    let mut rem = 255i32 - q_sum as i32;
+    // Distribute remaining weight by largest fractional part.
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by(|&a, &b| {
+        let fa = raw[a] - (q[a] as f32);
+        let fb = raw[b] - (q[b] as f32);
+        fb.partial_cmp(&fa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for &k in &order {
+        if rem <= 0 {
+            break;
+        }
+        if clean_w[k] > 0.0 && q[k] < 255 {
+            q[k] += 1;
+            rem -= 1;
+        }
+    }
+    while rem > 0 {
+        // Fallback if rounding still left residual.
+        let mut best = 0;
+        for k in 1..4 {
+            if q[k] > q[best] {
+                best = k;
+            }
+        }
+        if q[best] < 255 {
+            q[best] += 1;
+            rem -= 1;
+        } else {
+            break;
+        }
+    }
+    (clean_bones, q)
+}
+
+/// Encodes a de-indexed triangle mesh (3 vertices per face) with optional
+/// vertex colors and skinning into Roblox binary `"version 4.00"` mesh bytes
+/// matching the exact layout decoded by `parse_v4` / `read_skin`.
+///
+/// When `bones` has more than 26 entries, faces are automatically chunked into
+/// contiguous 72-byte bone subsets of at most 26 bones each.
+pub fn encode_mesh_v4_skinned(
+    positions: &[Vec3],
+    normals: &[Vec3],
+    uvs: &[Vec2],
+    colors: Option<&[[u8; 4]]>,
+    bones: &[SkinBoneInput],
+    weights: &[SkinWeightInput],
+) -> Vec<u8> {
+    let num_faces = positions.len() / 3;
+    let num_verts = num_faces * 3;
+    let num_bones = bones.len().min(u16::MAX as usize);
+
+    // Build null-terminated bone name table and per-bone name offsets.
+    let mut bone_names = Vec::<u8>::new();
+    let mut name_offsets = Vec::<u32>::with_capacity(num_bones);
+    for b in bones.iter().take(num_bones) {
+        name_offsets.push(bone_names.len() as u32);
+        for &byte in b.name.as_bytes() {
+            if byte != 0 {
+                bone_names.push(byte);
+            }
+        }
+        bone_names.push(0);
+    }
+
+    // Quantize per-vertex weights and partition faces into <=26-bone subsets.
+    struct SubsetDef {
+        faces_begin: u32,
+        faces_len: u32,
+        verts_begin: u32,
+        verts_len: u32,
+        bones: Vec<u16>,
+    }
+
+    let mut subsets: Vec<SubsetDef> = Vec::new();
+    let mut envelopes: Vec<[u8; 8]> = Vec::new();
+
+    if num_bones > 0 && num_faces > 0 {
+        envelopes.resize(num_verts, [0, 0, 0, 0, 255, 0, 0, 0]);
+        let mut q_bones = Vec::with_capacity(num_verts);
+        let mut q_weights = Vec::with_capacity(num_verts);
+        for v in 0..num_verts {
+            let w_in = weights.get(v).copied().unwrap_or_default();
+            let (bs, ws) = quantize_skin_weights(w_in, num_bones);
+            q_bones.push(bs);
+            q_weights.push(ws);
+        }
+
+        if num_bones <= 26 {
+            let bone_table: Vec<u16> = (0..num_bones as u16).collect();
+            for v in 0..num_verts {
+                let bs = q_bones[v];
+                let ws = q_weights[v];
+                envelopes[v] = [
+                    bs[0] as u8,
+                    bs[1] as u8,
+                    bs[2] as u8,
+                    bs[3] as u8,
+                    ws[0],
+                    ws[1],
+                    ws[2],
+                    ws[3],
+                ];
+            }
+            subsets.push(SubsetDef {
+                faces_begin: 0,
+                faces_len: num_faces as u32,
+                verts_begin: 0,
+                verts_len: num_verts as u32,
+                bones: bone_table,
+            });
+        } else {
+            let mut cur_faces_begin = 0usize;
+            let mut cur_bones: Vec<u16> = Vec::new();
+
+            let flush_subset = |subsets: &mut Vec<SubsetDef>,
+                                envelopes: &mut [[u8; 8]],
+                                q_bones: &[[u16; 4]],
+                                q_weights: &[[u8; 4]],
+                                faces_begin: usize,
+                                faces_end: usize,
+                                bone_table: Vec<u16>| {
+                if faces_end <= faces_begin {
+                    return;
+                }
+                let verts_begin = faces_begin * 3;
+                let verts_end = faces_end * 3;
+                for v in verts_begin..verts_end {
+                    let bs = q_bones[v];
+                    let ws = q_weights[v];
+                    let mut local = [0u8; 4];
+                    for k in 0..4 {
+                        if ws[k] > 0 {
+                            local[k] = bone_table
+                                .iter()
+                                .position(|&b| b == bs[k])
+                                .unwrap_or(0) as u8;
+                        }
+                    }
+                    envelopes[v] = [
+                        local[0], local[1], local[2], local[3], ws[0], ws[1], ws[2], ws[3],
+                    ];
+                }
+                subsets.push(SubsetDef {
+                    faces_begin: faces_begin as u32,
+                    faces_len: (faces_end - faces_begin) as u32,
+                    verts_begin: verts_begin as u32,
+                    verts_len: (verts_end - verts_begin) as u32,
+                    bones: bone_table,
+                });
+            };
+
+            for f in 0..num_faces {
+                // Collect distinct bones referenced by this triangle's 3 vertices.
+                let mut tri_bones = Vec::<u16>::with_capacity(12);
+                for c in 0..3 {
+                    let v = f * 3 + c;
+                    for k in 0..4 {
+                        if q_weights[v][k] > 0 {
+                            let b = q_bones[v][k];
+                            if !tri_bones.contains(&b) {
+                                tri_bones.push(b);
+                            }
+                        }
+                    }
+                }
+                let added = tri_bones.iter().filter(|b| !cur_bones.contains(b)).count();
+                if !cur_bones.is_empty() && cur_bones.len() + added > 26 {
+                    let done_bones = std::mem::take(&mut cur_bones);
+                    flush_subset(
+                        &mut subsets,
+                        &mut envelopes,
+                        &q_bones,
+                        &q_weights,
+                        cur_faces_begin,
+                        f,
+                        done_bones,
+                    );
+                    cur_faces_begin = f;
+                }
+                for b in tri_bones {
+                    if !cur_bones.contains(&b) {
+                        cur_bones.push(b);
+                    }
+                }
+            }
+            if cur_faces_begin < num_faces {
+                if cur_bones.is_empty() {
+                    cur_bones.push(0);
+                }
+                flush_subset(
+                    &mut subsets,
+                    &mut envelopes,
+                    &q_bones,
+                    &q_weights,
+                    cur_faces_begin,
+                    num_faces,
+                    cur_bones,
+                );
+            }
+        }
+    }
+
+    let num_lods: u16 = 2;
+    let num_subsets = subsets.len().min(u16::MAX as usize);
+    let est_size = 13
+        + 24
+        + num_verts * 40
+        + envelopes.len() * 8
+        + num_faces * 12
+        + (num_lods as usize) * 4
+        + num_bones * 60
+        + bone_names.len()
+        + num_subsets * 72;
+    let mut out = Vec::with_capacity(est_size);
+
+    // Version header
+    out.extend_from_slice(b"version 4.00
+");
+
+    // 24-byte v4.00 binary header
+    out.extend_from_slice(&24u16.to_le_bytes()); // header_size
+    out.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+    out.extend_from_slice(&(num_verts as u32).to_le_bytes());
+    out.extend_from_slice(&(num_faces as u32).to_le_bytes());
+    out.extend_from_slice(&num_lods.to_le_bytes());
+    out.extend_from_slice(&(num_bones as u16).to_le_bytes());
+    out.extend_from_slice(&(bone_names.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(num_subsets as u16).to_le_bytes());
+    out.push(0); // high_quality_lod_count
+    out.push(0); // padding
+
+    // 40-byte vertices: pos(12), nrm(12), uv(8), tangent(4), rgba(4)
+    for i in 0..num_verts {
+        let p = positions[i];
+        let n = normals.get(i).copied().unwrap_or(Vec3::Y);
+        let uv = uvs.get(i).copied().unwrap_or(Vec2::ZERO);
+        let col = colors
+            .and_then(|c| c.get(i).copied())
+            .unwrap_or(WHITE);
+        for f in [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&[127u8, 127, 127, 255]); // tangent
+        out.extend_from_slice(&col);
+    }
+
+    // 8-byte skinning envelopes (only when num_bones > 0)
+    if num_bones > 0 {
+        for env in &envelopes {
+            out.extend_from_slice(env);
+        }
+    }
+
+    // 12-byte faces
+    for f in 0..num_faces {
+        let base = (f * 3) as u32;
+        out.extend_from_slice(&base.to_le_bytes());
+        out.extend_from_slice(&(base + 1).to_le_bytes());
+        out.extend_from_slice(&(base + 2).to_le_bytes());
+    }
+
+    // 4-byte LOD offsets: [0, num_faces]
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(num_faces as u32).to_le_bytes());
+
+    // 60-byte SkinBone records, bone name table, and 72-byte bone subsets
+    if num_bones > 0 {
+        for (idx, b) in bones.iter().take(num_bones).enumerate() {
+            out.extend_from_slice(&name_offsets[idx].to_le_bytes());
+            let parent_u16 = b
+                .parent
+                .filter(|&p| p < num_bones)
+                .map(|p| p as u16)
+                .unwrap_or(0xFFFF);
+            out.extend_from_slice(&parent_u16.to_le_bytes());
+            out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // lod_parent_idx
+            out.extend_from_slice(&1.0f32.to_le_bytes()); // culling
+            // 3x3 rotation row-major: R00 R01 R02 R10 R11 R12 R20 R21 R22
+            let row_major = [
+                b.rot.x_axis.x, b.rot.y_axis.x, b.rot.z_axis.x,
+                b.rot.x_axis.y, b.rot.y_axis.y, b.rot.z_axis.y,
+                b.rot.x_axis.z, b.rot.y_axis.z, b.rot.z_axis.z,
+            ];
+            for f in row_major {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [b.pos.x, b.pos.y, b.pos.z] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&bone_names);
+        for s in subsets.iter().take(num_subsets) {
+            out.extend_from_slice(&s.faces_begin.to_le_bytes());
+            out.extend_from_slice(&s.faces_len.to_le_bytes());
+            out.extend_from_slice(&s.verts_begin.to_le_bytes());
+            out.extend_from_slice(&s.verts_len.to_le_bytes());
+            out.extend_from_slice(&(s.bones.len() as u32).to_le_bytes());
+            for slot in 0..26 {
+                let bone_id = s.bones.get(slot).copied().unwrap_or(0xFFFF);
+                out.extend_from_slice(&bone_id.to_le_bytes());
+            }
+        }
+    }
+
+    out
+}
+
 /// Versions 6.00/7.00: a sequence of chunks, each an 8-byte ASCII type, u32
 /// chunk version, u32 data size, then the data. Geometry lives in `COREMESH`
 /// (v1: u32 vertex count, 40-byte vertices, u32 face count, u32x3 faces; v2 is
@@ -2484,6 +2836,123 @@ mod facs_tests {
         );
         let asset = union_mesh(&doc2, u2r).expect("CSGDictionaryService lookup");
         assert!(asset.id.starts_with("rbxtemp://rustudio/union/"));
+    }
+}
+
+
+#[cfg(test)]
+mod v4_skinned_encoder_tests {
+    use super::*;
+
+    #[test]
+    fn encode_mesh_v4_skinned_round_trip() {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        ];
+        let normals = vec![Vec3::Z; 6];
+        let uvs = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+        ];
+        let rot1 = glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let bones = vec![
+            SkinBoneInput {
+                name: "Root".into(),
+                parent: None,
+                rot: glam::Mat3::IDENTITY,
+                pos: Vec3::new(0.0, 0.0, 0.0),
+            },
+            SkinBoneInput {
+                name: "UpperArm".into(),
+                parent: Some(0),
+                rot: rot1,
+                pos: Vec3::new(0.0, 1.5, -0.25),
+            },
+        ];
+        let weights = vec![
+            SkinWeightInput { bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinWeightInput { bones: [0, 1, 0, 0], weights: [0.5, 0.5, 0.0, 0.0] },
+            SkinWeightInput { bones: [1, 0, 0, 0], weights: [0.75, 0.25, 0.0, 0.0] },
+            SkinWeightInput { bones: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinWeightInput { bones: [0, 1, 0, 0], weights: [0.25, 0.75, 0.0, 0.0] },
+            SkinWeightInput { bones: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+        ];
+
+        let bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let parsed = parse(&bytes).expect("parse encoded v4 skinned mesh");
+        assert_eq!(parsed.positions.len(), 6);
+        let skin = parsed.skin.expect("skin present after round-trip");
+        assert_eq!(skin.bones.len(), 2);
+        assert_eq!(skin.bones[0].name, "Root");
+        assert_eq!(skin.bones[0].parent, None);
+        assert_eq!(skin.bones[1].name, "UpperArm");
+        assert_eq!(skin.bones[1].parent, Some(0));
+        assert!((skin.bones[1].pos - Vec3::new(0.0, 1.5, -0.25)).length() < 1e-6);
+        assert!((skin.bones[1].rot.x_axis - rot1.x_axis).length() < 1e-6);
+        assert!((skin.bones[1].rot.y_axis - rot1.y_axis).length() < 1e-6);
+        assert!((skin.bones[1].rot.z_axis - rot1.z_axis).length() < 1e-6);
+
+        // Every vertex's quantized weights sum to 255.
+        assert_eq!(skin.vertex_weights.len(), 6);
+        for w in &skin.vertex_weights {
+            let sum: u32 = w.iter().map(|&x| x as u32).sum();
+            assert_eq!(sum, 255);
+        }
+        // Check mixed weight vertex 1 (~0.5 / 0.5 on bones 0 and 1).
+        assert_eq!(skin.corner_bones[1][0], 0);
+        assert_eq!(skin.corner_bones[1][1], 1);
+        assert!((skin.corner_weights[1][0] - 0.5).abs() < 0.01);
+        assert!((skin.corner_weights[1][1] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn encode_mesh_v4_skinned_chunks_over_26_bones() {
+        let num_bones = 32usize;
+        let bones: Vec<SkinBoneInput> = (0..num_bones)
+            .map(|i| SkinBoneInput {
+                name: format!("Bone_{i}"),
+                parent: if i == 0 { None } else { Some(i - 1) },
+                rot: glam::Mat3::IDENTITY,
+                pos: Vec3::new(0.0, i as f32 * 0.1, 0.0),
+            })
+            .collect();
+        // One triangle per bone, weighted 100% to that bone.
+        let mut positions = Vec::with_capacity(num_bones * 3);
+        let mut normals = Vec::with_capacity(num_bones * 3);
+        let mut uvs = Vec::with_capacity(num_bones * 3);
+        let mut weights = Vec::with_capacity(num_bones * 3);
+        for i in 0..num_bones {
+            let y = i as f32;
+            positions.extend_from_slice(&[
+                Vec3::new(0.0, y, 0.0),
+                Vec3::new(1.0, y, 0.0),
+                Vec3::new(0.0, y + 0.5, 0.0),
+            ]);
+            normals.extend_from_slice(&[Vec3::Z; 3]);
+            uvs.extend_from_slice(&[Vec2::ZERO; 3]);
+            weights.extend_from_slice(&[SkinWeightInput {
+                bones: [i as u16, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            }; 3]);
+        }
+
+        let bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let parsed = parse(&bytes).expect("parse 32-bone chunked v4 mesh");
+        let skin = parsed.skin.expect("skin present");
+        assert_eq!(skin.bones.len(), num_bones);
+        for i in 0..num_bones {
+            assert_eq!(skin.corner_bones[i * 3][0], i as u16);
+            assert!((skin.corner_weights[i * 3][0] - 1.0).abs() < 1e-5);
+        }
     }
 }
 

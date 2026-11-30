@@ -1172,9 +1172,6 @@ impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
-        let root = doc
-            .find_named(model, "HumanoidRootPart")
-            .unwrap_or_else(Ref::none);
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
@@ -1187,6 +1184,53 @@ impl Rig {
                 Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
             })
             .collect();
+        // Resolve root part in priority order:
+        // 1. HumanoidRootPart
+        // 2. Model.PrimaryPart
+        // 3. Topological root of Motor6D/AnimationConstraint graph (a Part0 that is never a Part1)
+        // 4. First BasePart hosting Bones
+        let root = doc
+            .find_named(model, "HumanoidRootPart")
+            .or_else(|| match doc.prop(model, "PrimaryPart") {
+                Some(Variant::Ref(r)) if r.is_some() && doc.exists(r) => Some(r),
+                _ => None,
+            })
+            .or_else(|| {
+                let anim_joints: Vec<&Joint> = motors
+                    .iter()
+                    .filter(|j| {
+                        matches!(
+                            doc.class_of(j.motor).as_deref(),
+                            Some("Motor6D" | "AnimationConstraint")
+                        )
+                    })
+                    .collect();
+                let part1s: std::collections::HashSet<Ref> =
+                    anim_joints.iter().map(|j| j.part1).collect();
+                anim_joints
+                    .iter()
+                    .find(|j| j.part0.is_some() && doc.exists(j.part0) && !part1s.contains(&j.part0))
+                    .map(|j| j.part0)
+            })
+            .or_else(|| {
+                doc.dom
+                    .descendants_of(model)
+                    .filter(|i| i.class == "Bone")
+                    .find_map(|bone| {
+                        let mut cur = bone.parent();
+                        while cur.is_some() && cur != model {
+                            if doc
+                                .class_of(cur)
+                                .is_some_and(|c| doc::is_a(&c, "BasePart"))
+                            {
+                                return Some(cur);
+                            }
+                            cur = doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+                        }
+                        None
+                    })
+            })
+            .unwrap_or_else(Ref::none);
         // Order so every joint's Part0 is placed before it is used.
         let mut placed = vec![root];
         let mut ordered = Vec::new();

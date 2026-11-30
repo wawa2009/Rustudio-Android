@@ -1321,9 +1321,9 @@ impl Document {
             match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
                 Ok(dom) => Ok(dom),
                 Err(first_err) => {
-                    // Fallback for Roblox Cloud / legacy XML places whose <CoordinateFrame> or
-                    // <CFrame> blocks omit zero off-diagonal tags or reorder <R00>..<R22>.
-                    if let Some(fixed) = normalize_cframe_xml(trimmed) {
+                    // Fallback for Roblox Cloud / legacy XML places whose composite property
+                    // tags omit default components, reorder child elements, or include attributes/comments.
+                    if let Some(fixed) = normalize_roblox_xml(trimmed) {
                         rbx_xml::from_reader_default(Cursor::new(fixed))
                             .map_err(|e| e.to_string())
                     } else {
@@ -2668,129 +2668,523 @@ impl Document {
 }
 
 
-/// Rewrites `<CoordinateFrame ...>...</CoordinateFrame>` and `<CFrame ...>...</CFrame>` blocks
-/// so all 12 components (`X, Y, Z, R00..R22`) appear in the canonical order required by `rbx_xml`,
-/// filling any omitted components with `CFrame::identity()` defaults.
-fn normalize_cframe_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+/// XML-aware normalizer for Roblox XML (`.rbxlx` / `.rbxmx`) files.
+///
+/// Rewrites composite Roblox XML property blocks into `rbx_xml 3.0.1`'s exact
+/// canonical child-element order, supplying Roblox defaults for omitted child
+/// elements, handling attributes on child tags and self-closing `<X/>` tags,
+/// and ignoring XML comments inside composite blocks.
+///
+/// Preserves `<![CDATA[...]]>`, `<ProtectedString>`, `<string>`,
+/// `<BinaryString>`, and `<!-- ... -->` comments completely untouched.
+fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
-    const TAGS: [&str; 12] = [
-        "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
-    ];
-    const DEFAULTS: [&str; 12] = [
-        "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0", "1",
-    ];
-
+    let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut changed = false;
-    // Cache the next occurrence of each tag so a missing tag (e.g. `<CFrame` in a
-    // 20 MB `.rbxlx` with 30,000 `<CoordinateFrame>`s) is scanned at most once (O(N), not O(N^2)).
-    let mut next_cf = text.find("<CoordinateFrame");
-    let mut next_c = text.find("<CFrame");
 
-    while pos < text.len() {
-        if let Some(i) = next_cf {
-            if i < pos {
-                next_cf = text[pos..].find("<CoordinateFrame").map(|r| pos + r);
-            }
-        }
-        if let Some(i) = next_c {
-            if i < pos {
-                next_c = text[pos..].find("<CFrame").map(|r| pos + r);
-            }
-        }
-        let (start, tag_name) = match (next_cf, next_c) {
-            (Some(a), Some(b)) => if a <= b { (a, "CoordinateFrame") } else { (b, "CFrame") },
-            (Some(a), None) => (a, "CoordinateFrame"),
-            (None, Some(b)) => (b, "CFrame"),
-            (None, None) => {
-                out.push_str(&text[pos..]);
-                break;
-            }
-        };
-        out.push_str(&text[pos..start]);
-
-        let after_name = start + 1 + tag_name.len();
-        let next_ch = text[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
-            out.push_str(&text[start..after_name]);
-            pos = after_name;
-            continue;
-        }
-        let Some(open_end_rel) = text[start..].find('>') else {
-            out.push_str(&text[start..]);
+    while pos < b.len() {
+        let Some(rel_lt) = text[pos..].find('<') else {
+            out.push_str(&text[pos..]);
             break;
         };
-        let open_end = start + open_end_rel + 1;
-        if text[..open_end].ends_with("/>") {
-            out.push_str(&text[start..open_end]);
+        let lt = pos + rel_lt;
+        out.push_str(&text[pos..lt]);
+
+        let rest = &text[lt..];
+        // XML comment: preserve verbatim.
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(b.len(), |i| lt + i + 3);
+            out.push_str(&text[lt..end]);
+            pos = end;
+            continue;
+        }
+        // CDATA section: preserve verbatim.
+        if rest.starts_with("<![CDATA[") {
+            let end = rest.find("]]>").map_or(b.len(), |i| lt + i + 3);
+            out.push_str(&text[lt..end]);
+            pos = end;
+            continue;
+        }
+        // Processing instruction: preserve verbatim.
+        if rest.starts_with("<?") {
+            let end = rest.find("?>").map_or(b.len(), |i| lt + i + 2);
+            out.push_str(&text[lt..end]);
+            pos = end;
+            continue;
+        }
+        // Declaration (e.g. <!DOCTYPE ...>): preserve verbatim.
+        if rest.starts_with("<!") {
+            let end = find_tag_end(text, lt).map_or(b.len(), |i| i + 1);
+            out.push_str(&text[lt..end]);
+            pos = end;
+            continue;
+        }
+        // Closing tag: preserve verbatim.
+        if rest.starts_with("</") {
+            let end = find_tag_end(text, lt).map_or(b.len(), |i| i + 1);
+            out.push_str(&text[lt..end]);
+            pos = end;
+            continue;
+        }
+
+        // Opening or self-closing tag.
+        let Some(gt) = find_tag_end(text, lt) else {
+            out.push_str(rest);
+            break;
+        };
+        let open_end = gt + 1;
+        let open_slice = &text[lt..open_end];
+        let tag_name = parse_tag_name(&text[lt + 1..gt]);
+        let self_closing = text[lt..gt].trim_end().ends_with('/');
+
+        if self_closing || tag_name.is_empty() {
+            out.push_str(open_slice);
             pos = open_end;
             continue;
         }
-        let close_tag = format!("</{tag_name}>");
-        let Some(close_rel) = text[open_end..].find(&close_tag) else {
-            out.push_str(&text[start..]);
-            break;
-        };
-        let inner = &text[open_end..open_end + close_rel];
-        let close_end = open_end + close_rel + close_tag.len();
 
-        // Parse child tags inside this CoordinateFrame / CFrame block.
-        let mut vals: [Option<&str>; 12] = [None; 12];
-        let mut ip = 0;
-        let mut ok = true;
-        let mut found_any = false;
-        while ip < inner.len() {
-            let trimmed = inner[ip..].trim_start();
-            ip = inner.len() - trimmed.len();
-            if ip >= inner.len() {
-                break;
+        // Opaque string/script/binary elements: preserve entire body untouched.
+        if matches!(tag_name, "ProtectedString" | "string" | "BinaryString") {
+            if let Some((_inner_end, close_end)) = find_matching_close_tag(text, open_end, tag_name) {
+                out.push_str(&text[lt..close_end]);
+                pos = close_end;
+            } else {
+                out.push_str(open_slice);
+                pos = open_end;
             }
-            if !inner[ip..].starts_with('<') {
-                ok = false;
-                break;
-            }
-            let Some(gt) = inner[ip..].find('>') else {
-                ok = false;
-                break;
-            };
-            let child_name = inner[ip + 1..ip + gt].trim();
-            let Some(idx) = TAGS.iter().position(|t| t.eq_ignore_ascii_case(child_name)) else {
-                ok = false;
-                break;
-            };
-            let val_start = ip + gt + 1;
-            let child_close = format!("</{child_name}>");
-            let Some(cend) = inner[val_start..].find(&child_close) else {
-                ok = false;
-                break;
-            };
-            vals[idx] = Some(inner[val_start..val_start + cend].trim());
-            found_any = true;
-            ip = val_start + cend + child_close.len();
+            continue;
         }
 
-        if ok && found_any {
-            out.push_str(&text[start..open_end]);
-            for i in 0..12 {
-                let v = vals[i].unwrap_or(DEFAULTS[i]);
-                out.push('<');
-                out.push_str(TAGS[i]);
-                out.push('>');
-                out.push_str(v);
-                out.push_str("</");
-                out.push_str(TAGS[i]);
-                out.push('>');
+        // Composite Roblox XML property tags to normalize.
+        if is_composite_roblox_tag(tag_name) {
+            if let Some((inner_end, close_end)) = find_matching_close_tag(text, open_end, tag_name) {
+                let inner = &text[open_end..inner_end];
+                if let Some(norm) = normalize_composite_inner(tag_name, inner) {
+                    if norm != inner {
+                        out.push_str(open_slice);
+                        out.push_str(&norm);
+                        out.push_str("</");
+                        out.push_str(tag_name);
+                        out.push('>');
+                        changed = true;
+                        pos = close_end;
+                        continue;
+                    }
+                }
+                out.push_str(&text[lt..close_end]);
+                pos = close_end;
+                continue;
             }
-            out.push_str(&close_tag);
-            changed = true;
-        } else {
-            out.push_str(&text[start..close_end]);
         }
-        pos = close_end;
+
+        out.push_str(open_slice);
+        pos = open_end;
     }
 
     changed.then(|| out.into_bytes())
+}
+
+fn is_composite_roblox_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "CoordinateFrame"
+            | "CFrame"
+            | "OptionalCoordinateFrame"
+            | "Vector3"
+            | "Vector3int16"
+            | "Vector2"
+            | "Vector2int16"
+            | "UDim"
+            | "UDim2"
+            | "Rect2D"
+            | "Ray"
+            | "Color3"
+            | "PhysicalProperties"
+            | "Font"
+    )
+}
+
+fn parse_tag_name(s: &str) -> &str {
+    let end = s
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Finds the byte index of the closing `>` for the tag starting at `lt`,
+/// ignoring `>` inside single- or double-quoted attribute values.
+fn find_tag_end(text: &str, lt: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = lt + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the matching `</tag_name>` starting at `start` (right after `<tag_name ...>`),
+/// skipping comments, CDATA sections, and nested `<tag_name>` elements.
+/// Returns `(inner_end, close_end)`.
+fn find_matching_close_tag(text: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let mut pos = start;
+    let mut depth: usize = 1;
+    while pos < text.len() {
+        let rel = text[pos..].find('<')?;
+        let lt = pos + rel;
+        let rest = &text[lt..];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map_or(text.len(), |i| lt + i + 3);
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            pos = rest.find("]]>").map_or(text.len(), |i| lt + i + 3);
+            continue;
+        }
+        if rest.starts_with("<?") {
+            pos = rest.find("?>").map_or(text.len(), |i| lt + i + 2);
+            continue;
+        }
+        if rest.starts_with("</") {
+            let gt = find_tag_end(text, lt)?;
+            let close_name = parse_tag_name(text[lt + 2..gt].trim_start());
+            if close_name.eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((lt, gt + 1));
+                }
+            }
+            pos = gt + 1;
+            continue;
+        }
+        let gt = find_tag_end(text, lt)?;
+        let open_name = parse_tag_name(&text[lt + 1..gt]);
+        let self_closing = text[lt..gt].trim_end().ends_with('/');
+        if !self_closing && open_name.eq_ignore_ascii_case(tag_name) {
+            depth += 1;
+        }
+        pos = gt + 1;
+    }
+    None
+}
+
+/// Parses direct child elements inside a composite block, ignoring whitespace and XML comments.
+/// Returns `None` if non-whitespace text appears outside child tags or XML is malformed.
+fn parse_child_elements(inner: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < inner.len() {
+        let trimmed = inner[pos..].trim_start();
+        pos = inner.len() - trimmed.len();
+        if pos >= inner.len() {
+            break;
+        }
+        let rest = &inner[pos..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            pos += end + 3;
+            continue;
+        }
+        if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") || rest.starts_with("<?") {
+            return None;
+        }
+        let gt = find_tag_end(inner, pos)?;
+        let name = parse_tag_name(&inner[pos + 1..gt]);
+        if name.is_empty() {
+            return None;
+        }
+        let self_closing = inner[pos..gt].trim_end().ends_with('/');
+        if self_closing {
+            out.push((name, ""));
+            pos = gt + 1;
+        } else {
+            let (inner_end, close_end) = find_matching_close_tag(inner, gt + 1, name)?;
+            out.push((name, &inner[gt + 1..inner_end]));
+            pos = close_end;
+        }
+    }
+    Some(out)
+}
+
+/// Strips XML comments from a scalar child element body and trims whitespace.
+fn clean_scalar(raw: &str) -> String {
+    if !raw.contains("<!--") {
+        return raw.trim().to_owned();
+    }
+    let mut s = String::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < raw.len() {
+        if let Some(rel) = raw[pos..].find("<!--") {
+            s.push_str(&raw[pos..pos + rel]);
+            let after = pos + rel + 4;
+            if let Some(end) = raw[after..].find("-->") {
+                pos = after + end + 3;
+            } else {
+                break;
+            }
+        } else {
+            s.push_str(&raw[pos..]);
+            break;
+        }
+    }
+    s.trim().to_owned()
+}
+
+fn normalize_flat(children: &[(&str, &str)], tags: &[&str], defaults: &[&str]) -> Option<String> {
+    let mut vals: Vec<Option<String>> = vec![None; tags.len()];
+    for &(name, raw) in children {
+        let idx = tags.iter().position(|t| t.eq_ignore_ascii_case(name))?;
+        let cleaned = clean_scalar(raw);
+        vals[idx] = if cleaned.is_empty() { None } else { Some(cleaned) };
+    }
+    let mut out = String::new();
+    for (i, &tag) in tags.iter().enumerate() {
+        let v = vals[i].as_deref().unwrap_or(defaults[i]);
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        out.push_str(v);
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+    }
+    Some(out)
+}
+
+fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
+    const CFRAME_TAGS: [&str; 12] = [
+        "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
+    ];
+    const CFRAME_DEFAULTS: [&str; 12] = [
+        "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0", "1",
+    ];
+    const VEC3_TAGS: [&str; 3] = ["X", "Y", "Z"];
+    const VEC3_DEFAULTS: [&str; 3] = ["0", "0", "0"];
+    const VEC2_TAGS: [&str; 2] = ["X", "Y"];
+    const VEC2_DEFAULTS: [&str; 2] = ["0", "0"];
+
+    let children = parse_child_elements(inner)?;
+
+    match tag {
+        "CoordinateFrame" | "CFrame" => {
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS)
+        }
+        "OptionalCoordinateFrame" => {
+            if children.is_empty() {
+                return None;
+            }
+            if children.len() == 1 && children[0].0.eq_ignore_ascii_case("CFrame") {
+                let inner_children = parse_child_elements(children[0].1)?;
+                let norm = normalize_flat(&inner_children, &CFRAME_TAGS, &CFRAME_DEFAULTS)?;
+                Some(format!("<CFrame>{norm}</CFrame>"))
+            } else {
+                // Bare X/Y/Z/R00..R22 directly inside OptionalCoordinateFrame: wrap in <CFrame>.
+                let norm = normalize_flat(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS)?;
+                Some(format!("<CFrame>{norm}</CFrame>"))
+            }
+        }
+        "Vector3" | "Vector3int16" => {
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &VEC3_TAGS, &VEC3_DEFAULTS)
+        }
+        "Vector2" | "Vector2int16" => {
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &VEC2_TAGS, &VEC2_DEFAULTS)
+        }
+        "UDim" => {
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &["S", "O"], &["0", "0"])
+        }
+        "UDim2" => {
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &["XS", "XO", "YS", "YO"], &["0", "0", "0", "0"])
+        }
+        "Rect2D" => {
+            if children.is_empty() {
+                return None;
+            }
+            let mut min_raw: Option<&str> = None;
+            let mut max_raw: Option<&str> = None;
+            for &(name, raw) in &children {
+                if name.eq_ignore_ascii_case("min") {
+                    min_raw = Some(raw);
+                } else if name.eq_ignore_ascii_case("max") {
+                    max_raw = Some(raw);
+                } else {
+                    return None;
+                }
+            }
+            let min_norm = match min_raw {
+                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC2_TAGS, &VEC2_DEFAULTS)?,
+                None => "<X>0</X><Y>0</Y>".to_owned(),
+            };
+            let max_norm = match max_raw {
+                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC2_TAGS, &VEC2_DEFAULTS)?,
+                None => "<X>0</X><Y>0</Y>".to_owned(),
+            };
+            Some(format!("<min>{min_norm}</min><max>{max_norm}</max>"))
+        }
+        "Ray" => {
+            if children.is_empty() {
+                return None;
+            }
+            let mut origin_raw: Option<&str> = None;
+            let mut dir_raw: Option<&str> = None;
+            for &(name, raw) in &children {
+                if name.eq_ignore_ascii_case("origin") {
+                    origin_raw = Some(raw);
+                } else if name.eq_ignore_ascii_case("direction") {
+                    dir_raw = Some(raw);
+                } else {
+                    return None;
+                }
+            }
+            let origin_norm = match origin_raw {
+                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC3_TAGS, &VEC3_DEFAULTS)?,
+                None => "<X>0</X><Y>0</Y><Z>0</Z>".to_owned(),
+            };
+            let dir_norm = match dir_raw {
+                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC3_TAGS, &VEC3_DEFAULTS)?,
+                None => "<X>0</X><Y>0</Y><Z>0</Z>".to_owned(),
+            };
+            Some(format!("<origin>{origin_norm}</origin><direction>{dir_norm}</direction>"))
+        }
+        "Color3" => {
+            // Preserve packed integer <Color3>4294967295</Color3> untouched;
+            // only normalize when child tags (<R>, <G>, <B>) are present.
+            if children.is_empty() {
+                return None;
+            }
+            normalize_flat(&children, &["R", "G", "B"], &["0", "0", "0"])
+        }
+        "PhysicalProperties" => {
+            if children.is_empty() {
+                return None;
+            }
+            let mut custom_physics: Option<String> = None;
+            let mut density: Option<String> = None;
+            let mut friction: Option<String> = None;
+            let mut elasticity: Option<String> = None;
+            let mut friction_weight: Option<String> = None;
+            let mut elasticity_weight: Option<String> = None;
+            let mut acoustic_absorption: Option<String> = None;
+            let mut has_acoustic = false;
+
+            for &(name, raw) in &children {
+                let v = clean_scalar(raw);
+                let opt = if v.is_empty() { None } else { Some(v) };
+                if name.eq_ignore_ascii_case("CustomPhysics") {
+                    custom_physics = opt;
+                } else if name.eq_ignore_ascii_case("Density") {
+                    density = opt;
+                } else if name.eq_ignore_ascii_case("Friction") {
+                    friction = opt;
+                } else if name.eq_ignore_ascii_case("Elasticity") {
+                    elasticity = opt;
+                } else if name.eq_ignore_ascii_case("FrictionWeight") {
+                    friction_weight = opt;
+                } else if name.eq_ignore_ascii_case("ElasticityWeight") {
+                    elasticity_weight = opt;
+                } else if name.eq_ignore_ascii_case("AcousticAbsorption") {
+                    has_acoustic = true;
+                    acoustic_absorption = opt;
+                } else {
+                    return None;
+                }
+            }
+
+            if custom_physics
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                let mut out = format!(
+                    "<CustomPhysics>true</CustomPhysics><Density>{}</Density><Friction>{}</Friction><Elasticity>{}</Elasticity><FrictionWeight>{}</FrictionWeight><ElasticityWeight>{}</ElasticityWeight>",
+                    density.as_deref().unwrap_or("0.7"),
+                    friction.as_deref().unwrap_or("0.3"),
+                    elasticity.as_deref().unwrap_or("0.5"),
+                    friction_weight.as_deref().unwrap_or("1"),
+                    elasticity_weight.as_deref().unwrap_or("1"),
+                );
+                if has_acoustic {
+                    out.push_str("<AcousticAbsorption>");
+                    out.push_str(acoustic_absorption.as_deref().unwrap_or("1"));
+                    out.push_str("</AcousticAbsorption>");
+                }
+                Some(out)
+            } else {
+                Some("<CustomPhysics>false</CustomPhysics>".to_owned())
+            }
+        }
+        "Font" => {
+            if children.is_empty() {
+                return None;
+            }
+            let mut family: Option<String> = None;
+            let mut weight: Option<String> = None;
+            let mut style: Option<String> = None;
+            let mut has_cached = false;
+            let mut cached_face_id: Option<String> = None;
+
+            for &(name, raw) in &children {
+                if name.eq_ignore_ascii_case("Family") {
+                    let trimmed = clean_scalar(raw);
+                    family = if trimmed.is_empty() { None } else { Some(trimmed) };
+                } else if name.eq_ignore_ascii_case("Weight") {
+                    let v = clean_scalar(raw);
+                    weight = if v.is_empty() { None } else { Some(v) };
+                } else if name.eq_ignore_ascii_case("Style") {
+                    let v = clean_scalar(raw);
+                    style = if v.is_empty() { None } else { Some(v) };
+                } else if name.eq_ignore_ascii_case("CachedFaceId") {
+                    has_cached = true;
+                    let trimmed = clean_scalar(raw);
+                    cached_face_id = if trimmed.is_empty() { None } else { Some(trimmed) };
+                } else {
+                    return None;
+                }
+            }
+
+            let mut out = format!(
+                "<Family>{}</Family><Weight>{}</Weight><Style>{}</Style>",
+                family.as_deref().unwrap_or("<null></null>"),
+                weight.as_deref().unwrap_or("400"),
+                style.as_deref().unwrap_or("Normal"),
+            );
+            if has_cached {
+                out.push_str("<CachedFaceId>");
+                out.push_str(cached_face_id.as_deref().unwrap_or("<null></null>"));
+                out.push_str("</CachedFaceId>");
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -3589,6 +3983,267 @@ mod lighting_time_tests {
         assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("24:00:00".into())));
         assert_eq!(lighting_time_twin("Part", "ClockTime", &Variant::Float32(1.0)), None);
         assert_eq!(crate::mech::parse_time_of_day("07:45:30"), Some(7.0 + 45.0 / 60.0 + 30.0 / 3600.0));
+    }
+}
+
+#[cfg(test)]
+mod roblox_xml_normalization_tests {
+    use super::*;
+    use rbx_dom_weak::types::{
+        Color3, CustomPhysicalProperties, Font, FontStyle, FontWeight, Matrix3,
+        PhysicalProperties, Ray, Rect, UDim, UDim2, Vector2, Vector3int16,
+    };
+
+    fn first_child(dom: &WeakDom) -> &rbx_dom_weak::Instance {
+        let root = dom.root();
+        dom.get_by_ref(root.children()[0]).unwrap()
+    }
+
+    #[test]
+    fn sparse_vector3_omitting_x_decodes_without_start_element_y_error() {
+        // Exact reproduction of rbx_xml 3.0.1 StartElement(Y) failure on sparse <Vector3>.
+        let xml = r#"<roblox version="4">
+            <Item class="AlignPosition" referent="RBX0">
+                <Properties>
+                    <string name="Name">TestAttachment</string>
+                    <Vector3 name="Position"><Y>10</Y><Z>-5</Z></Vector3>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("sparse Vector3 should decode");
+        let inst = first_child(&dom);
+        assert_eq!(
+            inst.properties.get(&ustr("Position")),
+            Some(&Variant::Vector3(Vector3::new(0.0, 10.0, -5.0)))
+        );
+    }
+
+    #[test]
+    fn reordered_vector3_and_sparse_vector2_and_vector3int16() {
+        let xml = r#"<roblox version="4">
+            <Item class="AlignPosition" referent="RBX0">
+                <Properties>
+                    <Vector3 name="Position"><Y>2</Y><Z>3</Z><X>1</X></Vector3>
+                </Properties>
+            </Item>
+            <Item class="Frame" referent="RBX1">
+                <Properties>
+                    <Vector2 name="AnchorPoint"><Y>0.5</Y></Vector2>
+                </Properties>
+            </Item>
+            <Item class="TerrainRegion" referent="RBX2">
+                <Properties>
+                    <Vector3int16 name="ExtentsMax"><Z>-7</Z><X/></Vector3int16>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("reordered/sparse vectors should decode");
+        let children = dom.root().children();
+        let att = dom.get_by_ref(children[0]).unwrap();
+        let frame = dom.get_by_ref(children[1]).unwrap();
+        let grid = dom.get_by_ref(children[2]).unwrap();
+        assert_eq!(
+            att.properties.get(&ustr("Position")),
+            Some(&Variant::Vector3(Vector3::new(1.0, 2.0, 3.0)))
+        );
+        assert_eq!(
+            frame.properties.get(&ustr("AnchorPoint")),
+            Some(&Variant::Vector2(Vector2::new(0.0, 0.5)))
+        );
+        assert_eq!(
+            grid.properties.get(&ustr("ExtentsMax")),
+            Some(&Variant::Vector3int16(Vector3int16::new(0, 0, -7)))
+        );
+    }
+
+    #[test]
+    fn nested_rect2d_and_ray_with_reordered_and_sparse_children() {
+        let xml = r#"<roblox version="4">
+            <Item class="ImageLabel" referent="RBX0">
+                <Properties>
+                    <Rect2D name="SliceCenter">
+                        <max><Y>200</Y><X>100</X></max>
+                        <min><Y>12.5</Y></min>
+                    </Rect2D>
+                </Properties>
+            </Item>
+            <Item class="RayValue" referent="RBX1">
+                <Properties>
+                    <Ray name="Value">
+                        <direction><Z>-1</Z></direction>
+                        <origin><Y>5</Y><X>2</X></origin>
+                    </Ray>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("nested Rect2D and Ray should decode");
+        let children = dom.root().children();
+        let img = dom.get_by_ref(children[0]).unwrap();
+        let ray_val = dom.get_by_ref(children[1]).unwrap();
+        assert_eq!(
+            img.properties.get(&ustr("SliceCenter")),
+            Some(&Variant::Rect(Rect {
+                min: Vector2::new(0.0, 12.5),
+                max: Vector2::new(100.0, 200.0),
+            }))
+        );
+        assert_eq!(
+            ray_val.properties.get(&ustr("Value")),
+            Some(&Variant::Ray(Ray {
+                origin: Vector3::new(2.0, 5.0, 0.0),
+                direction: Vector3::new(0.0, 0.0, -1.0),
+            }))
+        );
+    }
+
+    #[test]
+    fn udim2_and_color3_both_child_tag_and_packed_integer_forms() {
+        let xml = r#"<roblox version="4">
+            <Item class="Frame" referent="RBX0">
+                <Properties>
+                    <UDim2 name="Size"><YO>48</YO><XS>0.5</XS></UDim2>
+                    <Color3 name="BackgroundColor3"><B>0.75</B><R>0.25</R></Color3>
+                    <Color3 name="BorderColor3">4294967295</Color3>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("UDim2 and both Color3 forms should decode");
+        let frame = first_child(&dom);
+        assert_eq!(
+            frame.properties.get(&ustr("Size")),
+            Some(&Variant::UDim2(UDim2::new(UDim::new(0.5, 0), UDim::new(0.0, 48))))
+        );
+        assert_eq!(
+            frame.properties.get(&ustr("BackgroundColor3")),
+            Some(&Variant::Color3(Color3::new(0.25, 0.0, 0.75)))
+        );
+        assert_eq!(
+            frame.properties.get(&ustr("BorderColor3")),
+            Some(&Variant::Color3(Color3::new(1.0, 1.0, 1.0)))
+        );
+    }
+
+    #[test]
+    fn coordinate_frame_with_child_attributes_comments_and_optional_cframe() {
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <CoordinateFrame name="CFrame">
+                        <!-- sparse + reordered + child attrs -->
+                        <Y type="float">25</Y>
+                        <R00 attr="diag">1</R00>
+                        <X/>
+                        <Z unit="studs">-3</Z>
+                    </CoordinateFrame>
+                </Properties>
+            </Item>
+            <Item class="Model" referent="RBX1">
+                <Properties>
+                    <OptionalCoordinateFrame name="WorldPivotData">
+                        <Y>4</Y>
+                        <Z>8</Z>
+                    </OptionalCoordinateFrame>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("CoordinateFrame & OptionalCoordinateFrame should decode");
+        let children = dom.root().children();
+        let part = dom.get_by_ref(children[0]).unwrap();
+        let model = dom.get_by_ref(children[1]).unwrap();
+        assert_eq!(
+            part.properties.get(&ustr("CFrame")),
+            Some(&Variant::CFrame(CFrame::new(
+                Vector3::new(0.0, 25.0, -3.0),
+                Matrix3::identity(),
+            )))
+        );
+        assert_eq!(
+            model.properties.get(&ustr("WorldPivotData")),
+            Some(&Variant::OptionalCFrame(Some(CFrame::new(
+                Vector3::new(0.0, 4.0, 8.0),
+                Matrix3::identity(),
+            ))))
+        );
+    }
+
+    #[test]
+    fn physical_properties_and_font_reordered_and_sparse() {
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties">
+                        <AcousticAbsorption>2.5</AcousticAbsorption>
+                        <Elasticity>0.2</Elasticity>
+                        <CustomPhysics>true</CustomPhysics>
+                        <Density>1.5</Density>
+                    </PhysicalProperties>
+                </Properties>
+            </Item>
+            <Item class="TextLabel" referent="RBX1">
+                <Properties>
+                    <Font name="FontFace">
+                        <Style>Italic</Style>
+                        <CachedFaceId><url>rbxasset://fonts/SourceSansPro-Italic.ttf</url></CachedFaceId>
+                        <Family><url>rbxasset://fonts/families/SourceSansPro.json</url></Family>
+                        <Weight>700</Weight>
+                    </Font>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("PhysicalProperties & Font should decode");
+        let children = dom.root().children();
+        let part = dom.get_by_ref(children[0]).unwrap();
+        let lbl = dom.get_by_ref(children[1]).unwrap();
+        assert_eq!(
+            part.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Custom(
+                CustomPhysicalProperties::new(1.5, 0.3, 0.2, 1.0, 1.0, 2.5)
+            )))
+        );
+        assert_eq!(
+            lbl.properties.get(&ustr("FontFace")),
+            Some(&Variant::Font(Font {
+                family: "rbxasset://fonts/families/SourceSansPro.json".to_owned(),
+                weight: FontWeight::Bold,
+                style: FontStyle::Italic,
+                cached_face_id: Some("rbxasset://fonts/SourceSansPro-Italic.ttf".to_owned()),
+            }))
+        );
+    }
+
+    #[test]
+    fn protected_string_cdata_preserved_untouched_alongside_sparse_vector3() {
+        let script_source = r#"local xml = [[<Vector3 name="Fake"><Y>999</Y></Vector3>]]
+local cf = "<CoordinateFrame><Z>42</Z></CoordinateFrame>"
+-- </ProtectedString> fake closing tag inside CDATA
+return xml, cf"#;
+        let xml = format!(
+            r#"<roblox version="4">
+                <Item class="Script" referent="RBX0">
+                    <Properties>
+                        <string name="Name">MyScript</string>
+                        <ProtectedString name="Source"><![CDATA[{script_source}]]></ProtectedString>
+                    </Properties>
+                </Item>
+                <Item class="AlignPosition" referent="RBX1">
+                    <Properties>
+                        <Vector3 name="Position"><Y>10</Y><Z>-5</Z></Vector3>
+                    </Properties>
+                </Item>
+            </roblox>"#
+        );
+        let dom = Document::decode(xml.as_bytes()).expect("ProtectedString CDATA + sparse Vector3 should decode");
+        let root_children = dom.root().children();
+        let script_inst = dom.get_by_ref(root_children[0]).unwrap();
+        let att_inst = dom.get_by_ref(root_children[1]).unwrap();
+        assert_eq!(
+            script_inst.properties.get(&ustr("Source")),
+            Some(&Variant::String(script_source.to_owned()))
+        );
+        assert_eq!(
+            att_inst.properties.get(&ustr("Position")),
+            Some(&Variant::Vector3(Vector3::new(0.0, 10.0, -5.0)))
+        );
     }
 }
 

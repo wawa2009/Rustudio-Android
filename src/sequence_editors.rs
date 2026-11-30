@@ -386,7 +386,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| {
-            let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
+            let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag());
         });
 
     egui::Area::new(egui::Id::new("cseq_dialog"))
@@ -395,7 +395,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
         .fixed_pos(init_pos)
         .show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
-            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click());
+            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click_and_drag());
             let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();
             let font = FontId::proportional(if compact { 11.5 } else { UI_FONT });
@@ -435,7 +435,9 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             }
 
             let track = Rect::from_min_size(Pos2::new(bar.min.x, bar.max.y), Vec2::new(bar.width(), track_h));
-            let track_resp = ui.interact(track.expand2(Vec2::new(14.0, 2.0)), ui.id().with("cseq_track"), Sense::click_and_drag());
+            let track_hit = track.expand2(Vec2::new(14.0, 2.0));
+            crate::color_editors::push_modal_direct_drag(ctx, track_hit);
+            let track_resp = ui.interact(track_hit, ui.id().with("cseq_track"), Sense::click_and_drag());
             if track_resp.drag_started() || track_resp.clicked() {
                 if let Some(pos) = track_resp.interact_pointer_pos() {
                     let hit = d
@@ -491,6 +493,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             let strip_w = if compact { 22.0 } else { 18.0 };
 
             let field = Rect::from_min_size(Pos2::new(o.x + pad, main_top), Vec2::new(field_w, main_h));
+            crate::color_editors::push_modal_direct_drag(ctx, field);
             sunken(&p, field);
             p.image(tex, field, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let fresp = ui.interact(field, ui.id().with("cseq_field"), Sense::click_and_drag());
@@ -525,7 +528,9 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             smesh.add_triangle(0, 1, 2);
             smesh.add_triangle(0, 2, 3);
             p.add(smesh);
-            let sresp = ui.interact(strip.expand2(Vec2::new(8.0, 0.0)), ui.id().with("cseq_strip"), Sense::click_and_drag());
+            let strip_hit = strip.expand2(Vec2::new(8.0, 0.0));
+            crate::color_editors::push_modal_direct_drag(ctx, strip_hit);
+            let sresp = ui.interact(strip_hit, ui.id().with("cseq_strip"), Sense::click_and_drag());
             if let Some(q) = sresp.interact_pointer_pos().filter(|_| sresp.is_pointer_button_down_on() || sresp.clicked()) {
                 let prev = c3_to_u8(d.keypoints[d.selected].color);
                 let sh = (strip.height() - 1.0).max(1.0);
@@ -854,7 +859,7 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| {
-            let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
+            let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag());
         });
 
     egui::Area::new(egui::Id::new("nseq_dialog"))
@@ -863,7 +868,7 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
         .fixed_pos(init_pos)
         .show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
-            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click());
+            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click_and_drag());
             let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();
             let font = FontId::proportional(if compact { 11.5 } else { UI_FONT });
@@ -934,7 +939,9 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
             p.add(Shape::line(pts, Stroke::new(2.0, ACCENT)));
 
             // Pointer interaction on canvas
-            let cresp = ui.interact(canvas.expand(8.0), ui.id().with("nseq_canvas"), Sense::click_and_drag());
+            let canvas_hit = canvas.expand(8.0);
+            crate::color_editors::push_modal_direct_drag(ctx, canvas_hit);
+            let cresp = ui.interact(canvas_hit, ui.id().with("nseq_canvas"), Sense::click_and_drag());
             if cresp.drag_started() || cresp.clicked() {
                 if let Some(pos) = cresp.interact_pointer_pos() {
                     let mut hit: Option<(usize, DragPart)> = d

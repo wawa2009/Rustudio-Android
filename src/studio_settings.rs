@@ -1164,7 +1164,7 @@ impl Dialog {
             let vresp = ui.interact(
                 vr,
                 egui::Id::new(("rustudio_option_value", i)),
-                if disabled || matches!(o.kind, OptKind::IntRange { .. }) { Sense::hover() } else { Sense::click() },
+                if disabled || matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) { Sense::hover() } else { Sense::click() },
             );
             if ui.clip_rect().intersects(vr) {
                 self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
@@ -1379,6 +1379,33 @@ impl Dialog {
                         if resp.changed() {
                             rs::set_int(o.key, cur);
                         }
+                    }
+                }
+                (OptKind::Action { button }, Shown::Action) => {
+                    let btn_w = ui
+                        .fonts_mut(|f| f.layout_no_wrap(button.to_string(), font.clone(), tc).size().x)
+                        + 18.0;
+                    let br = Rect::from_min_max(
+                        Pos2::new(vx + 2.0, top.min.y + 1.0),
+                        Pos2::new((vx + 2.0 + btn_w).min(top.max.x - 2.0), top.max.y - 2.0),
+                    );
+                    let bresp = ui.interact(
+                        br,
+                        egui::Id::new(("rustudio_option_action", i)),
+                        if disabled { Sense::hover() } else { Sense::click() },
+                    );
+                    let fill = if disabled {
+                        c::ROW
+                    } else if bresp.hovered() {
+                        c::LIST_HOVER.gamma_multiply(1.2)
+                    } else {
+                        c::BUTTON
+                    };
+                    p.rect_filled(br, 2.0, fill);
+                    p.rect_stroke(br, 2.0, egui::Stroke::new(1.0, c::TEXT_DIM.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                    p.text(br.center(), egui::Align2::CENTER_CENTER, button, font.clone(), tc);
+                    if !disabled && bresp.clicked() && o.key == "virtual_mouse_reset_layout" {
+                        rs::request_virtual_mouse_reset();
                     }
                 }
                 _ => {}

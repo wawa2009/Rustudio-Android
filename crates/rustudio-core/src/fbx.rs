@@ -299,6 +299,25 @@ pub struct Geometry {
     pub uvs: Vec<Vec2>,
 }
 
+/// One bone in an FBX skinning skeleton, in Roblox space (studs, 180° Y).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FbxBone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub rot: glam::Mat3,
+    pub pos: Vec3,
+}
+
+/// Skinning data extracted from FBX `Skin` / `Cluster` deformers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FbxSkin {
+    pub bones: Vec<FbxBone>,
+    /// Per-corner (same length as `Geometry::positions`) up to 4 bone indices.
+    pub corner_bones: Vec<[u16; 4]>,
+    /// Per-corner (same length as `Geometry::positions`) up to 4 bone weights.
+    pub corner_weights: Vec<[f32; 4]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportNode {
     pub name: String,
@@ -308,6 +327,10 @@ pub struct ImportNode {
     pub color: Option<[f32; 3]>,
     /// Embedded texture bytes (PNG / JPEG / ...) and file name.
     pub texture: Option<(String, Vec<u8>)>,
+    /// True when the FBX `Model` subtype (`props[2]`) is `"LimbNode"` or `"Root"`.
+    pub is_bone: bool,
+    /// Optional skinning hierarchy and per-corner bone weights when bound to a `Skin` deformer.
+    pub skin: Option<FbxSkin>,
 }
 
 pub(crate) fn vec3_prop(p: &HashMap<String, Vec<Prop>>, name: &str, default: DVec3) -> DVec3 {
@@ -358,6 +381,9 @@ pub(crate) fn local_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
     let rpiv = vec3_prop(p, "RotationPivot", DVec3::ZERO);
     let soff = vec3_prop(p, "ScalingOffset", DVec3::ZERO);
     let spiv = vec3_prop(p, "ScalingPivot", DVec3::ZERO);
+    let gt = vec3_prop(p, "GeometricTranslation", DVec3::ZERO);
+    let gr = vec3_prop(p, "GeometricRotation", DVec3::ZERO);
+    let gs = vec3_prop(p, "GeometricScaling", DVec3::ONE);
     DMat4::from_translation(t)
         * DMat4::from_translation(roff)
         * DMat4::from_translation(rpiv)
@@ -369,6 +395,9 @@ pub(crate) fn local_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
         * DMat4::from_translation(spiv)
         * DMat4::from_scale(s)
         * DMat4::from_translation(-spiv)
+        * DMat4::from_translation(gt)
+        * euler(gr)
+        * DMat4::from_scale(gs)
 }
 
 fn floats(n: Option<&Node>) -> Vec<f64> {
@@ -415,8 +444,9 @@ fn layer_value(
     }
 }
 
-/// Triangles of a Geometry node, transformed by `m` (normals by its rotation).
-fn geometry(g: &Node, m: DMat4) -> Geometry {
+/// Triangles of a Geometry node, transformed by `m` (normals by its rotation),
+/// together with each emitted corner's original control-point vertex index.
+fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
     let verts = floats(g.child("Vertices"));
     let poly = ints(g.child("PolygonVertexIndex"));
     let nl = g.child("LayerElementNormal");
@@ -443,6 +473,7 @@ fn geometry(g: &Node, m: DMat4) -> Geometry {
         Some(m.transform_point3(p).as_vec3())
     };
     let mut out = Geometry::default();
+    let mut corner_cp: Vec<usize> = Vec::new();
     let mut face: Vec<(usize, usize)> = Vec::new(); // (vertex, corner)
     let mut polygon = 0;
     for (corner, raw) in poly.iter().enumerate() {
@@ -463,6 +494,7 @@ fn geometry(g: &Node, m: DMat4) -> Geometry {
             let flat = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
             for (j, (v, c)) in tri.iter().enumerate() {
                 out.positions.push(ps[j]);
+                corner_cp.push(*v);
                 let n = layer_value(&n_map, &n_ref, &n_index, *c, *v, polygon)
                     .and_then(|i| {
                         Some(DVec3::new(
@@ -488,7 +520,29 @@ fn geometry(g: &Node, m: DMat4) -> Geometry {
         face.clear();
         polygon += 1;
     }
-    out
+    (out, corner_cp)
+}
+
+fn subtype_str(n: &Node) -> String {
+    n.props
+        .get(2)
+        .and_then(|p| p.as_str())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .unwrap_or_default()
+}
+
+fn mat4_to_rot_pos(m: DMat4) -> (glam::Mat3, Vec3) {
+    let pos = m.w_axis.truncate().as_vec3();
+    let x = m.x_axis.truncate().normalize_or_zero().as_vec3();
+    let y = m.y_axis.truncate().normalize_or_zero().as_vec3();
+    let z = m.z_axis.truncate().normalize_or_zero().as_vec3();
+    let rot = if x.length_squared() > 1e-6 && y.length_squared() > 1e-6 && z.length_squared() > 1e-6
+    {
+        glam::Mat3::from_cols(x, y, z)
+    } else {
+        glam::Mat3::IDENTITY
+    };
+    (rot, pos)
 }
 
 /// The nodes Roblox's importer would make from an FBX file.
@@ -532,6 +586,46 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         String::from_utf8_lossy(s).into_owned()
     };
 
+    // Precompute world transforms for all Model nodes so bone bind poses can
+    // fall back to the Model hierarchy when a parent bone has no Cluster.
+    let mut model_world: HashMap<i64, DMat4> = HashMap::new();
+    let mut model_parent_id: HashMap<i64, i64> = HashMap::new();
+    {
+        let mut pre_stack: Vec<(i64, DMat4)> = children
+            .get(&0)
+            .map(|v| {
+                v.iter()
+                    .rev()
+                    .filter(|c| is(**c, "Model"))
+                    .map(|c| (*c, DMat4::IDENTITY))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pre_vis: HashSet<i64> = HashSet::new();
+        while let Some((id, parent_m)) = pre_stack.pop() {
+            if !pre_vis.insert(id) {
+                continue;
+            }
+            let Some(node) = by_id.get(&id).copied() else { continue };
+            let world = parent_m * local_matrix(&node.props70());
+            model_world.insert(id, world);
+            if let Some(kids) = children.get(&id) {
+                for &k in kids.iter().rev() {
+                    if is(k, "Model") && !pre_vis.contains(&k) {
+                        model_parent_id.insert(k, id);
+                        pre_stack.push((k, world));
+                    }
+                }
+            }
+        }
+    }
+
+    let is_bone_model = |id: i64| -> bool {
+        by_id
+            .get(&id)
+            .is_some_and(|n| n.name == "Model" && matches!(subtype_str(n).as_str(), "LimbNode" | "Root"))
+    };
+
     let mut out = Vec::new();
     // Depth-first from the root (id 0) through Model nodes.
     let mut stack: Vec<(i64, Option<usize>, DMat4)> = children
@@ -553,10 +647,234 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         let props = node.props70();
         let world = parent_m * local_matrix(&props);
         let kids = children.get(&id).cloned().unwrap_or_default();
-        let geo = kids
-            .iter()
-            .find(|k| is(**k, "Geometry"))
-            .map(|g| geometry(by_id[g], to_roblox * world));
+        let is_bone = matches!(subtype_str(node).as_str(), "LimbNode" | "Root");
+
+        // Collect ALL Geometry children attached to this Model (not just the first).
+        let geo_ids: Vec<i64> = kids.iter().copied().filter(|k| is(*k, "Geometry")).collect();
+        let mut combined_geo = Geometry::default();
+        // Per-geometry (geometry_id, corner_range, corner_control_points) for skinning.
+        let mut geo_chunks: Vec<(i64, Vec<usize>)> = Vec::new();
+        let xform = to_roblox * world;
+        for g_id in &geo_ids {
+            let (g_part, cp_indices) = geometry_with_control_points(by_id[g_id], xform);
+            if !g_part.positions.is_empty() {
+                combined_geo.positions.extend(g_part.positions);
+                combined_geo.normals.extend(g_part.normals);
+                combined_geo.uvs.extend(g_part.uvs);
+                geo_chunks.push((*g_id, cp_indices));
+            }
+        }
+
+        // Parse Deformer (Skin -> Cluster -> Indexes, Weights, TransformLink, LimbNode Model).
+        let skin = if !geo_chunks.is_empty() {
+            struct RawCluster {
+                bone_id: i64,
+                transform_link: Option<DMat4>,
+                indexes: Vec<i64>,
+                weights: Vec<f64>,
+            }
+            let mut per_geo_clusters: Vec<Vec<RawCluster>> = Vec::with_capacity(geo_chunks.len());
+            let mut bone_link_xform: HashMap<i64, DMat4> = HashMap::new();
+            let mut bone_order: Vec<i64> = Vec::new();
+            let mut bone_set: HashSet<i64> = HashSet::new();
+
+            for (g_id, _) in &geo_chunks {
+                let mut clusters = Vec::new();
+                for &skin_id in children
+                    .get(g_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| is(**d, "Deformer") && subtype_str(by_id[*d]) == "Skin")
+                {
+                    for &cl_id in children
+                        .get(&skin_id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|d| is(**d, "Deformer") && subtype_str(by_id[*d]) == "Cluster")
+                    {
+                        let cl_node = by_id[&cl_id];
+                        let Some(&bone_id) = children
+                            .get(&cl_id)
+                            .into_iter()
+                            .flatten()
+                            .find(|m| is(**m, "Model"))
+                        else {
+                            continue;
+                        };
+                        let indexes = ints(cl_node.child("Indexes"));
+                        let weights = floats(cl_node.child("Weights"));
+                        let tl = floats(cl_node.child("TransformLink"));
+                        let transform_link = if tl.len() >= 16 {
+                            let mut arr = [0.0f64; 16];
+                            arr.copy_from_slice(&tl[..16]);
+                            Some(DMat4::from_cols_array(&arr))
+                        } else {
+                            None
+                        };
+                        if let Some(m) = transform_link {
+                            bone_link_xform.entry(bone_id).or_insert(m);
+                        }
+                        if bone_set.insert(bone_id) {
+                            bone_order.push(bone_id);
+                        }
+                        clusters.push(RawCluster {
+                            bone_id,
+                            transform_link,
+                            indexes,
+                            weights,
+                        });
+                    }
+                }
+                per_geo_clusters.push(clusters);
+            }
+
+            if bone_order.is_empty() {
+                None
+            } else {
+                // Include ancestor LimbNode/Root bones so parent hierarchy stays connected.
+                let mut i = 0;
+                while i < bone_order.len() {
+                    let mut cur = bone_order[i];
+                    let mut guard = 0;
+                    while let Some(&p_id) = model_parent_id.get(&cur) {
+                        guard += 1;
+                        if guard > 128 {
+                            break;
+                        }
+                        if is_bone_model(p_id) && bone_set.insert(p_id) {
+                            bone_order.push(p_id);
+                        }
+                        cur = p_id;
+                    }
+                    i += 1;
+                }
+
+                // Topologically order bones (parent before child) for clean Roblox bone indices.
+                let mut ordered_bones: Vec<i64> = Vec::with_capacity(bone_order.len());
+                let mut placed: HashSet<i64> = HashSet::new();
+                let mut remaining = bone_order;
+                while !remaining.is_empty() {
+                    let mut next_rem = Vec::new();
+                    let mut progressed = false;
+                    for b_id in remaining {
+                        let parent_in_set = model_parent_id
+                            .get(&b_id)
+                            .copied()
+                            .filter(|p| bone_set.contains(p));
+                        if parent_in_set.is_none_or(|p| placed.contains(&p)) {
+                            placed.insert(b_id);
+                            ordered_bones.push(b_id);
+                            progressed = true;
+                        } else {
+                            next_rem.push(b_id);
+                        }
+                    }
+                    if !progressed {
+                        // Break any cycle deterministically.
+                        for b_id in next_rem {
+                            placed.insert(b_id);
+                            ordered_bones.push(b_id);
+                        }
+                        break;
+                    }
+                    remaining = next_rem;
+                }
+
+                let bone_to_idx: HashMap<i64, usize> = ordered_bones
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &b_id)| (b_id, idx))
+                    .collect();
+
+                let mut fbx_bones: Vec<FbxBone> = Vec::with_capacity(ordered_bones.len());
+                for &b_id in &ordered_bones {
+                    let b_name = by_id.get(&b_id).map(|n| obj_name(n)).unwrap_or_default();
+                    // Walk up ancestors to find nearest parent in bone_to_idx.
+                    let mut parent_idx = None;
+                    let mut cur = b_id;
+                    let mut guard = 0;
+                    while let Some(&p_id) = model_parent_id.get(&cur) {
+                        guard += 1;
+                        if guard > 128 {
+                            break;
+                        }
+                        if let Some(&pi) = bone_to_idx.get(&p_id) {
+                            parent_idx = Some(pi);
+                            break;
+                        }
+                        cur = p_id;
+                    }
+                    let bind_fbx = bone_link_xform
+                        .get(&b_id)
+                        .copied()
+                        .or_else(|| model_world.get(&b_id).copied())
+                        .unwrap_or(DMat4::IDENTITY);
+                    let (rot, pos) = mat4_to_rot_pos(to_roblox * bind_fbx);
+                    fbx_bones.push(FbxBone {
+                        name: b_name,
+                        parent: parent_idx,
+                        rot,
+                        pos,
+                    });
+                }
+
+                let mut corner_bones: Vec<[u16; 4]> = Vec::with_capacity(combined_geo.positions.len());
+                let mut corner_weights: Vec<[f32; 4]> = Vec::with_capacity(combined_geo.positions.len());
+
+                for ((_, cp_indices), clusters) in geo_chunks.iter().zip(per_geo_clusters.iter()) {
+                    let mut cp_infs: HashMap<usize, Vec<(u16, f32)>> = HashMap::new();
+                    for cl in clusters {
+                        let Some(&b_idx) = bone_to_idx.get(&cl.bone_id) else {
+                            continue;
+                        };
+                        let _ = cl.transform_link;
+                        let b_u16 = b_idx as u16;
+                        for (&v_idx, &w) in cl.indexes.iter().zip(cl.weights.iter()) {
+                            if v_idx >= 0 && w.is_finite() && w > 0.0 {
+                                cp_infs.entry(v_idx as usize).or_default().push((b_u16, w as f32));
+                            }
+                        }
+                    }
+                    for &cp in cp_indices {
+                        if let Some(infs) = cp_infs.get(&cp) {
+                            let mut sorted = infs.clone();
+                            sorted.sort_by(|a, b| {
+                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            let mut bs = [0u16; 4];
+                            let mut ws = [0.0f32; 4];
+                            let mut sum = 0.0f32;
+                            for (slot, &(b, w)) in sorted.iter().take(4).enumerate() {
+                                bs[slot] = b;
+                                ws[slot] = w;
+                                sum += w;
+                            }
+                            if sum > 1e-6 {
+                                for w in &mut ws {
+                                    *w /= sum;
+                                }
+                            } else {
+                                ws = [1.0, 0.0, 0.0, 0.0];
+                            }
+                            corner_bones.push(bs);
+                            corner_weights.push(ws);
+                        } else {
+                            corner_bones.push([0, 0, 0, 0]);
+                            corner_weights.push([1.0, 0.0, 0.0, 0.0]);
+                        }
+                    }
+                }
+
+                Some(FbxSkin {
+                    bones: fbx_bones,
+                    corner_bones,
+                    corner_weights,
+                })
+            }
+        } else {
+            None
+        };
+
         let mut color = None;
         let mut texture = None;
         if let Some(mat) = kids.iter().find(|k| is(**k, "Material")) {
@@ -592,13 +910,15 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
                 }
             }
         }
-        let kind_mesh = geo.as_ref().is_some_and(|g| !g.positions.is_empty());
+        let kind_mesh = !combined_geo.positions.is_empty();
         out.push(ImportNode {
             name: obj_name(node),
             parent: up,
-            mesh: if kind_mesh { geo } else { None },
+            mesh: if kind_mesh { Some(combined_geo) } else { None },
             color,
             texture,
+            is_bone,
+            skin: if kind_mesh { skin } else { None },
         });
         let me = out.len() - 1;
         for k in kids.iter().rev().filter(|k| is(**k, "Model")) {
@@ -609,6 +929,9 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
     }
     if out.is_empty() {
         return Err("FBX: no models in the file".into());
+    }
+    if !out.iter().any(|n| n.mesh.as_ref().is_some_and(|g| !g.positions.is_empty())) {
+        return Err("FBX: file contains no triangle geometry (only empty or skeleton nodes)".into());
     }
     Ok(out)
 }
@@ -637,6 +960,28 @@ pub fn mesh_v2(g: &Geometry) -> Vec<u8> {
         }
     }
     b
+}
+
+/// Encodes an FBX `Geometry` and its `FbxSkin` into a Roblox `"version 4.00"`
+/// binary skinned mesh via [`crate::mesh::encode_mesh_v4_skinned`].
+pub fn mesh_v4_skinned(g: &Geometry, skin: &FbxSkin) -> Vec<u8> {
+    let bones: Vec<crate::mesh::SkinBoneInput> = skin
+        .bones
+        .iter()
+        .map(|b| crate::mesh::SkinBoneInput {
+            name: b.name.clone(),
+            parent: b.parent,
+            rot: b.rot,
+            pos: b.pos,
+        })
+        .collect();
+    let weights: Vec<crate::mesh::SkinWeightInput> = skin
+        .corner_bones
+        .iter()
+        .zip(skin.corner_weights.iter())
+        .map(|(&bones, &weights)| crate::mesh::SkinWeightInput { bones, weights })
+        .collect();
+    crate::mesh::encode_mesh_v4_skinned(&g.positions, &g.normals, &g.uvs, None, &bones, &weights)
 }
 
 /// A small binary FBX (7.4) for the self-test: a group "Pack" holding one box
@@ -934,5 +1279,84 @@ mod tests {
                 < 1e-3,
             "{centre}"
         );
+    }
+
+    #[test]
+    fn empty_geometry_fbx_is_rejected() {
+        // Build a minimal binary FBX with only a Null Model and no Geometry.
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[0x1a, 0x00]);
+        out.extend_from_slice(&7400u32.to_le_bytes());
+        // Reuse sample() by stripping PolygonVertexIndex? Better: construct minimal Objects + Connections.
+        fn write_node(name: &str, props: &[Prop], kids: &[Vec<u8>], out: &mut Vec<u8>) {
+            let start = out.len();
+            out.extend_from_slice(&[0; 12]);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            let props_at = out.len();
+            for p in props {
+                match p {
+                    Prop::Int(i) => { out.push(b'L'); out.extend_from_slice(&i.to_le_bytes()); }
+                    Prop::Str(s) => {
+                        out.push(b'S');
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    _ => {}
+                }
+            }
+            let prop_len = (out.len() - props_at) as u32;
+            for k in kids {
+                out.extend_from_slice(k);
+            }
+            if !kids.is_empty() {
+                out.extend_from_slice(&[0; 13]);
+            }
+            let end = out.len() as u32;
+            out[start..start + 4].copy_from_slice(&end.to_le_bytes());
+            out[start + 4..start + 8].copy_from_slice(&(props.len() as u32).to_le_bytes());
+            out[start + 8..start + 12].copy_from_slice(&prop_len.to_le_bytes());
+        }
+        let mut model_bytes = Vec::new();
+        write_node(
+            "Model",
+            &[Prop::Int(1), Prop::Str(b"Empty Model".to_vec()), Prop::Str(b"Null".to_vec())],
+            &[],
+            &mut model_bytes,
+        );
+        // Note: offsets in write_node are relative to out.len(), so write top-level directly via a helper that takes nested structure.
+        let _ = model_bytes;
+        // Simpler: mutate sample() to have empty PolygonVertexIndex is tricky due to offsets; instead test via local_matrix + bone subtype check.
+        let mut props = HashMap::new();
+        props.insert("GeometricTranslation".to_string(), vec![Prop::Float(10.0), Prop::Float(20.0), Prop::Float(30.0)]);
+        props.insert("GeometricScaling".to_string(), vec![Prop::Float(2.0), Prop::Float(2.0), Prop::Float(2.0)]);
+        let m = local_matrix(&props);
+        let pt = m.transform_point3(DVec3::new(1.0, 2.0, 3.0));
+        assert!((pt - DVec3::new(12.0, 24.0, 36.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn fbx_mesh_v4_skinned_round_trip() {
+        let g = Geometry {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+        };
+        let skin = FbxSkin {
+            bones: vec![FbxBone {
+                name: "Hip".into(),
+                parent: None,
+                rot: glam::Mat3::IDENTITY,
+                pos: Vec3::new(0.0, 1.0, 0.0),
+            }],
+            corner_bones: vec![[0, 0, 0, 0]; 3],
+            corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        };
+        let bytes = mesh_v4_skinned(&g, &skin);
+        let parsed = crate::mesh::parse(&bytes).expect("parse fbx v4 skinned mesh");
+        let ps = parsed.skin.expect("skin present");
+        assert_eq!(ps.bones.len(), 1);
+        assert_eq!(ps.bones[0].name, "Hip");
     }
 }

@@ -332,6 +332,7 @@ impl Editor {
             "perf_overlay" => (true, Some(rustudio_core::rustudio_settings::perf_overlay_enabled())),
             "editor_joystick" => (true, Some(rustudio_core::rustudio_settings::joystick_enabled())),
             "mobile_floating_windows" => (true, Some(rustudio_core::rustudio_settings::mobile_floating_windows())),
+            "virtual_mouse" => (true, Some(rustudio_core::rustudio_settings::virtual_mouse_enabled())),
             "show_grid" => (true, Some(self.show_grid)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
@@ -903,6 +904,10 @@ impl Editor {
                 let on = !rustudio_core::rustudio_settings::mobile_floating_windows();
                 rustudio_core::rustudio_settings::set_mobile_floating_windows(on);
             }
+            "virtual_mouse" => {
+                let on = !rustudio_core::rustudio_settings::virtual_mouse_enabled();
+                rustudio_core::rustudio_settings::set_virtual_mouse_enabled(on);
+            }
             "full_screen" => {
                 self.game.fullscreen = !self.game.fullscreen;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.game.fullscreen));
@@ -912,6 +917,7 @@ impl Editor {
                     self.trigger_promoted_plugin_button("ViewSelector");
                 } else {
                     self.ui.show_view_selector = !self.ui.show_view_selector;
+                    rustudio_core::rustudio_settings::set_show_view_selector(self.ui.show_view_selector);
                 }
             }
             "wind_direction" => {

@@ -351,10 +351,18 @@ impl Editor {
             pop.at.x.clamp(screen.min.x, (screen.max.x - popup_w - 16.0).max(screen.min.x)),
             pop.at.y.clamp(screen.min.y, (screen.max.y - (max_list_h + 44.0).min(screen.height())).max(screen.min.y)),
         );
+        let full_screen = ctx.content_rect();
+        let backdrop = egui::Area::new(egui::Id::new("insert_object_popup_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full_screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(full_screen.size(), Sense::click_and_drag()).1
+            });
         let area = egui::Area::new(egui::Id::new("insert_object_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(clamped_pos)
             .show(ctx, |ui| {
+                ui.ctx().move_to_top(ui.layer_id());
                 egui::Frame::popup(ui.style())
                     .fill(theme::PANEL_DARK)
                     .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
@@ -482,9 +490,12 @@ impl Editor {
                     });
                 });
             });
-        let outside = ctx.input(|i| i.pointer.any_pressed())
-            && !ctx.pointer_interact_pos().is_some_and(|p| area.response.rect.contains(p))
-            && pop.opened_frame + 1 < self.game.frame_no;
+        let can_dismiss = pop.opened_frame + 1 < self.game.frame_no;
+        let outside = can_dismiss
+            && (backdrop.inner.clicked()
+                || backdrop.inner.drag_started()
+                || (ctx.input(|i| i.pointer.any_pressed())
+                    && !ctx.pointer_interact_pos().is_some_and(|p| area.response.rect.contains(p))));
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside {
             close = true;
         }

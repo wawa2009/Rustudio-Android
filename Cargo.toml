@@ -6,8 +6,8 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-license = "MIT"
-version = "1.0.9-r1"
+license = "GPL-3.0-or-later"
+version = "1.0.9-r2"
 
 [package]
 name = "rustudio"

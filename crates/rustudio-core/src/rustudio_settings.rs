@@ -63,6 +63,8 @@ pub enum OptKind {
     Path,
     /// Whole-number setting clamped to `min..=max` with an optional unit suffix (e.g. "s").
     IntRange { min: u64, max: u64, suffix: &'static str },
+    /// One-shot action button row (not persisted to JSON).
+    Action { button: &'static str },
 }
 
 pub struct Opt {
@@ -362,6 +364,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "show_view_selector",
+        cat: "Interface",
+        label: "Viewport orientation cube",
+        desc: "Shows the 3D orientation cube (View Selector) in the top-right corner of the viewport.",
+        env: "RUSTUDIO_VIEW_SELECTOR",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "ui_scale",
         cat: "Interface",
         label: "Editor UI size",
@@ -381,6 +391,111 @@ pub const OPTS: &[Opt] = &[
             ("150", "150%"),
             ("175", "175%"),
             ("200", "200%"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse",
+        cat: "Interface",
+        label: "Virtual mouse pointer",
+        desc: "Shows a draggable on-screen touchpad with LMB/RMB/MMB buttons and a virtual mouse cursor.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_sensitivity",
+        cat: "Interface",
+        label: "Virtual mouse sensitivity",
+        desc: "Pointer movement speed multiplier for the on-screen virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_SENSITIVITY",
+        kind: OptKind::Choice(&[
+            ("0.5x", "0.5x"),
+            ("0.75x", "0.75x"),
+            ("1.0x", "1.0x"),
+            ("1.25x", "1.25x"),
+            ("1.5x", "1.5x"),
+            ("2.0x", "2.0x"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse_auto_hide",
+        cat: "Interface",
+        label: "Auto-hide virtual mouse",
+        desc: "Automatically hides the on-screen virtual touchpad while a physical mouse or the soft keyboard is active.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_tap_click",
+        cat: "Interface",
+        label: "Virtual mouse tap to click",
+        desc: "Single-finger tap on the virtual touchpad emits a left click.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_TAP_CLICK",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_double_tap_drag",
+        cat: "Interface",
+        label: "Virtual mouse double-tap drag",
+        desc: "Tap, then tap and hold on the virtual touchpad to drag with the left mouse button held.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_DOUBLE_TAP_DRAG",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_two_finger_rmb",
+        cat: "Interface",
+        label: "Virtual mouse two-finger right-click",
+        desc: "Quickly tap the virtual touchpad with two fingers to emit a right click.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_TWO_FINGER_RMB",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_natural_scroll",
+        cat: "Interface",
+        label: "Virtual mouse natural scrolling",
+        desc: "Reverses two-finger scroll direction on the virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_NATURAL_SCROLL",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_scroll_speed",
+        cat: "Interface",
+        label: "Virtual mouse scroll speed",
+        desc: "Two-finger scroll speed multiplier for the on-screen virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_SCROLL_SPEED",
+        kind: OptKind::Choice(&[
+            ("0.5x", "0.5x"),
+            ("0.75x", "0.75x"),
+            ("1.0x", "1.0x"),
+            ("1.5x", "1.5x"),
+            ("2.0x", "2.0x"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse_opacity",
+        cat: "Interface",
+        label: "Virtual mouse opacity",
+        desc: "Transparency of the on-screen virtual touchpad overlay (25%–100%, default 90%).",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_OPACITY",
+        kind: OptKind::IntRange { min: 25, max: 100, suffix: "%" },
+    },
+    Opt {
+        key: "virtual_mouse_reset_layout",
+        cat: "Interface",
+        label: "Virtual mouse layout",
+        desc: "Restores the on-screen virtual touchpad to its default position, size, and expanded state.",
+        env: "",
+        kind: OptKind::Action { button: "Reset Position & Size" },
+    },
+    Opt {
+        key: "display_cutout_mode",
+        cat: "Interface",
+        label: "Display cutout mode",
+        desc: "Controls how the app frames around Android punch-hole cameras and notches.",
+        env: "RUSTUDIO_DISPLAY_CUTOUT_MODE",
+        kind: OptKind::Choice(&[
+            ("safe_pad", "Extend & pad UI (Recommended)"),
+            ("avoid", "Avoid cutout (letterbox)"),
+            ("fullscreen_ignore", "Full bleed (ignore cutout)"),
         ]),
     },
     Opt {
@@ -932,7 +1047,7 @@ pub fn latch_for_play() -> SolverKind {
 
 /// The env variable overriding an option, if one is set.
 pub fn overridden_by(o: &Opt) -> Option<&'static str> {
-    if env(o.env).is_some() {
+    if !o.env.is_empty() && env(o.env).is_some() {
         return Some(o.env);
     }
     if o.key == "update_check" && env("RUSTUDIO_UI_SHOTS").is_some() {
@@ -958,6 +1073,7 @@ pub fn restart_pending(o: &Opt) -> bool {
         Shown::Choice(n) => n.to_string(),
         Shown::Path(p) => p,
         Shown::Int(n) => n.to_string(),
+        Shown::Action => String::new(),
     };
     let mut first = FIRST_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let first = first.get_or_insert_with(Default::default).entry(o.key).or_insert_with(|| now.clone());
@@ -970,6 +1086,7 @@ pub enum Shown {
     Choice(usize),
     Path(String),
     Int(u64),
+    Action,
 }
 
 static WEAK_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1010,6 +1127,9 @@ fn choice_default_for(key: &str, _weak: bool, android: bool) -> Option<&'static 
     match key {
         "quality" => Some("custom"),
         "present" => Some(if android { "novsync" } else { "mailbox" }),
+        "virtual_mouse_sensitivity" => Some("1.0x"),
+        "virtual_mouse_scroll_speed" => Some("1.0x"),
+        "display_cutout_mode" => Some("safe_pad"),
         _ => None,
     }
 }
@@ -1137,6 +1257,189 @@ pub fn joystick_enabled() -> bool {
 
 pub fn set_joystick_enabled(on: bool) {
     set_bool("editor_joystick", on);
+}
+
+pub fn show_view_selector() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIEW_SELECTOR").as_deref(),
+        saved("show_view_selector").as_ref(),
+        bool_default("show_view_selector"),
+    )
+}
+
+pub fn set_show_view_selector(on: bool) {
+    set_bool("show_view_selector", on);
+}
+
+pub fn virtual_mouse_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE").as_deref(),
+        saved("virtual_mouse").as_ref(),
+        bool_default("virtual_mouse"),
+    )
+}
+
+pub fn set_virtual_mouse_enabled(on: bool) {
+    set_bool("virtual_mouse", on);
+}
+
+pub fn virtual_mouse_sensitivity_id() -> &'static str {
+    performance_value("virtual_mouse_sensitivity")
+}
+
+pub fn virtual_mouse_sensitivity() -> f32 {
+    let raw = virtual_mouse_sensitivity_id().trim().trim_end_matches(|c: char| c == 'x' || c == 'X');
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
+
+pub fn set_virtual_mouse_sensitivity(id: &str) {
+    set_choice("virtual_mouse_sensitivity", id, "1.0x");
+}
+
+pub fn virtual_mouse_auto_hide() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE").as_deref(),
+        saved("virtual_mouse_auto_hide").as_ref(),
+        bool_default("virtual_mouse_auto_hide"),
+    )
+}
+
+pub fn set_virtual_mouse_auto_hide(on: bool) {
+    set_bool("virtual_mouse_auto_hide", on);
+}
+
+pub fn virtual_mouse_tap_click() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_TAP_CLICK").as_deref(),
+        saved("virtual_mouse_tap_click").as_ref(),
+        bool_default("virtual_mouse_tap_click"),
+    )
+}
+
+pub fn set_virtual_mouse_tap_click(on: bool) {
+    set_bool("virtual_mouse_tap_click", on);
+}
+
+pub fn virtual_mouse_double_tap_drag() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_DOUBLE_TAP_DRAG").as_deref(),
+        saved("virtual_mouse_double_tap_drag").as_ref(),
+        bool_default("virtual_mouse_double_tap_drag"),
+    )
+}
+
+pub fn set_virtual_mouse_double_tap_drag(on: bool) {
+    set_bool("virtual_mouse_double_tap_drag", on);
+}
+
+pub fn virtual_mouse_two_finger_rmb() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_TWO_FINGER_RMB").as_deref(),
+        saved("virtual_mouse_two_finger_rmb").as_ref(),
+        bool_default("virtual_mouse_two_finger_rmb"),
+    )
+}
+
+pub fn set_virtual_mouse_two_finger_rmb(on: bool) {
+    set_bool("virtual_mouse_two_finger_rmb", on);
+}
+
+pub fn virtual_mouse_natural_scroll() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_NATURAL_SCROLL").as_deref(),
+        saved("virtual_mouse_natural_scroll").as_ref(),
+        bool_default("virtual_mouse_natural_scroll"),
+    )
+}
+
+pub fn set_virtual_mouse_natural_scroll(on: bool) {
+    set_bool("virtual_mouse_natural_scroll", on);
+}
+
+pub fn virtual_mouse_scroll_speed_id() -> &'static str {
+    performance_value("virtual_mouse_scroll_speed")
+}
+
+pub fn virtual_mouse_scroll_speed() -> f32 {
+    let raw = virtual_mouse_scroll_speed_id().trim().trim_end_matches(|c: char| c == 'x' || c == 'X');
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
+
+pub fn set_virtual_mouse_scroll_speed(id: &str) {
+    set_choice("virtual_mouse_scroll_speed", id, "1.0x");
+}
+
+pub const VIRTUAL_MOUSE_OPACITY_DEFAULT: u64 = 90;
+pub const VIRTUAL_MOUSE_OPACITY_MIN: u64 = 25;
+pub const VIRTUAL_MOUSE_OPACITY_MAX: u64 = 100;
+
+pub fn parse_virtual_mouse_opacity_pct(raw: &str) -> Option<u64> {
+    let t = raw.trim().trim_end_matches(|c: char| c == '%' || c.is_whitespace());
+    if let Ok(n) = t.parse::<u64>() {
+        return Some(n.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX));
+    }
+    let f: f64 = t.parse().ok()?;
+    if f.is_finite() && f >= 0.0 {
+        Some((f.round() as u64).clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX))
+    } else {
+        None
+    }
+}
+
+pub fn virtual_mouse_opacity_pct() -> u64 {
+    if let Some(raw) = env("RUSTUDIO_VIRTUAL_MOUSE_OPACITY") {
+        if let Some(n) = parse_virtual_mouse_opacity_pct(&raw) {
+            return n;
+        }
+    }
+    if let Some(val) = saved("virtual_mouse_opacity") {
+        if let Some(n) = val.as_u64() {
+            return n.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+        }
+        if let Some(f) = val.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            return (f.round() as u64).clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+        }
+        if let Some(s) = val.as_str() {
+            if let Some(n) = parse_virtual_mouse_opacity_pct(s) {
+                return n;
+            }
+        }
+    }
+    VIRTUAL_MOUSE_OPACITY_DEFAULT
+}
+
+pub fn virtual_mouse_opacity() -> f32 {
+    (virtual_mouse_opacity_pct() as f32 / 100.0).clamp(0.25, 1.0)
+}
+
+pub fn set_virtual_mouse_opacity_pct(pct: u64) {
+    let clamped = pct.clamp(VIRTUAL_MOUSE_OPACITY_MIN, VIRTUAL_MOUSE_OPACITY_MAX);
+    set(
+        "virtual_mouse_opacity",
+        (clamped != VIRTUAL_MOUSE_OPACITY_DEFAULT).then(|| Value::from(clamped)),
+    );
+}
+
+static VIRTUAL_MOUSE_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_virtual_mouse_reset() {
+    VIRTUAL_MOUSE_RESET.store(true, Ordering::Relaxed);
+}
+
+pub fn take_virtual_mouse_reset() -> bool {
+    VIRTUAL_MOUSE_RESET.swap(false, Ordering::Relaxed)
+}
+
+pub fn display_cutout_mode() -> &'static str {
+    match performance_value("display_cutout_mode") {
+        "avoid" => "avoid",
+        "fullscreen_ignore" => "fullscreen_ignore",
+        _ => "safe_pad",
+    }
+}
+
+pub fn set_display_cutout_mode(id: &str) {
+    set_choice("display_cutout_mode", id, "safe_pad");
 }
 
 pub fn view_distance_choice() -> &'static str {
@@ -1271,6 +1574,8 @@ pub fn set_autosave_interval_secs(secs: u64) {
 pub fn set_int(key: &str, v: u64) {
     if key == "autosave_interval_secs" {
         set_autosave_interval_secs(v);
+    } else if key == "virtual_mouse_opacity" {
+        set_virtual_mouse_opacity_pct(v);
     } else {
         set(key, Some(Value::from(v)));
     }
@@ -1281,7 +1586,19 @@ pub fn shown(o: &Opt) -> Shown {
         "perf_overlay" => Shown::Bool(perf_overlay_enabled()),
         "mobile_floating_windows" => Shown::Bool(mobile_floating_windows()),
         "editor_joystick" => Shown::Bool(joystick_enabled()),
+        "show_view_selector" => Shown::Bool(show_view_selector()),
         "ui_scale" => Shown::Choice(ui_scale_choice_index()),
+        "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
+        "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
+        "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
+        "virtual_mouse_tap_click" => Shown::Bool(virtual_mouse_tap_click()),
+        "virtual_mouse_double_tap_drag" => Shown::Bool(virtual_mouse_double_tap_drag()),
+        "virtual_mouse_two_finger_rmb" => Shown::Bool(virtual_mouse_two_finger_rmb()),
+        "virtual_mouse_natural_scroll" => Shown::Bool(virtual_mouse_natural_scroll()),
+        "virtual_mouse_scroll_speed" => Shown::Choice(performance_choice("virtual_mouse_scroll_speed")),
+        "virtual_mouse_opacity" => Shown::Int(virtual_mouse_opacity_pct()),
+        "virtual_mouse_reset_layout" => Shown::Action,
+        "display_cutout_mode" => Shown::Choice(performance_choice("display_cutout_mode")),
         key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
@@ -1317,6 +1634,9 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
     if o.key == "autosave_interval_secs" && !autosave_enabled() {
         return Some("Turn on Auto-Save enabled to change the interval.");
     }
+    if o.key.starts_with("virtual_mouse_") && !virtual_mouse_enabled() {
+        return Some("Turn on Virtual mouse pointer to adjust this setting.");
+    }
     None
 }
 
@@ -1326,7 +1646,12 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
 /// Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
     match key {
-        "live_data" | "project_any_path" | "builtin_plugins" | "perf_overlay" => false,
+        "live_data"
+        | "project_any_path"
+        | "builtin_plugins"
+        | "perf_overlay"
+        | "virtual_mouse"
+        | "virtual_mouse_natural_scroll" => false,
         "mobile_floating_windows" | "editor_joystick" => cfg!(target_os = "android"),
         _ => true,
     }
@@ -1513,7 +1838,8 @@ mod tests {
                 (OptKind::Bool, Shown::Bool(_))
                 | (OptKind::Choice(_), Shown::Choice(_))
                 | (OptKind::Path, Shown::Path(_))
-                | (OptKind::IntRange { .. }, Shown::Int(_)) => {}
+                | (OptKind::IntRange { .. }, Shown::Int(_))
+                | (OptKind::Action { .. }, Shown::Action) => {}
                 (kind, _) => panic!("shown({}) mismatched kind {:?}", o.key, kind),
             }
         }
@@ -1682,6 +2008,73 @@ mod tests {
         assert_eq!(saved("update_check"), Some(json!(false)));
         set_bool("update_check", true);
         assert_eq!(saved("update_check"), None);
+    }
+
+    #[test]
+    fn virtual_mouse_settings_defaults_gating_and_reset() {
+        set_virtual_mouse_enabled(false);
+        assert!(!virtual_mouse_enabled());
+        assert!(virtual_mouse_tap_click());
+        assert!(virtual_mouse_double_tap_drag());
+        assert!(virtual_mouse_two_finger_rmb());
+        assert!(!virtual_mouse_natural_scroll());
+        assert_eq!(virtual_mouse_scroll_speed_id(), "1.0x");
+        assert!((virtual_mouse_scroll_speed() - 1.0).abs() < 1e-6);
+        assert_eq!(virtual_mouse_opacity_pct(), 90);
+        assert!((virtual_mouse_opacity() - 0.9).abs() < 1e-6);
+
+        // Sub-options are gated when virtual_mouse is off.
+        assert!(inactive(opt("virtual_mouse")).is_none());
+        for key in [
+            "virtual_mouse_sensitivity",
+            "virtual_mouse_auto_hide",
+            "virtual_mouse_tap_click",
+            "virtual_mouse_double_tap_drag",
+            "virtual_mouse_two_finger_rmb",
+            "virtual_mouse_natural_scroll",
+            "virtual_mouse_scroll_speed",
+            "virtual_mouse_opacity",
+            "virtual_mouse_reset_layout",
+        ] {
+            assert!(inactive(opt(key)).is_some(), "{key} should be inactive when virtual_mouse is off");
+        }
+
+        set_virtual_mouse_enabled(true);
+        for key in [
+            "virtual_mouse_sensitivity",
+            "virtual_mouse_tap_click",
+            "virtual_mouse_double_tap_drag",
+            "virtual_mouse_two_finger_rmb",
+            "virtual_mouse_natural_scroll",
+            "virtual_mouse_scroll_speed",
+            "virtual_mouse_opacity",
+            "virtual_mouse_reset_layout",
+        ] {
+            assert!(inactive(opt(key)).is_none(), "{key} should be active when virtual_mouse is on");
+        }
+
+        // Opacity clamping & default cleanup
+        set_int("virtual_mouse_opacity", 10);
+        assert_eq!(virtual_mouse_opacity_pct(), 25);
+        set_int("virtual_mouse_opacity", 150);
+        assert_eq!(virtual_mouse_opacity_pct(), 100);
+        set_int("virtual_mouse_opacity", 90);
+        assert_eq!(saved("virtual_mouse_opacity"), None);
+
+        // Scroll speed round-trip
+        set_virtual_mouse_scroll_speed("1.5x");
+        assert!((virtual_mouse_scroll_speed() - 1.5).abs() < 1e-6);
+        set_virtual_mouse_scroll_speed("1.0x");
+        assert_eq!(saved("virtual_mouse_scroll_speed"), None);
+
+        // Reset signal is one-shot
+        assert!(!take_virtual_mouse_reset());
+        request_virtual_mouse_reset();
+        assert!(take_virtual_mouse_reset());
+        assert!(!take_virtual_mouse_reset());
+
+        // Restore default
+        set_virtual_mouse_enabled(false);
     }
 
     #[test]

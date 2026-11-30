@@ -107,17 +107,31 @@ pub enum BrickPick {
     Close,
 }
 
+/// Registers a modal draggable control rect in egui temp data so `Touch::filter`
+/// routes drags on it immediately as Primary drags instead of scrolling.
+pub(crate) fn push_modal_direct_drag(ctx: &egui::Context, rect: Rect) {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new("rustudio_modal_direct_drag"))
+            .push(rect);
+    });
+}
+
 /// Draws the BrickColor popup; what the user did with it.
 pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option<BrickColor>, frame: u64) -> BrickPick {
     let mut out = BrickPick::None;
     let origin = popup_origin(ctx, pop);
     let screen = ctx.content_rect();
+    let backdrop = egui::Area::new(egui::Id::new("brickcolor_popup_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| ui.allocate_exact_size(screen.size(), Sense::click_and_drag()).1);
     let area = egui::Area::new(egui::Id::new("brickcolor_popup"))
         .order(egui::Order::Foreground)
         .constrain_to(screen)
         .fixed_pos(origin)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(POPUP_SIZE, Sense::click());
+            ui.ctx().move_to_top(ui.layer_id());
+            let (rect, resp) = ui.allocate_exact_size(POPUP_SIZE, Sense::click_and_drag());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0.0, BG);
             let hover = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -176,7 +190,11 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
         });
     let rect = area.inner;
     let (pressed, esc) = ctx.input(|i| (i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten(), i.key_pressed(egui::Key::Escape)));
-    if esc || (frame > pop.opened_frame && pressed.is_some_and(|p| !rect.contains(p))) {
+    let backdrop_dismiss = frame > pop.opened_frame
+        && (backdrop.inner.clicked()
+            || backdrop.inner.drag_started()
+            || pressed.is_some_and(|p| !rect.contains(p)));
+    if esc || backdrop_dismiss {
         if matches!(out, BrickPick::None) {
             out = BrickPick::Close;
         }
@@ -362,7 +380,7 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
     let backdrop = egui::Area::new(egui::Id::new("color_dialog_block"))
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
-        .show(ctx, |ui| ui.allocate_exact_size(ctx.content_rect().size(), Sense::click()).1);
+        .show(ctx, |ui| ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag()).1);
     if d.picking && backdrop.inner.clicked() {
         if let Some(p) = backdrop.inner.interact_pointer_pos() {
             d.pick_at = Some(p);
@@ -377,7 +395,7 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
         .show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
             let full = Rect::from_min_size(o - Vec2::new(0.0, TITLE_H), DIALOG_SIZE + Vec2::new(0.0, TITLE_H));
-            let (_, _) = ui.allocate_exact_size(full.size(), Sense::click());
+            let (_, _) = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
             let p = ui.painter().clone();
             p.rect_filled(full.expand(1.0), 0.0, EDGE_DARK);
             let title = Rect::from_min_size(full.min, Vec2::new(DIALOG_SIZE.x, TITLE_H));
@@ -425,6 +443,7 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             }
             // The hue × saturation field and its crosshair.
             let field = r(o, FIELD_RECT);
+            push_modal_direct_drag(ctx, field);
             sunken(&p, field);
             p.image(tex, field, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let fresp = ui.interact(field, ui.id().with("field"), Sense::click_and_drag());
@@ -460,7 +479,9 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             p.add(mesh);
-            let sresp = ui.interact(strip.expand2(Vec2::new(0.0, 0.0)).with_max_x(strip.max.x + 8.0), ui.id().with("strip"), Sense::click_and_drag());
+            let strip_hit = strip.expand2(Vec2::new(0.0, 0.0)).with_max_x(strip.max.x + 8.0);
+            push_modal_direct_drag(ctx, strip_hit);
+            let sresp = ui.interact(strip_hit, ui.id().with("strip"), Sense::click_and_drag());
             if let Some(q) = sresp.interact_pointer_pos().filter(|_| sresp.is_pointer_button_down_on() || sresp.clicked()) {
                 let prev = d.rgb;
                 let y = (q.y - strip.min.y).clamp(0.0, strip.height() - 1.0) as i32;

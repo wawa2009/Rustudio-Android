@@ -104,6 +104,15 @@ pub struct Handle {
 }
 
 #[derive(Debug, Clone)]
+struct JointDragState {
+    rig_r: Ref,
+    motor: Ref,
+    part1_name: String,
+    start_transform: Xform,
+    current_transform: Xform,
+}
+
+#[derive(Debug, Clone)]
 pub struct GizmoDrag {
     undo_parts: Option<Vec<(Ref, Xform, Vec3)>>,
     undo_pivots: Option<Vec<crate::part_drag::PivotSnapshot>>,
@@ -112,7 +121,13 @@ pub struct GizmoDrag {
     origin: Vec3,
     axes: Mat3,
     start_param: f32,
+    start_angle: f32,
     last_angle: f32,
+    start_pointer: Pos2,
+    last_pointer: Pos2,
+    world_axis: Vec3,
+    ring_radius_px: f32,
+    edge_on_tangent: Option<Vec2>,
     /// Accumulated screen-space turn in radians (unwrapped).
     turned: f32,
     center_px: Pos2,
@@ -122,6 +137,8 @@ pub struct GizmoDrag {
     /// Collisions: the last amount that didn't overlap anything
     /// (`_lastGoodGeometricTransform`).
     last_good: f32,
+    /// Active Animation Editor joint-space drag (updates Motor6D.Transform + live FK).
+    joint_drag: Option<JointDragState>,
 }
 
 pub fn fly_boost_at(held: f32) -> f32 {
@@ -332,6 +349,20 @@ impl Editor {
         if parts.is_empty() {
             return None;
         }
+        if self.ui.anim.anim_open
+            && matches!(self.tool, Tool::Rotate | Tool::Move | Tool::Transform)
+            && parts.len() == 1
+        {
+            if let Some((pivot_pos, pivot_rot)) = self.active_rig_joint_pivot(parts[0]) {
+                let half = self
+                    .game
+                    .scene
+                    .get(parts[0])
+                    .map(|sp| sp.size * 0.5)
+                    .unwrap_or(Vec3::splat(0.5));
+                return Some((pivot_pos, pivot_rot, half));
+            }
+        }
         if self.game.doc.selection.len() == 1 {
             if let Some(pivot) = crate::part_drag::editor_model_pivot(&self.game.doc, self.game.doc.selection[0]) {
                 let (mn, mx) = self.selection_bounds()?;
@@ -426,9 +457,9 @@ impl Editor {
                 Tool::Rotate => {
                     let radius = mech::GIZMO_RING_PX * wpp;
                     let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
-                    let pts: Vec<Pos2> = (0..=64)
+                    let pts: Vec<Pos2> = (0..=72)
                         .filter_map(|i| {
-                            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                            let a = i as f32 / 72.0 * std::f32::consts::TAU;
                             self.game.cam
                                 .project(rect, origin + (u * a.cos() + v * a.sin()) * radius)
                         })
@@ -447,30 +478,105 @@ impl Editor {
                 Tool::Select | Tool::None | Tool::Transform => {}
             }
         }
+        if tool == Tool::Rotate {
+            let outer_r = mech::GIZMO_RING_PX * 1.18 * wpp;
+            let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+            let cam_right = self.game.cam.right();
+            let u = (cam_right - view_dir * cam_right.dot(view_dir)).normalize_or(cam_right);
+            let v = view_dir.cross(u).normalize_or(self.game.cam.up());
+            let pts: Vec<Pos2> = (0..=72)
+                .filter_map(|i| {
+                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                    self.game.cam
+                        .project(rect, origin + (u * a.cos() + v * a.sin()) * outer_r)
+                })
+                .collect();
+            if pts.len() > 2 {
+                out.push((
+                    Handle {
+                        tool,
+                        axis: 3,
+                        sign: 1.0,
+                    },
+                    pts,
+                ));
+            }
+        }
         out
     }
 
-    fn handle_at(&self, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+    fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
         let hit_px = if cfg!(target_os = "android") {
             22.0
         } else {
             mech::GIZMO_HIT_PX
         };
+        let rotate_hit_px = if cfg!(target_os = "android") {
+            30.0
+        } else {
+            12.0
+        };
+        let frame = self.gizmo_frame();
         let mut best: Option<(f32, Handle)> = None;
         for (h, pts) in handles {
-            let d = match h.tool {
+            let (raw_d, score, limit) = match h.tool {
                 Tool::Scale => {
                     let tip = (pts[1] - p).length() - 4.0;
                     let stem = dist_to_segment(p, pts[0], pts[1]);
-                    tip.min(stem)
+                    let d = tip.min(stem);
+                    (d, d, hit_px)
                 }
-                _ => pts
-                    .windows(2)
-                    .map(|w| dist_to_segment(p, w[0], w[1]))
-                    .fold(f32::MAX, f32::min),
+                Tool::Rotate => {
+                    if h.axis < 3 {
+                        if let Some((origin, axes, _)) = frame {
+                            let wpp = self.game.cam.world_per_px(rect, origin);
+                            let radius = mech::GIZMO_RING_PX * wpp;
+                            let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+                            let (u, v) = (axes.col((h.axis + 1) % 3), axes.col((h.axis + 2) % 3));
+                            let mut best_seg_raw = f32::MAX;
+                            let mut best_seg_score = f32::MAX;
+                            for i in 0..72 {
+                                let a0 = i as f32 / 72.0 * std::f32::consts::TAU;
+                                let a1 = (i + 1) as f32 / 72.0 * std::f32::consts::TAU;
+                                let amid = 0.5 * (a0 + a1);
+                                let w0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+                                let w1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+                                if let (Some(p0), Some(p1)) = (self.game.cam.project(rect, w0), self.game.cam.project(rect, w1)) {
+                                    let d = dist_to_segment(p, p0, p1);
+                                    let front = (u * amid.cos() + v * amid.sin()).dot(view_dir) >= -0.05;
+                                    let s = d + if front { 0.0 } else { 8.0 };
+                                    if d < rotate_hit_px && s < best_seg_score {
+                                        best_seg_raw = d;
+                                        best_seg_score = s;
+                                    }
+                                }
+                            }
+                            (best_seg_raw, best_seg_score, rotate_hit_px)
+                        } else {
+                            let d = pts
+                                .windows(2)
+                                .map(|w| dist_to_segment(p, w[0], w[1]))
+                                .fold(f32::MAX, f32::min);
+                            (d, d, rotate_hit_px)
+                        }
+                    } else {
+                        let d = pts
+                            .windows(2)
+                            .map(|w| dist_to_segment(p, w[0], w[1]))
+                            .fold(f32::MAX, f32::min);
+                        (d, d, rotate_hit_px)
+                    }
+                }
+                _ => {
+                    let d = pts
+                        .windows(2)
+                        .map(|w| dist_to_segment(p, w[0], w[1]))
+                        .fold(f32::MAX, f32::min);
+                    (d, d, hit_px)
+                }
             };
-            if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, *h));
+            if raw_d < limit && best.is_none_or(|(bd, _)| score < bd) {
+                best = Some((score, *h));
             }
         }
         best.map(|b| b.1)
@@ -485,11 +591,65 @@ impl Editor {
             .into_iter()
             .filter_map(|r| self.game.scene.get(r).map(|sp| (r, sp.xf, sp.size)))
             .collect();
+        let joint_drag = if self.ui.anim.anim_open
+            && matches!(handle.tool, Tool::Rotate | Tool::Move)
+            && parts.len() == 1
+        {
+            self.begin_rig_joint_drag(parts[0].0)
+                .map(|(rig_r, motor, _part1, part1_name, start_transform)| JointDragState {
+                    rig_r,
+                    motor,
+                    part1_name,
+                    start_transform,
+                    current_transform: start_transform,
+                })
+        } else {
+            None
+        };
         let ray = self.game.cam.ray(rect, p);
-        let dir = axes.col(handle.axis) * handle.sign;
+        let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+        let world_axis = if handle.tool == Tool::Rotate && handle.axis == 3 {
+            view_dir
+        } else {
+            axes.col(handle.axis.min(2)).normalize_or(Vec3::Z)
+        };
+        let dir = world_axis * handle.sign;
         let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
         let center_px = self.game.cam.project(rect, origin).unwrap_or(p);
-        let last_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
+        let start_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
+        let ring_radius_px = if handle.tool == Tool::Rotate && handle.axis == 3 {
+            mech::GIZMO_RING_PX * 1.18
+        } else {
+            mech::GIZMO_RING_PX
+        };
+        let edge_on_tangent = if handle.tool == Tool::Rotate
+            && handle.axis < 3
+            && world_axis.dot(view_dir).abs() < 0.22
+        {
+            let wpp = self.game.cam.world_per_px(rect, origin);
+            let tan_world = world_axis.cross(view_dir).normalize_or(self.game.cam.right());
+            let tan_px = self
+                .game
+                .cam
+                .project(rect, origin + tan_world * (wpp * 40.0))
+                .map(|tip| tip - center_px)
+                .filter(|v| v.length() > 1e-3)
+                .map(|v| v.normalized())
+                .or_else(|| {
+                    self.game
+                        .cam
+                        .project(rect, origin + world_axis * (wpp * 40.0))
+                        .map(|tip| {
+                            let ax = (tip - center_px).normalized();
+                            Vec2::new(-ax.y, ax.x)
+                        })
+                        .filter(|v| v.length() > 1e-3)
+                })
+                .unwrap_or(Vec2::X);
+            Some(tan_px)
+        } else {
+            None
+        };
         self.drag = Some(GizmoDrag {
             undo_parts: None,
             undo_pivots: None,
@@ -498,12 +658,19 @@ impl Editor {
             origin,
             axes,
             start_param,
-            last_angle,
+            start_angle,
+            last_angle: start_angle,
+            start_pointer: p,
+            last_pointer: p,
+            world_axis,
+            ring_radius_px,
+            edge_on_tangent,
             turned: 0.0,
             center_px,
             parts,
             amount: 0.0,
             last_good: 0.0,
+            joint_drag,
         });
     }
 
@@ -512,7 +679,8 @@ impl Editor {
             return;
         };
         let h = drag.handle;
-        let dir = drag.axes.col(h.axis) * h.sign;
+        drag.last_pointer = p;
+        let dir = drag.world_axis * h.sign;
         let ray = self.game.cam.ray(rect, p);
         // The wanted amount (studs or degrees), snapped.
         let wanted = match h.tool {
@@ -523,23 +691,60 @@ impl Editor {
                 snap(t - drag.start_param, if self.game.snap_move { self.game.move_inc } else { 0.0 })
             }
             Tool::Rotate => {
-                let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
-                let pi = std::f32::consts::PI;
-                drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
-                drag.last_angle = a;
-                let axis = drag.axes.col(h.axis);
-                // Screen y points down, so a clockwise screen turn is a
-                // counter-clockwise turn about an axis that faces the camera.
-                let facing = axis.dot(self.game.cam.pos - drag.origin) > 0.0;
-                let mut deg = drag.turned.to_degrees();
-                if facing {
-                    deg = -deg;
-                }
+                let deg = if let Some(tangent) = drag.edge_on_tangent {
+                    let rad = (p - drag.start_pointer).dot(tangent) / drag.ring_radius_px.max(1.0);
+                    drag.turned = rad;
+                    rad.to_degrees()
+                } else {
+                    let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
+                    let pi = std::f32::consts::PI;
+                    drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
+                    drag.last_angle = a;
+                    // Screen y points down, so a clockwise screen turn is a
+                    // counter-clockwise turn about an axis that faces the camera.
+                    let facing = drag.world_axis.dot(self.game.cam.pos - drag.origin) > 0.0;
+                    let mut deg = drag.turned.to_degrees();
+                    if facing {
+                        deg = -deg;
+                    }
+                    deg
+                };
                 snap(deg, if self.game.snap_rotate { self.game.rotate_inc } else { 0.0 })
             }
             Tool::Select | Tool::None | Tool::Transform => return,
         };
         drag.amount = wanted;
+        if let Some(jd) = drag.joint_drag.clone() {
+            let e_axis = if h.tool == Tool::Rotate {
+                (drag.axes.transpose() * drag.world_axis).normalize_or(Vec3::Z)
+            } else {
+                match h.axis {
+                    0 => Vec3::X,
+                    1 => Vec3::Y,
+                    _ => Vec3::Z,
+                }
+            };
+            let new_xf = match h.tool {
+                Tool::Rotate => {
+                    let r_local = Mat3::from_axis_angle(e_axis, wanted.to_radians());
+                    Xform {
+                        pos: r_local * jd.start_transform.pos,
+                        rot: r_local * jd.start_transform.rot,
+                    }
+                }
+                Tool::Move => Xform {
+                    pos: jd.start_transform.pos + e_axis * (h.sign * wanted),
+                    rot: jd.start_transform.rot,
+                },
+                _ => jd.start_transform,
+            };
+            drag.last_good = wanted;
+            if let Some(jd_mut) = drag.joint_drag.as_mut() {
+                jd_mut.current_transform = new_xf;
+            }
+            self.apply_live_joint_transform(jd.rig_r, jd.motor, new_xf);
+            return;
+        }
         let drag = drag.clone();
         let make = |d: f32| gizmo_updates(&drag, dir, d, symmetric, uniform);
         // Collisions: stop short of overlapping (TransformHandlesImplementation
@@ -590,6 +795,16 @@ impl Editor {
 
     pub(crate) fn finish_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
+        if let Some(jd) = drag.joint_drag {
+            if drag.amount.abs() > 1e-5 {
+                self.commit_joint_pose_edit(jd.rig_r, &jd.part1_name, jd.current_transform);
+            }
+            if let Some(rend) = self.game.renderer.as_mut() {
+                rend.invalidate_shadows();
+            }
+            self.game.lighting.refresh_lightgrid_now();
+            return;
+        }
         let mut changes = Vec::new();
         for (r, xf, size) in drag.undo_parts.as_ref().unwrap_or(&drag.parts) {
             let old_cf = Some(Variant::CFrame(xf.to_cframe()));
@@ -633,6 +848,226 @@ impl Editor {
             rend.invalidate_shadows();
         }
         self.game.lighting.refresh_lightgrid_now();
+    }
+
+    /// Godot-style depth-split rotate gizmo with subtle trackball hint, outer
+    /// screen-space ring (axis 3), active angle-wedge fan, lever line, and pill readout.
+    fn draw_rotate_gizmo(&self, painter: &egui::Painter, rect: Rect, hover_handle: Option<Handle>) {
+        let active_drag = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Rotate);
+        let (origin, axes) = if let Some(d) = active_drag {
+            (d.origin, d.axes)
+        } else {
+            let Some((o, a, _)) = self.gizmo_frame() else {
+                return;
+            };
+            (o, a)
+        };
+        let Some(center_px) = self.game.cam.project(rect, origin) else {
+            return;
+        };
+        let wpp = self.game.cam.world_per_px(rect, origin);
+        let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+        let active_axis = active_drag.map(|d| d.handle.axis);
+        let hovered_axis = hover_handle.filter(|h| h.tool == Tool::Rotate).map(|h| h.axis);
+
+        // 1. Subtle translucent inner trackball sphere hint.
+        painter.circle_filled(
+            center_px,
+            mech::GIZMO_RING_PX,
+            Color32::from_rgba_unmultiplied(220, 230, 245, 14),
+        );
+        painter.circle_stroke(
+            center_px,
+            mech::GIZMO_RING_PX,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 36)),
+        );
+
+        let base_stroke = if cfg!(target_os = "android") { 4.5 } else { 3.2 };
+        let active_stroke = 5.5;
+        let radius = mech::GIZMO_RING_PX * wpp;
+
+        // Collect back & front segments per axis so back hemispheres render behind front ones.
+        let mut back_segs: Vec<(Pos2, Pos2, Stroke)> = Vec::with_capacity(216);
+        let mut front_segs: Vec<(Pos2, Pos2, Stroke, Option<Stroke>)> = Vec::with_capacity(216);
+
+        for axis in 0..3 {
+            let is_active = active_axis == Some(axis);
+            let is_hover = active_axis.is_none() && hovered_axis == Some(axis);
+            let is_dimmed = active_axis.is_some() && !is_active;
+            let base_col = if is_active || is_hover {
+                HOVER_COLOR
+            } else {
+                AXIS_COLORS[axis]
+            };
+            let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
+            let back_alpha = if is_dimmed { 30 } else { 70 };
+            let back_stroke = Stroke::new(
+                if is_active || is_hover { 2.2 } else { 1.6 },
+                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), back_alpha),
+            );
+            let front_w = if is_active || is_hover { active_stroke } else { base_stroke };
+            let (front_stroke, halo_stroke) = if is_dimmed {
+                (
+                    Stroke::new(
+                        base_stroke * 0.8,
+                        Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 45),
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    Stroke::new(front_w, base_col),
+                    Some(Stroke::new(
+                        front_w + 2.4,
+                        Color32::from_rgba_unmultiplied(12, 14, 18, 175),
+                    )),
+                )
+            };
+
+            for i in 0..72 {
+                let a0 = i as f32 / 72.0 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / 72.0 * std::f32::consts::TAU;
+                let amid = 0.5 * (a0 + a1);
+                let w0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+                let w1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+                let (Some(p0), Some(p1)) = (self.game.cam.project(rect, w0), self.game.cam.project(rect, w1)) else {
+                    continue;
+                };
+                let front = (u * amid.cos() + v * amid.sin()).dot(view_dir) >= -0.05;
+                if front {
+                    front_segs.push((p0, p1, front_stroke, halo_stroke));
+                } else {
+                    back_segs.push((p0, p1, back_stroke));
+                }
+            }
+        }
+
+        for (p0, p1, stroke) in back_segs {
+            painter.line_segment([p0, p1], stroke);
+        }
+        // Paint front halos first, then crisp colored front strokes.
+        for &(p0, p1, _, halo) in &front_segs {
+            if let Some(h) = halo {
+                painter.line_segment([p0, p1], h);
+            }
+        }
+        for (p0, p1, stroke, _) in front_segs {
+            painter.line_segment([p0, p1], stroke);
+        }
+
+        // 2. Outer screen-space rotation ring (axis == 3).
+        let outer_r = mech::GIZMO_RING_PX * 1.18;
+        let outer_active = active_axis == Some(3);
+        let outer_hover = active_axis.is_none() && hovered_axis == Some(3);
+        let outer_dimmed = active_axis.is_some() && !outer_active;
+        let outer_w = if outer_active || outer_hover {
+            active_stroke
+        } else if cfg!(target_os = "android") {
+            3.2
+        } else {
+            2.4
+        };
+        let outer_col = if outer_active || outer_hover {
+            HOVER_COLOR
+        } else if outer_dimmed {
+            Color32::from_rgba_unmultiplied(220, 224, 232, 45)
+        } else {
+            Color32::from_rgba_unmultiplied(228, 232, 240, 210)
+        };
+        if !outer_dimmed {
+            painter.circle_stroke(
+                center_px,
+                outer_r,
+                Stroke::new(outer_w + 2.2, Color32::from_rgba_unmultiplied(12, 14, 18, 165)),
+            );
+        }
+        painter.circle_stroke(center_px, outer_r, Stroke::new(outer_w, outer_col));
+
+        // 3. Active drag overlay: translucent angle-wedge fan, start & current lever lines, tip dot, pill badge.
+        if let Some(drag) = active_drag {
+            let ring_col = if drag.handle.axis < 3 {
+                AXIS_COLORS[drag.handle.axis]
+            } else {
+                Color32::from_rgb(228, 232, 240)
+            };
+            let facing = drag.world_axis.dot(self.game.cam.pos - drag.origin) > 0.0;
+            let screen_sweep = if drag.edge_on_tangent.is_some() {
+                drag.amount.to_radians()
+            } else if facing {
+                -drag.amount.to_radians()
+            } else {
+                drag.amount.to_radians()
+            };
+            let r_px = drag.ring_radius_px;
+            let vis_sweep = screen_sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU);
+            if vis_sweep.abs() > 1e-4 {
+                let steps = ((vis_sweep.abs() / (std::f32::consts::TAU / 48.0)).ceil() as usize).clamp(4, 64);
+                let wedge_col = Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 68);
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: center_px,
+                    uv: Pos2::ZERO,
+                    color: wedge_col,
+                });
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let ang = drag.start_angle + vis_sweep * t;
+                    let pt = center_px + Vec2::angled(ang) * r_px;
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: pt,
+                        uv: Pos2::ZERO,
+                        color: wedge_col,
+                    });
+                }
+                for i in 1..=(steps as u32) {
+                    mesh.indices.push(0);
+                    mesh.indices.push(i);
+                    mesh.indices.push(i + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            }
+
+            let start_tip = center_px + Vec2::angled(drag.start_angle) * r_px;
+            let cur_tip = center_px + Vec2::angled(drag.start_angle + screen_sweep) * r_px;
+            painter.line_segment(
+                [center_px, start_tip],
+                Stroke::new(1.8, Color32::from_rgba_unmultiplied(235, 240, 248, 120)),
+            );
+            painter.line_segment(
+                [center_px, cur_tip],
+                Stroke::new(2.5, HOVER_COLOR),
+            );
+            painter.circle_filled(cur_tip, 5.5, Color32::from_rgba_unmultiplied(15, 17, 22, 210));
+            painter.circle_filled(cur_tip, 4.0, HOVER_COLOR);
+
+            let badge_text = format!("{:+.1}°", drag.amount);
+            let galley = painter.layout_no_wrap(badge_text, egui::FontId::proportional(13.0), Color32::WHITE);
+            let pad = Vec2::new(10.0, 5.0);
+            let badge_size = galley.size() + pad * 2.0;
+            let anchor = cur_tip + Vec2::new(0.0, -28.0);
+            let safe = rect.shrink(6.0);
+            let min_x = safe.min.x;
+            let max_x = (safe.max.x - badge_size.x).max(min_x);
+            let min_y = safe.min.y;
+            let max_y = (safe.max.y - badge_size.y).max(min_y);
+            let badge_min = Pos2::new(
+                (anchor.x - badge_size.x * 0.5).clamp(min_x, max_x),
+                (anchor.y - badge_size.y * 0.5).clamp(min_y, max_y),
+            );
+            let badge_rect = Rect::from_min_size(badge_min, badge_size);
+            painter.rect_filled(
+                badge_rect,
+                egui::CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(20, 22, 28, 232),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                egui::CornerRadius::same(12),
+                Stroke::new(1.2, ring_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(badge_rect.min + pad, galley, Color32::WHITE);
+        }
     }
 
     /// Android, a game TextBox typed into (app.rs sets `keyboard_cover`):
@@ -691,16 +1126,34 @@ impl Editor {
         let visible = rect.intersect(ui.clip_rect());
         self.game.viewport_rect = rect;
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
+        self.ui.show_view_selector = rustudio_core::rustudio_settings::show_view_selector();
         let selector = Self::view_selector_rect(rect);
         let native_view_selector = self
             .builtin_tools
             .use_native(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector)
             && self.ui.show_view_selector;
+        let ctx = ui.ctx().clone();
+        let modal_open = rustudio_engine::touch_input::is_modal_open()
+            || egui::Popup::is_any_open(&ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let press_started_on_overlay = ctx.input(|i| i.pointer.press_origin()).is_some_and(|orig| {
+            self.mobile_window_rects.iter().any(|r| r.contains(orig))
+                || ctx.layer_id_at(orig).is_some_and(|l| l.order != egui::Order::Background)
+        });
         let over_selector = native_view_selector
             && !self.game.is_playing()
-            && ui.input(|i| i.pointer.hover_pos().is_some_and(|p| selector.contains(p)));
-        let resp = ui.allocate_rect(rect, if over_selector { Sense::hover() } else { Sense::click_and_drag() });
-        let ctx = ui.ctx().clone();
+            && ui.input(|i| {
+                i.pointer.press_origin().is_none_or(|o| selector.contains(o))
+                    && i.pointer.hover_pos().is_some_and(|p| selector.contains(p))
+            });
+        let resp = ui.allocate_rect(
+            rect,
+            if over_selector || modal_open || press_started_on_overlay {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
         let context_menu_open = resp.context_menu_opened();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         let vp_input = rustudio_core::bench::scope("vp_input");
@@ -734,7 +1187,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -742,7 +1195,10 @@ impl Editor {
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
-        if !driving && !ui_pointer && !ui_scrolling && (!over_selector || self.game.look_grab.is_some()) {
+        if modal_open && self.game.look_grab.is_some() {
+            let _ = self.game.update_look_grab(&ctx, &resp, Vec2::ZERO);
+        }
+        if !driving && !modal_open && !press_started_on_overlay && !ui_pointer && !ui_scrolling && (!over_selector || self.game.look_grab.is_some()) {
             let allow_look = !self.plugins.active_plugin_exclusive_mouse()
                 || self.game.look_grab.is_some()
                 || (ctx.input(|i| i.pointer.secondary_down()) && !self.game.touch.any());
@@ -772,7 +1228,7 @@ impl Editor {
             ctx.request_repaint();
         }
         let joystick_zone = show_joystick.then(|| crate::editor_joystick::joystick_rect(rect, &joystick_cfg));
-        if driving || over_selector {
+        if driving || over_selector || modal_open {
             self.editor_joystick.reset();
             self.touch_look.reset();
         } else {
@@ -810,6 +1266,16 @@ impl Editor {
             } else {
                 self.editor_joystick.reset();
             }
+            let window_unfocused = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
+            if show_joystick && self.editor_joystick.tick_hold_to_hide(&ctx, window_unfocused) {
+                self.joystick_config.enabled = false;
+                rustudio_core::rustudio_settings::set_joystick_enabled(false);
+                self.info("On-screen joystick hidden. Re-enable it in View menu or Studio Settings.");
+            }
             if self.editor_joystick.apply_to_camera(
                 &mut self.game.cam,
                 dt,
@@ -827,7 +1293,7 @@ impl Editor {
         // Two fingers on the view (touch screens): a pinch zooms toward the
         // fingers (the game's camera through its wheel while playing) and
         // moving both pans, as the middle button does.
-        if !self.editor_joystick.is_active() && !self.game.touch.any_ui_touch() && !ui_scrolling {
+        if !modal_open && !press_started_on_overlay && !self.editor_joystick.is_active() && !self.game.touch.any_ui_touch() && !ui_scrolling {
         if let Some(mt) = ctx.input(|i| i.multi_touch()) {
             self.touch_look.on_multi_touch(mt.num_touches);
             let on_view = rect.contains(mt.center_pos)
@@ -947,7 +1413,7 @@ impl Editor {
             Vec::new()
         };
         let hover_handle = if self.drag.is_none() {
-            pointer.and_then(|p| self.handle_at(&handles, p))
+            pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
             None
         };
@@ -982,15 +1448,30 @@ impl Editor {
             if driving {
                 ui.extend_from_slice(&self.mobile_window_rects);
             }
-            let mut direct_drag = Vec::new();
+            let mut direct_drag = std::mem::take(&mut self.game.touch.zones.direct_drag);
             if !driving {
                 direct_drag.extend_from_slice(&self.mobile_drag_rects);
+                let modal_drags = ctx.data(|d| {
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag"))
+                        .unwrap_or_default()
+                });
+                direct_drag.extend(modal_drags);
                 if self.ui.show_gui && !self.clean_view {
                     direct_drag.extend(self.game.gui.edit_selectable_rects(visible));
                 }
                 if let Some((_, gui_rect)) = self.selected_gui_overlay_rect(rect) {
                     direct_drag.push(gui_rect.expand(gui_handle_hit_radius() + 28.0));
                 }
+                if matches!(self.tool, Tool::Rotate | Tool::Transform) {
+                    if let Some(center_px) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
+                        direct_drag.push(Rect::from_center_size(
+                            center_px,
+                            Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0),
+                        ));
+                    }
+                }
+            } else {
+                direct_drag.clear();
             }
             self.game.touch.zones = rustudio_engine::touch_input::Zones {
                 viewport: if menu_open { egui::Rect::NOTHING } else { visible },
@@ -1004,6 +1485,8 @@ impl Editor {
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving && self.plugins.active_plugin_exclusive_mouse(),
+                virtual_mouse_pad: self.game.touch.zones.virtual_mouse_pad,
+                virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,
             };
         }
@@ -1021,10 +1504,14 @@ impl Editor {
             .input(|i| i.pointer.press_origin())
             .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
+        let pointer_on_overlay = pointer.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
             && !in_play
+            && !modal_open
+            && !press_started_on_overlay
+            && !pointer_on_overlay
             && !self.clean_view
             && !roblox_dragger_idle
             && self.plugins.active_plugin().is_none()
@@ -1096,7 +1583,7 @@ impl Editor {
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not
         // the selection tool's.
-        let plugin_took = if !playing {
+        let plugin_took = if !playing && !modal_open && !press_started_on_overlay {
             let took = self.plugin_viewport(&ctx, &painter, rect, &resp, show_gui);
             self.plugin_keys(&ctx);
             took
@@ -1172,6 +1659,9 @@ impl Editor {
 
         // The Terrain Editor's brush has the left button while one is picked.
         let brushing = !in_game
+            && !modal_open
+            && !press_started_on_overlay
+            && !pointer_on_overlay
             && !alt
             && self
                 .builtin_tools
@@ -1190,6 +1680,9 @@ impl Editor {
         }
         // -------------------------------------------------- 2D GUI editor drag
         let gui_drag_took = if !playing
+            && !modal_open
+            && !press_started_on_overlay
+            && !pointer_on_overlay
             && !self.clean_view
             && self.ui.show_gui
             && !in_game
@@ -1210,15 +1703,27 @@ impl Editor {
         };
 
         // -------------------------------------------------- select & gizmo
-        let pointer_on_overlay = pointer.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
-        let primary_drag = resp.dragged_by(PointerButton::Primary) && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
-        if resp.drag_started_by(PointerButton::Primary) && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        let primary_drag = resp.dragged_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
+        if resp.drag_started_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
                 // A handle takes the press even with Alt held (Alt = scale all axes).
-                if let Some(h) = self.handle_at(&handles, p) {
+                if let Some(h) = self.handle_at(rect, &handles, p) {
                     self.start_drag(rect, h, p);
                 } else if alt {
+                } else if self.ui.anim.anim_open
+                    && self
+                        .pick(rect, p, false)
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p))
+                        .is_some_and(|r| self.is_active_rig_part(r))
+                {
+                    if let Some(r) = self
+                        .pick(rect, p, false)
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p))
+                    {
+                        self.select(vec![r]);
+                        self.on_viewport_select_rig_part(r);
+                    }
                 } else if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
                     && self.start_part_drag(rect, p, ctrl || shift)
                 {
@@ -1265,23 +1770,28 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             if let Some(p) = pointer {
-                if hover_handle.is_none() && self.handle_at(&handles, p).is_none() {
+                if hover_handle.is_none() && self.handle_at(rect, &handles, p).is_none() {
                     // A GUI object under the cursor is picked first, as in Studio.
                     let hit = self.game
                         .gui
                         .object_at(p)
-                        .or_else(|| self.pick(rect, p, ctx.input(|i| i.modifiers.alt)));
+                        .or_else(|| self.pick(rect, p, ctx.input(|i| i.modifiers.alt)))
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p));
                     match (hit, ctrl || shift) {
                         (Some(r), true) => {
                             if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
                                 self.game.doc.selection.remove(pos);
                             } else {
                                 self.game.doc.selection.push(r);
+                                self.on_viewport_select_rig_part(r);
                             }
                         }
-                        (Some(r), false) => self.select(vec![r]),
+                        (Some(r), false) => {
+                            self.select(vec![r]);
+                            self.on_viewport_select_rig_part(r);
+                        }
                         (None, false) => self.game.doc.selection.clear(),
                         (None, true) => {}
                     }
@@ -1289,7 +1799,7 @@ impl Editor {
             }
         }
 
-        if self.game.look_ended_frame != self.game.frame_no {
+        if !modal_open && !press_started_on_overlay && !pointer_on_overlay && self.game.look_ended_frame != self.game.frame_no {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -1342,7 +1852,17 @@ impl Editor {
                 painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
             }
         }
+        if !self.clean_view
+            && self.part_drag.is_none()
+            && moving.is_none()
+            && matches!(self.tool, Tool::Rotate | Tool::Transform)
+        {
+            self.draw_rotate_gizmo(&painter, rect, hover_handle);
+        }
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
+            if h.tool == Tool::Rotate {
+                continue;
+            }
             if moving.is_some_and(|(mh, ..)| mh != *h) {
                 continue;
             }
@@ -1351,7 +1871,7 @@ impl Editor {
             let c = if active {
                 HOVER_COLOR
             } else {
-                AXIS_COLORS[h.axis]
+                AXIS_COLORS[h.axis.min(2)]
             };
             match h.tool {
                 Tool::Move => {
@@ -1368,13 +1888,7 @@ impl Editor {
                     painter.line_segment([pts[0], pts[1]], Stroke::new(2.0, c));
                     painter.circle_filled(pts[1], 7.0, c);
                 }
-                Tool::Rotate => {
-                    painter.add(egui::Shape::line(
-                        pts.clone(),
-                        Stroke::new(if active { 3.5 } else { 2.5 }, c),
-                    ));
-                }
-                Tool::Select | Tool::None | Tool::Transform => {}
+                Tool::Rotate | Tool::Select | Tool::None | Tool::Transform => {}
             }
         }
         if let Some((mh, ..)) = moving {
@@ -1635,11 +2149,112 @@ impl Editor {
         }
     }
 
+    /// Picks the nearest active rig joint pivot marker within screen-space hit radius (returns `joint.part1`).
+    fn pick_rig_joint_pivot(&self, rect: Rect, p: Pos2) -> Option<Ref> {
+        if !self.ui.anim.anim_open {
+            return None;
+        }
+        let rig_r = self.ui.anim.active_rig_ref()?;
+        if !self.game.doc.exists(rig_r) {
+            return None;
+        }
+        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let hit_r = if cfg!(target_os = "android") { 18.0 } else { 11.0 };
+        let mut best: Option<(f32, Ref)> = None;
+        for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
+            {
+                continue;
+            }
+            let Some(p0) = self.game.scene.get(j.part0) else {
+                continue;
+            };
+            let pivot = p0.xf.apply(j.c0.pos);
+            if let Some(sp) = self.game.cam.project(rect, pivot) {
+                let d = (sp - p).length();
+                if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, j.part1));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    /// Draws subtle 3D joint pivot markers and skeleton sticks for the active Animation Editor rig.
+    fn draw_rig_skeleton_overlay(&self, painter: &egui::Painter, rect: Rect) {
+        let Some(rig_r) = self.ui.anim.active_rig_ref() else {
+            return;
+        };
+        if !self.game.doc.exists(rig_r) {
+            return;
+        }
+        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let sel_joint_name = self.ui.anim.selected_joint_name();
+        let stick_col = Color32::from_rgba_unmultiplied(110, 210, 255, 130);
+        let stick_sel_col = Color32::from_rgba_unmultiplied(255, 212, 82, 210);
+        let pivot_fill = Color32::from_rgba_unmultiplied(90, 215, 255, 210);
+        let pivot_sel_fill = Color32::from_rgb(255, 212, 82);
+        let pivot_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(12, 20, 30, 220));
+        let pivot_sel_stroke = Stroke::new(1.5, Color32::BLACK);
+
+        for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
+            {
+                continue;
+            }
+            let Some(p0) = self.game.scene.get(j.part0) else {
+                continue;
+            };
+            let Some(p1) = self.game.scene.get(j.part1) else {
+                continue;
+            };
+            let pivot_w = p0.xf.apply(j.c0.pos);
+            let is_sel = self.game.doc.selection.contains(&j.part1)
+                || sel_joint_name.is_some_and(|n| {
+                    self.game
+                        .doc
+                        .dom
+                        .get_by_ref(j.part1)
+                        .is_some_and(|i| i.name == n)
+                });
+            let Some(piv_s) = self.game.cam.project(rect, pivot_w) else {
+                continue;
+            };
+            if let Some(p0_s) = self.game.cam.project(rect, p0.xf.pos) {
+                painter.line_segment([p0_s, piv_s], Stroke::new(1.25, stick_col));
+            }
+            if let Some(p1_s) = self.game.cam.project(rect, p1.xf.pos) {
+                let stroke = if is_sel {
+                    Stroke::new(2.0, stick_sel_col)
+                } else {
+                    Stroke::new(1.5, stick_col)
+                };
+                painter.line_segment([piv_s, p1_s], stroke);
+            }
+            if is_sel {
+                painter.circle(piv_s, 5.0, pivot_sel_fill, pivot_sel_stroke);
+            } else {
+                painter.circle(piv_s, 3.5, pivot_fill, pivot_stroke);
+            }
+        }
+    }
+
     fn draw_selection(&self, painter: &egui::Painter, rect: Rect) {
         // Studio Settings > Selection: Selection Color, Selection Line Thickness.
         let refs = self.selected_parts_shared();
         self.draw_outline_union(painter, rect, &refs,
             Stroke::new(crate::studio_settings::selection_outline_px(), crate::studio_settings::color("Studio", "Select Color", theme::SELECT)), true);
+        if self.ui.anim.anim_open {
+            self.draw_rig_skeleton_overlay(painter, rect);
+        }
     }
 
     /// Releasing the box keeps what it held (with Shift / Ctrl, added to
@@ -1755,8 +2370,68 @@ impl Editor {
             .use_native(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector)
             || !self.ui.show_view_selector
         {
+            ui.ctx().data_mut(|d| {
+                d.remove::<(Pos2, std::time::Instant)>(egui::Id::new("view_selector_hold_hide"));
+            });
             return;
         }
+        let (press_origin, primary_down, interact_pos, window_unfocused) = ui.input(|i| {
+            (
+                i.pointer.press_origin(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(false))),
+            )
+        });
+        let press_started_in_selector = press_origin.is_some_and(|o| area.contains(o));
+        let hold_id = egui::Id::new("view_selector_hold_hide");
+        let mut hold_overlay: Option<(f32, u32)> = None;
+        if window_unfocused || !primary_down || !press_started_in_selector {
+            ui.ctx().data_mut(|d| d.remove::<(Pos2, std::time::Instant)>(hold_id));
+        } else if let Some(orig) = press_origin {
+            let moved_too_far = interact_pos.is_some_and(|q| {
+                q.distance(orig) > crate::editor_joystick::HOLD_HIDE_SLOP_PT
+            });
+            if moved_too_far {
+                ui.ctx().data_mut(|d| d.remove::<(Pos2, std::time::Instant)>(hold_id));
+            } else {
+                let (held_orig, since) = ui.ctx().data_mut(|d| {
+                    let entry = d.get_temp::<(Pos2, std::time::Instant)>(hold_id);
+                    match entry {
+                        Some((o, t)) if o.distance(orig) <= 2.0 => (o, t),
+                        _ => {
+                            let now = std::time::Instant::now();
+                            d.insert_temp(hold_id, (orig, now));
+                            (orig, now)
+                        }
+                    }
+                });
+                let _ = held_orig;
+                let elapsed = since.elapsed();
+                if elapsed >= crate::editor_joystick::HOLD_HIDE_DURATION {
+                    ui.ctx().data_mut(|d| d.remove::<(Pos2, std::time::Instant)>(hold_id));
+                    self.ui.show_view_selector = false;
+                    rustudio_core::rustudio_settings::set_show_view_selector(false);
+                    self.info("View Selector hidden. Re-enable it in View menu or Studio Settings.");
+                    return;
+                } else if elapsed >= crate::editor_joystick::HOLD_HIDE_SHOW_DELAY {
+                    let total = crate::editor_joystick::HOLD_HIDE_DURATION.as_secs_f32();
+                    let progress = (elapsed.as_secs_f32() / total).clamp(0.0, 1.0);
+                    let rem = (total - elapsed.as_secs_f32()).max(0.0).ceil() as u32;
+                    hold_overlay = Some((progress, rem.max(1)));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                } else {
+                    ui.ctx().request_repaint_after(
+                        crate::editor_joystick::HOLD_HIDE_SHOW_DELAY
+                            .saturating_sub(elapsed)
+                            .min(std::time::Duration::from_millis(50)),
+                    );
+                }
+            }
+        }
+        let suppress_selector_input = (primary_down && !press_started_in_selector) || hold_overlay.is_some();
         let view = self.game.cam.view();
         let center = area.center() - Vec2::new(0.0, 5.0);
         let project = |v: Vec3| { let v = view.transform_vector3(v); center + Vec2::new(v.x, -v.y) * 29.0 };
@@ -1771,7 +2446,7 @@ impl Editor {
             k[10] = center.y.to_bits();
             k
         };
-        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let pointer = if suppress_selector_input { None } else { ui.input(|i| i.pointer.hover_pos()) };
         let selector_resource = |id: &str| {
             rustudio_core::assets::resolve(id, None).filter(|p| p.is_file()).or_else(|| {
                 let root = rustudio_core::assets::content_dir().canonicalize().ok()?;
@@ -1895,7 +2570,9 @@ impl Editor {
             }
             if inside {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                if response.clicked() { self.game.cam.animate_view(normal); }
+                if response.clicked() && press_started_in_selector && hold_overlay.is_none() {
+                    self.game.cam.animate_view(normal);
+                }
             }
         }
         // Studio exposes quarter-turn arrows around the aligned face.
@@ -1910,8 +2587,13 @@ impl Editor {
                 let response=ui.interact(r, egui::Id::new(("view-turn",offset.x as i32,offset.y as i32)),Sense::click());
                 p.add(egui::Shape::convex_polygon(vec![c+d*5.0,c-d*4.0+t*4.0,c-d*4.0-t*4.0],
                     if response.hovered() {Color32::from_rgb(95,162,218)} else {Color32::from_gray(190)},Stroke::NONE));
-                if response.clicked() {self.game.cam.animate_view(direction);}
+                if response.clicked() && press_started_in_selector && hold_overlay.is_none() {
+                    self.game.cam.animate_view(direction);
+                }
             }
+        }
+        if let Some((progress, rem_secs)) = hold_overlay {
+            crate::editor_joystick::paint_hold_to_hide_overlay(&p, center, 40.0, area, progress, rem_secs);
         }
 
     }
@@ -1971,7 +2653,7 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
             }
         }
         Tool::Rotate => {
-            let rot = Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians());
+            let rot = Mat3::from_axis_angle(drag.world_axis, d.to_radians());
             for (r, xf, size) in &drag.parts {
                 let nx = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot }.orthonormalized();
                 updates.push((*r, nx, *size));

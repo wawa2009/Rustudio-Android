@@ -1230,6 +1230,20 @@ impl Editor {
                 d.cloud = Some(origin.clone());
                 let n = d.dom.descendants().count();
                 self.set_document(d);
+                if let Some(entry) = self.open_places.iter_mut().find(|p| p.place_id == origin.place_id) {
+                    if !origin.name.is_empty() {
+                        entry.title = origin.name.clone();
+                    }
+                    if origin.universe_id > 0 {
+                        entry.universe_id = Some(origin.universe_id);
+                    }
+                    entry.cloud_origin = Some(origin.clone());
+                    entry.is_team_create = origin.team_create.unwrap_or(false) && !origin.local_copy;
+                    if let Some(cam) = entry.saved_cam.clone() {
+                        self.game.cam = cam;
+                    }
+                    self.active_place_tab = Some(origin.place_id);
+                }
                 self.autosave.check_cloud_recovery(&origin);
                 self.cloud.open = false;
                 if self.cloud.status.as_ref().is_some_and(|(u, _)| *u != origin.universe_id) {
@@ -1274,12 +1288,20 @@ impl Editor {
     }
 
     pub fn perform_open_cloud(&mut self, place: u64, version: Option<u64>, as_copy: bool) {
+        if self.cloud.live.as_ref().is_some_and(|l| l.place != place || as_copy || version.is_some()) {
+            self.cloud.drop_live();
+            self.cloud.live_collaborators_open = false;
+        }
         let client = self.game.account.shared_client();
         self.cloud.start_open(client, place, version, as_copy);
     }
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
+        if self.cloud.live.as_ref().is_some_and(|l| l.place != place) {
+            self.cloud.drop_live();
+            self.cloud.live_collaborators_open = false;
+        }
         rustudio_account::session::set_place_context(place);
         if self.cloud.join.is_none() {
             let mut j = crate::join_ui::JoinProgress::new(place);
@@ -1335,6 +1357,24 @@ impl Editor {
 
     pub fn live_team_create_place(&self)->Option<u64> {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
+    }
+
+    /// Cleanly disconnects any active live Team Create session (used when switching to a cached non-TC place tab).
+    pub fn drop_live_session(&mut self) {
+        if self.cloud.live.is_some() {
+            self.cloud.drop_live();
+            self.cloud.live_collaborators_open = false;
+        }
+    }
+
+    /// Applies PlaceId / GameId / CreatorId properties to a restored cached place document.
+    pub fn apply_restored_cloud_ids(
+        doc: &mut Document,
+        origin: Option<&CloudOrigin>,
+        place_id: u64,
+        universe_id: u64,
+    ) {
+        apply_cloud_ids(doc, origin, place_id, universe_id);
     }
 
     pub fn live_script_has_draft(&self,reference:rbx_types::Ref)->Option<bool> {
@@ -1861,6 +1901,24 @@ impl Editor {
                             self.game.cam.focus = self.game.cam.pos + self.game.cam.forward() * 50.0;
                         }
                         live.document_id = Some(self.game.doc.id);
+                        if let Some(entry) = self.open_places.iter_mut().find(|p| p.place_id == live.place) {
+                            entry.is_team_create = true;
+                            if live.universe > 0 {
+                                entry.universe_id = Some(live.universe);
+                            }
+                            if let Some(o) = live.origin.clone() {
+                                if !o.name.is_empty() {
+                                    entry.title = o.name.clone();
+                                }
+                                entry.cloud_origin = Some(o);
+                            }
+                            if self.harness.run.camera.is_none() {
+                                if let Some(cam) = entry.saved_cam.clone() {
+                                    self.game.cam = cam;
+                                }
+                            }
+                            self.active_place_tab = Some(live.place);
+                        }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         live.collaborators = self.game.doc.dom.descendants().filter(|inst| inst.class.as_str()=="Collaborator").map(|inst| inst.referent()).collect();
                         live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));

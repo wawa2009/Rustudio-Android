@@ -17,6 +17,7 @@ enum ImeOp {
     Action(i32),
     HardwareMouseDetected(bool),
     PointerCaptureChanged(bool),
+    SoftVirtualMouse(bool),
     MouseCapture {
         action: i32,
         dx: f32,
@@ -28,6 +29,7 @@ enum ImeOp {
         abs_x: f32,
         abs_y: f32,
         is_captured: bool,
+        is_soft: bool,
     },
 }
 
@@ -38,6 +40,7 @@ struct VirtualMouseState {
     buttons: i32,
     active: bool,
     is_captured: bool,
+    soft_active: bool,
     locked_look: bool,
     cursor_hidden: bool,
     right_press_pos: Option<Pos2>,
@@ -52,6 +55,7 @@ impl VirtualMouseState {
             buttons: 0,
             active: false,
             is_captured: false,
+            soft_active: false,
             locked_look: false,
             cursor_hidden: false,
             right_press_pos: None,
@@ -87,7 +91,11 @@ impl egui::Plugin for VirtualCursorPlugin {
 fn paint_virtual_cursor(ctx: &egui::Context) {
     let (active, locked, pos) = {
         let vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
-        (vm.active && vm.is_captured && vm.initialized, vm.locked_look || vm.cursor_hidden, vm.pos)
+        (
+            ((vm.active && vm.is_captured) || vm.soft_active) && vm.initialized,
+            vm.locked_look || vm.cursor_hidden,
+            vm.pos,
+        )
     };
     if !active || locked {
         return;
@@ -135,6 +143,7 @@ fn push_op(op: ImeOp) {
                     abs_x: ax_new,
                     abs_y: ay_new,
                     is_captured: cap_new,
+                    is_soft: soft_new,
                 },
                 Some(ImeOp::MouseCapture {
                     action: 2,
@@ -147,9 +156,11 @@ fn push_op(op: ImeOp) {
                     abs_x: ax_old,
                     abs_y: ay_old,
                     is_captured: cap_old,
+                    is_soft: soft_old,
                 }),
             ) if *b_old == *b_new
                 && *cap_old == *cap_new
+                && *soft_old == *soft_new
                 && *sx_new == 0.0
                 && *sy_new == 0.0
                 && *sx_old == 0.0
@@ -274,12 +285,78 @@ pub fn on_mouse_capture(
         abs_x,
         abs_y,
         is_captured,
+        is_soft: false,
     });
+}
+
+/// Enables or disables the on-screen soft virtual mouse cursor without affecting
+/// physical hardware mouse capture state.
+pub fn set_soft_virtual_mouse(active: bool) {
+    push_op(ImeOp::SoftVirtualMouse(active));
+}
+
+/// Injects a soft virtual touchpad packet into the unified `ImeOp::MouseCapture`
+/// pipeline without tripping `set_captured_hardware_mouse(true)`.
+pub fn on_soft_mouse_capture(
+    action: i32,
+    dx: f32,
+    dy: f32,
+    button_state: i32,
+    action_button: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+) {
+    push_op(ImeOp::MouseCapture {
+        action,
+        dx,
+        dy,
+        button_state,
+        action_button,
+        scroll_x,
+        scroll_y,
+        abs_x: -1.0,
+        abs_y: -1.0,
+        is_captured: true,
+        is_soft: true,
+    });
+}
+
+/// Returns true while a physical hardware mouse is active in `VirtualMouseState`.
+pub fn is_physical_mouse_active() -> bool {
+    VIRTUAL_MOUSE.lock().map(|vm| vm.active).unwrap_or(false)
 }
 
 static IME_VISIBILITY_KNOWN: AtomicBool = AtomicBool::new(false);
 static IME_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IME_BOTTOM_INSET_PX: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_CUTOUT_KNOWN: AtomicBool = AtomicBool::new(false);
+static DISPLAY_CUTOUT_INSETS_PX: [AtomicI32; 4] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+
+/// Called from JNI `RustudioActivity.nativeDisplayCutoutInsets`.
+pub fn on_display_cutout_insets(left: i32, top: i32, right: i32, bottom: i32) {
+    DISPLAY_CUTOUT_INSETS_PX[0].store(left.max(0), Ordering::Relaxed);
+    DISPLAY_CUTOUT_INSETS_PX[1].store(top.max(0), Ordering::Relaxed);
+    DISPLAY_CUTOUT_INSETS_PX[2].store(right.max(0), Ordering::Relaxed);
+    DISPLAY_CUTOUT_INSETS_PX[3].store(bottom.max(0), Ordering::Relaxed);
+    DISPLAY_CUTOUT_KNOWN.store(true, Ordering::Relaxed);
+    super::lifecycle::wake();
+}
+
+/// Latest `[left, top, right, bottom]` display cutout insets in physical pixels,
+/// if at least one `OnApplyWindowInsetsListener` callback has arrived.
+pub fn display_cutout_insets_px() -> Option<[i32; 4]> {
+    DISPLAY_CUTOUT_KNOWN.load(Ordering::Relaxed).then(|| [
+        DISPLAY_CUTOUT_INSETS_PX[0].load(Ordering::Relaxed),
+        DISPLAY_CUTOUT_INSETS_PX[1].load(Ordering::Relaxed),
+        DISPLAY_CUTOUT_INSETS_PX[2].load(Ordering::Relaxed),
+        DISPLAY_CUTOUT_INSETS_PX[3].load(Ordering::Relaxed),
+    ])
+}
 
 /// Called from JNI `RustudioActivity.nativeImeVisibility` (API 30+ `OnApplyWindowInsetsListener`).
 pub fn on_ime_visibility(visible: bool, bottom_inset_px: i32) {
@@ -634,6 +711,46 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     }
                 }
             }
+            ImeOp::SoftVirtualMouse(active) => {
+                let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+                let was_soft = vm.soft_active;
+                vm.soft_active = active;
+                if active && !was_soft {
+                    if !vm.initialized && screen_rect.is_positive() {
+                        vm.pos = screen_rect.center();
+                        vm.drag_pos = vm.pos;
+                        vm.initialized = true;
+                    }
+                    if vm.initialized {
+                        raw.events.push(Event::PointerMoved(vm.pos));
+                    }
+                } else if !active && was_soft && !vm.active {
+                    let prev_buttons = vm.buttons;
+                    let release_pos = vm.drag_pos;
+                    vm.buttons = 0;
+                    vm.locked_look = false;
+                    let anchor = vm.right_press_pos.take();
+                    for (mask, button) in [
+                        (1i32, PointerButton::Primary),
+                        (2i32, PointerButton::Secondary),
+                        (4i32, PointerButton::Middle),
+                    ] {
+                        if (prev_buttons & mask) != 0 {
+                            raw.events.push(Event::PointerButton {
+                                pos: release_pos,
+                                button,
+                                pressed: false,
+                                modifiers: current_modifiers,
+                            });
+                        }
+                    }
+                    if let Some(a) = anchor {
+                        vm.pos = a;
+                        vm.drag_pos = a;
+                        raw.events.push(Event::PointerMoved(a));
+                    }
+                }
+            }
             ImeOp::MouseCapture {
                 action,
                 dx,
@@ -645,6 +762,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 abs_x,
                 abs_y,
                 is_captured,
+                is_soft,
             } => {
                 const ACTION_DOWN: i32 = 0;
                 const ACTION_UP: i32 = 1;
@@ -657,7 +775,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 const BUTTON_SECONDARY: i32 = 2;
                 const BUTTON_TERTIARY: i32 = 4;
 
-                if !rustudio_engine::touch_input::captured_hardware_mouse() {
+                if !is_soft && !rustudio_engine::touch_input::captured_hardware_mouse() {
                     rustudio_engine::touch_input::set_captured_hardware_mouse(true);
                 }
 
@@ -668,8 +786,12 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 let ui_delta = egui::vec2(dx / ppp, dy / ppp);
                 let raw_delta = egui::vec2(dx, dy);
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
-                vm.active = true;
-                vm.is_captured = is_captured;
+                if is_soft {
+                    vm.soft_active = true;
+                } else {
+                    vm.active = true;
+                    vm.is_captured = is_captured;
+                }
                 if !vm.initialized && screen_rect.is_positive() {
                     vm.pos = if !is_captured && abs_x >= 0.0 && abs_y >= 0.0 {
                         Pos2::new(abs_x / ppp, abs_y / ppp)

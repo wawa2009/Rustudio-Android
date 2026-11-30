@@ -6,10 +6,19 @@
 //! [`EditorJoystick`] and [`TouchLookController`] immediately reset their state
 //! and yield all touch input so Roblox Play-mode controls are never disturbed.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, TouchId, TouchPhase, Vec2 as EguiVec2};
+use std::time::{Duration, Instant};
+
+use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, TouchId, TouchPhase, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
 use rustudio_render::camera::Camera;
 use serde::{Deserialize, Serialize};
+
+/// Stationary hold time before the hold-to-hide ring and countdown pill appear.
+pub const HOLD_HIDE_SHOW_DELAY: Duration = Duration::from_millis(600);
+/// Total stationary hold duration required to hide the control.
+pub const HOLD_HIDE_DURATION: Duration = Duration::from_secs(10);
+/// Maximum pointer movement (in points) allowed during a stationary hold-to-hide.
+pub const HOLD_HIDE_SLOP_PT: f32 = 14.0;
 
 /// Allowed range for [`JoystickConfig::size`] (outer diameter in points).
 pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 72.0..=180.0;
@@ -149,6 +158,10 @@ pub struct EditorJoystick {
     velocity: Vec2,
     /// 0.0 = visible (touch), 1.0 = faded out (KBM).
     hidden_fade: f32,
+    /// Origin of a stationary hold-to-hide gesture that began inside `base_rect`.
+    hold_origin: Option<Pos2>,
+    /// Timestamp when the stationary hold-to-hide gesture began.
+    hold_since: Option<Instant>,
 }
 
 impl EditorJoystick {
@@ -159,11 +172,59 @@ impl EditorJoystick {
     /// Immediately zeroes velocity and raw deflection and releases any active
     /// touch or pointer drag. Guarantees zero drift or stuck movement on lift,
     /// cancel, disable, or entering Play mode.
+    pub fn cancel_hold(&mut self) {
+        self.hold_origin = None;
+        self.hold_since = None;
+    }
+
     pub fn reset(&mut self) {
         self.active_touch = None;
         self.pointer_active = false;
         self.raw_deflection = Vec2::ZERO;
         self.velocity = Vec2::ZERO;
+        self.cancel_hold();
+    }
+
+    /// Returns `(progress_0_to_1, remaining_secs_ceil)` once a stationary hold has
+    /// lasted at least [`HOLD_HIDE_SHOW_DELAY`].
+    pub fn hold_hide_progress(&self) -> Option<(f32, u32)> {
+        let since = self.hold_since?;
+        let elapsed = since.elapsed();
+        if elapsed < HOLD_HIDE_SHOW_DELAY {
+            return None;
+        }
+        let total = HOLD_HIDE_DURATION.as_secs_f32();
+        let frac = (elapsed.as_secs_f32() / total).clamp(0.0, 1.0);
+        let rem = (total - elapsed.as_secs_f32()).max(0.0).ceil() as u32;
+        Some((frac, rem.max(1)))
+    }
+
+    /// Advances the 10-second stationary hold-to-hide timer.
+    /// Returns `true` on the frame the 10-second threshold is reached (having
+    /// already reset active touch state).
+    pub fn tick_hold_to_hide(&mut self, ctx: &egui::Context, window_unfocused: bool) -> bool {
+        if window_unfocused || !self.is_active() {
+            self.cancel_hold();
+            return false;
+        }
+        let Some(since) = self.hold_since else {
+            return false;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= HOLD_HIDE_DURATION {
+            self.reset();
+            return true;
+        }
+        if elapsed >= HOLD_HIDE_SHOW_DELAY {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint_after(
+                HOLD_HIDE_SHOW_DELAY
+                    .saturating_sub(elapsed)
+                    .min(Duration::from_millis(50)),
+            );
+        }
+        false
     }
 
     /// Returns `true` when the joystick should be active in the editor.
@@ -298,6 +359,8 @@ impl EditorJoystick {
                 if self.active_touch.is_none() && base.contains(pos) {
                     self.active_touch = Some(id);
                     self.pointer_active = false;
+                    self.hold_origin = Some(pos);
+                    self.hold_since = Some(Instant::now());
                     self.update_deflection_from_pos(pos, base);
                     return true;
                 }
@@ -305,6 +368,9 @@ impl EditorJoystick {
             }
             TouchPhase::Move => {
                 if self.active_touch == Some(id) {
+                    if self.hold_origin.is_some_and(|o| pos.distance(o) > HOLD_HIDE_SLOP_PT) {
+                        self.cancel_hold();
+                    }
                     self.update_deflection_from_pos(pos, base);
                     return true;
                 }
@@ -321,11 +387,15 @@ impl EditorJoystick {
     }
 
     /// Processes a primary-pointer drag for desktop testing or stylus/mouse
-    /// interaction. Returns `true` while the joystick owns the pointer drag.
+    /// interaction. Requires the press to have originated inside `base`
+    /// (`primary_pressed` or `press_origin` inside `base`) so drags starting in
+    /// the viewport and sweeping across the joystick never activate it.
     pub fn handle_pointer_drag(
         &mut self,
         pos: Option<Pos2>,
         primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
         viewport_rect: Rect,
         playing: bool,
         config: &JoystickConfig,
@@ -354,11 +424,18 @@ impl EditorJoystick {
             return false;
         };
         if self.pointer_active {
+            if self.hold_origin.is_some_and(|o| p.distance(o) > HOLD_HIDE_SLOP_PT) {
+                self.cancel_hold();
+            }
             self.update_deflection_from_pos(p, base);
             return true;
         }
-        if base.contains(p) {
+        let started_here = (primary_pressed && base.contains(p))
+            || press_origin.is_some_and(|o| base.contains(o));
+        if started_here && base.contains(p) {
             self.pointer_active = true;
+            self.hold_origin = Some(press_origin.unwrap_or(p));
+            self.hold_since = Some(Instant::now());
             self.update_deflection_from_pos(p, base);
             return true;
         }
@@ -525,7 +602,70 @@ impl EditorJoystick {
             Color32::from_rgba_unmultiplied(255, 255, 255, a(0.92)),
         );
         painter.circle(knob_pos, knob_radius, knob_fill, knob_stroke);
+
+        if let Some((progress, rem_secs)) = self.hold_hide_progress() {
+            paint_hold_to_hide_overlay(painter, center, radius + 5.0, base, progress, rem_secs);
+        }
     }
+}
+
+/// Paints a smooth, non-intrusive circular progress arc and `"Hold to hide (Ns)"`
+/// countdown pill around an overlay control (`EditorJoystick` or `ViewSelector`).
+pub fn paint_hold_to_hide_overlay(
+    painter: &Painter,
+    center: Pos2,
+    arc_radius: f32,
+    anchor_rect: Rect,
+    progress: f32,
+    remaining_secs: u32,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    // Subtle background track ring
+    painter.circle_stroke(
+        center,
+        arc_radius,
+        Stroke::new(3.0, Color32::from_rgba_unmultiplied(20, 24, 32, 140)),
+    );
+    // Active progress arc starting at 12 o'clock (-PI/2)
+    let segments = ((progress * 48.0).ceil() as usize).max(2);
+    let mut pts = Vec::with_capacity(segments + 1);
+    let start_angle = -std::f32::consts::FRAC_PI_2;
+    let sweep = std::f32::consts::TAU * progress;
+    for i in 0..=segments {
+        let a = start_angle + sweep * (i as f32 / segments as f32);
+        pts.push(Pos2::new(
+            center.x + arc_radius * a.cos(),
+            center.y + arc_radius * a.sin(),
+        ));
+    }
+    painter.add(Shape::line(
+        pts,
+        Stroke::new(3.0, Color32::from_rgba_unmultiplied(110, 190, 255, 235)),
+    ));
+
+    // Compact countdown pill placed cleanly above (or below if near top edge) the control
+    let label = format!("Hold to hide ({remaining_secs}s)");
+    let font = FontId::proportional(11.5);
+    let galley = painter.layout_no_wrap(label, font, Color32::from_rgb(240, 245, 255));
+    let pad = EguiVec2::new(8.0, 4.0);
+    let pill_sz = galley.size() + pad * 2.0;
+    let clip = painter.clip_rect();
+    let mut pill_pos = Pos2::new(
+        (anchor_rect.center().x - pill_sz.x * 0.5).clamp(clip.min.x + 6.0, (clip.max.x - pill_sz.x - 6.0).max(clip.min.x + 6.0)),
+        anchor_rect.min.y - pill_sz.y - 8.0,
+    );
+    if pill_pos.y < clip.min.y + 6.0 {
+        pill_pos.y = (anchor_rect.max.y + 8.0).min(clip.max.y - pill_sz.y - 6.0);
+    }
+    let pill_rect = Rect::from_min_size(pill_pos, pill_sz);
+    painter.rect_filled(pill_rect, 6.0, Color32::from_rgba_unmultiplied(18, 22, 30, 215));
+    painter.rect_stroke(
+        pill_rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 190, 255, 160)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(pill_rect.min + pad, galley, Color32::WHITE);
 }
 
 /// Dedicated single-finger touch controller for Edit-mode camera rotation on
@@ -1046,5 +1186,24 @@ mod tests {
         let look = TouchLookController::new();
         assert!(look.apply_to_camera(&mut cam, Vec2::new(25.0, 0.0)));
         assert!(cam.yaw < start_yaw, "positive dx should turn camera right (decreasing yaw)");
+    }
+
+    #[test]
+    fn pointer_drag_rejects_sweep_originating_in_viewport() {
+        let cfg = enabled_config();
+        let vp = landscape_viewport();
+        let base = EditorJoystick::base_rect(vp, &cfg);
+        let center = base.center();
+        let outside = Pos2::new(vp.center().x, vp.center().y);
+        assert!(!base.contains(outside));
+
+        let mut stick = EditorJoystick::new();
+        // Drag started in the viewport and swept across the joystick -> must NOT activate.
+        assert!(!stick.handle_pointer_drag(Some(center), true, false, Some(outside), vp, false, &cfg));
+        assert!(!stick.is_active());
+
+        // Drag started inside the joystick -> activates cleanly.
+        assert!(stick.handle_pointer_drag(Some(center), true, true, Some(center), vp, false, &cfg));
+        assert!(stick.is_active());
     }
 }
