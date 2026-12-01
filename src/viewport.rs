@@ -544,11 +544,24 @@ impl Editor {
                 return Some((pivot.pos, if self.game.local_space { pivot.rot } else { Mat3::IDENTITY }, half));
             }
         }
-        if parts.len() == 1 || self.game.local_space {
+        if parts.len() == 1 {
+            let r = parts[0];
+            let p = self.game.scene.get(r)?;
+            let pivot_offset = match self.game.doc.prop(r, "PivotOffset") {
+                Some(rbx_dom_weak::types::Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            };
+            let pivot = rustudio_core::math::cf_mul(&p.xf, &pivot_offset);
+            let rot = if self.game.local_space || self.tool == Tool::Scale {
+                pivot.rot
+            } else {
+                Mat3::IDENTITY
+            };
+            return Some((pivot.pos, rot, p.size * 0.5));
+        }
+        if self.game.local_space {
             let p = self.game.scene.get(parts[0])?;
-            if self.game.local_space || self.tool == Tool::Scale {
-                return Some((p.xf.pos, p.xf.rot, p.size * 0.5));
-            }
+            return Some((p.xf.pos, p.xf.rot, p.size * 0.5));
         }
         let (mn, mx) = self.selection_bounds()?;
         Some(((mn + mx) * 0.5, Mat3::IDENTITY, (mx - mn) * 0.5))

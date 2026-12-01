@@ -30,7 +30,6 @@ fn left_out(class: &str, prop: &str) -> bool {
         || (prop == "Disabled" && is("BaseScript"))
         || (prop == "Source" && is("LuaSourceContainer"))
         || (prop.starts_with("SelectionBehavior") && is("LayerCollector"))
-        || (prop == "ModelStreamingMode" && is("Model"))
         // Studio 0.748 shows Asset -> AudioContent (with Preview child) instead
         // of legacy SoundId / Asset in Properties.
         || (prop == "SoundId" && is("Sound"))
@@ -98,6 +97,9 @@ fn browsable(chain: &[String], prop: &str) -> bool {
 /// selected part has CanCollide on, which hides CanQuery).
 fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
     let db = rustudio_core::doc::db();
+    let is = |b: &str| rustudio_core::doc::is_a(class, b);
+    let has_part_pivot = is("BasePart") && class != "Workspace" && class != "Terrain";
+    let has_model_pivot = is("Model") && class != "Workspace" && class != "Terrain";
     let mut chain: Vec<&str> = Vec::new();
     let mut cur = Some(class);
     while let Some(name) = cur {
@@ -112,6 +114,11 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
             if props.iter().any(|x| x == pname) || left_out(class, pname) {
                 continue;
             }
+            if matches!(class, "Workspace" | "Terrain")
+                && matches!(pname, "PrimaryPart" | "Scale" | "Size")
+            {
+                continue;
+            }
             let is_deprecated = pdesc.tags.contains(&rbx_reflection::PropertyTag::Deprecated);
             let is_hidden = pdesc.tags.contains(&rbx_reflection::PropertyTag::Hidden);
             if !is_deprecated && !is_hidden {
@@ -119,15 +126,55 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
             }
         }
     }
-    props.sort_by_key(|p| p.to_lowercase());
-    if props.is_empty() {
-        return Vec::new();
+    let mut cats: Vec<Category> = Vec::new();
+    if has_part_pivot {
+        props.retain(|p| p != "Size");
+        cats.push(Category {
+            name: "Transform".to_string(),
+            rows: vec![
+                Row::Prop("Size".into(), false),
+                Row::Frame("CFrame", Frame::PartCFrame),
+                Row::Frame("Origin", Frame::PartOrigin),
+            ],
+            collapsed: false,
+        });
+        cats.push(Category {
+            name: "Pivot".to_string(),
+            rows: vec![Row::Frame("PivotOffset", Frame::PivotOffset)],
+            collapsed: false,
+        });
+    } else if has_model_pivot {
+        let mut transform_rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
+        if let Some(pos) = props.iter().position(|p| p == "Grip") {
+            props.remove(pos);
+            transform_rows.push(Row::Prop("Grip".into(), false));
+        }
+        props.retain(|p| p != "PrimaryPart" && p != "Scale");
+        cats.push(Category {
+            name: "Transform".to_string(),
+            rows: transform_rows,
+            collapsed: false,
+        });
+        cats.push(Category {
+            name: "Pivot".to_string(),
+            rows: vec![
+                Row::Prop("PrimaryPart".into(), false),
+                Row::Prop("Scale".into(), false),
+                Row::Frame("WorldPivot", Frame::WorldPivot),
+            ],
+            collapsed: false,
+        });
     }
-    vec![Category {
-        name: "Data".to_string(),
-        rows: props.into_iter().map(|p| Row::Prop(p, false)).collect(),
-        collapsed: false,
-    }]
+    props.sort_by_key(|p| p.to_lowercase());
+    if !props.is_empty() {
+        cats.push(Category {
+            name: "Data".to_string(),
+            rows: props.into_iter().map(|p| Row::Prop(p, false)).collect(),
+            collapsed: false,
+        });
+    }
+    cats.sort_by_key(|c| category_rank(&c.name));
+    cats
 }
 
 pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
@@ -165,12 +212,17 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if category == "Permissions" && !(is("Model") || is("LuaSourceContainer")) {
                 continue;
             }
+            if matches!(class, "Workspace" | "Terrain") && matches!(category.as_str(), "Transform" | "Pivot") {
+                continue;
+            }
             found.push((category, name.clone(), property_order(&chain, name), m.read_only));
         }
     }
+    let has_part_pivot = is("BasePart") && class != "Workspace" && class != "Terrain";
+    let has_model_pivot = is("Model") && class != "Workspace" && class != "Terrain";
     let mut cats: Vec<Category> = Vec::new();
     let mut names: Vec<String> = found.iter().map(|f| f.0.clone()).collect();
-    if is("BasePart") || is("Model") {
+    if has_part_pivot || has_model_pivot {
         names.push("Transform".into());
         names.push("Pivot".into());
     }
@@ -183,18 +235,20 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
         });
         let mut rows: Vec<Row> = props.iter().map(|f| Row::Prop(f.1.clone(), f.3)).collect();
         // Composite rows (captured): a part's Transform is Size, CFrame and
-        // Origin; its Pivot is PivotOffset. A Model's Transform is Origin;
+        // Origin; its Pivot is PivotOffset. A Model's Transform starts with
+        // Origin (preserving subclass Transform rows such as Tool.Grip);
         // its Pivot is PrimaryPart, Scale and WorldPivot.
-        if is("BasePart") && cat == "Transform" {
+        if has_part_pivot && cat == "Transform" {
             rows = vec![Row::Prop("Size".into(), false), Row::Frame("CFrame", Frame::PartCFrame), Row::Frame("Origin", Frame::PartOrigin)];
         }
-        if is("BasePart") && cat == "Pivot" {
+        if has_part_pivot && cat == "Pivot" {
             rows = vec![Row::Frame("PivotOffset", Frame::PivotOffset)];
         }
-        if is("Model") && cat == "Transform" {
-            rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
+        if has_model_pivot && cat == "Transform" {
+            rows.retain(|r| !matches!(r, Row::Prop(n, _) if n == "Origin"));
+            rows.insert(0, Row::Frame("Origin", Frame::ModelOrigin));
         }
-        if is("Model") && cat == "Pivot" {
+        if has_model_pivot && cat == "Pivot" {
             rows.retain(|r| matches!(r, Row::Prop(n, _) if n == "PrimaryPart" || n == "Scale"));
             rows.push(Row::Frame("WorldPivot", Frame::WorldPivot));
         }
@@ -256,6 +310,7 @@ mod tests {
             ("Data", &["Archivable", "ClassName", "Name", "Parent", "UniqueId"]),
             ("Transform", &["Origin"]),
             ("Pivot", &["PrimaryPart", "Scale", "WorldPivot"]),
+            ("Behavior", &["ModelStreamingMode"]),
             ("Permissions", &["IsInSandbox"]),
         ]));
         assert_eq!(names("Script"), want(&[
@@ -275,5 +330,52 @@ mod tests {
             ("Exposure", &["ExposureCompensation"]),
             ("Fog", &["FogColor", "FogEnd", "FogStart"]),
         ]));
+    }
+
+    #[test]
+    fn studio_layout_parity_rules() {
+        let tool = names("Tool");
+        let tool_transform = tool
+            .iter()
+            .find(|(c, _)| c == "Transform")
+            .expect("Tool should have a Transform category");
+        assert!(
+            tool_transform.1.iter().any(|r| r == "Origin"),
+            "Tool.Transform should include Origin"
+        );
+        assert!(
+            tool_transform.1.iter().any(|r| r == "Grip"),
+            "Tool.Transform should preserve Grip"
+        );
+
+        for excluded in ["Workspace", "Terrain"] {
+            let cats = names(excluded);
+            assert!(
+                !cats.iter().any(|(c, _)| c == "Transform" || c == "Pivot"),
+                "{excluded} should not show Transform or Pivot categories"
+            );
+        }
+
+        let model = names("Model");
+        assert!(
+            model
+                .iter()
+                .flat_map(|(_, r)| r.iter())
+                .any(|r| r == "ModelStreamingMode"),
+            "ModelStreamingMode should be visible on Model"
+        );
+        let model_pivot = model
+            .iter()
+            .find(|(c, _)| c == "Pivot")
+            .expect("Model should have a Pivot category");
+        assert_eq!(model_pivot.1, vec!["PrimaryPart", "Scale", "WorldPivot"]);
+
+        let part_fb = fallback_rows_from_reflection("Part");
+        assert!(part_fb.iter().any(|c| c.name == "Transform" && c.rows.len() == 3));
+        assert!(part_fb.iter().any(|c| c.name == "Pivot" && c.rows == vec![Row::Frame("PivotOffset", Frame::PivotOffset)]));
+
+        let model_fb = fallback_rows_from_reflection("Model");
+        assert!(model_fb.iter().any(|c| c.name == "Transform" && c.rows.contains(&Row::Frame("Origin", Frame::ModelOrigin))));
+        assert!(model_fb.iter().any(|c| c.name == "Pivot" && c.rows.contains(&Row::Frame("WorldPivot", Frame::WorldPivot))));
     }
 }

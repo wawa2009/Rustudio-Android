@@ -370,6 +370,8 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         ("Path2D", "Closed") => Some(Variant::Bool(false)),
         ("UIDragDetector", "Selectable") => Some(Variant::Bool(true)),
         ("UIGradient", "Scale") => Some(Variant::Float32(1.0)),
+        ("Model", "Scale") => Some(Variant::Float32(1.0)),
+        (c, "Scale") if is_a(c, "Model") => Some(Variant::Float32(1.0)),
         ("UIGradient", "Type") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         ("UIGradient", "TileMode") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         // Every instance's (a plugin reads false: ); the
@@ -6030,6 +6032,12 @@ mod studio_defaults_tests {
             ),
             Some(Variant::Color3(Color3::new(1.0, 0.0, 51.0 / 255.0)))
         );
+    }
+
+    #[test]
+    fn model_scale_defaults_to_one() {
+        assert_eq!(studio_default("Model", "Scale"), Some(Variant::Float32(1.0)));
+        assert_eq!(studio_default("Tool", "Scale"), Some(Variant::Float32(1.0)));
     }
 }
 

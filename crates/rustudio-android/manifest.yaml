@@ -9,8 +9,8 @@ icon: ../../assets/icons/rustudio-512.png
 android:
   manifest:
     package: com.logosforgestudios.rustudio
-    version_name: "v1.0.9-r3"
-    version_code: 16842768
+    version_name: "v1.0.9-r4"
+    version_code: 16842769
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's

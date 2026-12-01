@@ -17,8 +17,6 @@ Rustudio is very much a beta/prototype on Android, but provides a portable Roblo
 
 ![Playing a test place in rustudio](docs/images/play.png)
 
-> Contributions are super welcome — **please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing** so your PR follows our architecture, mobile rules, and test checklist. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/8EX6cpgsRx).
-
 ## Features
 
 - **Android Mobile UI (`com.logosforgestudios.rustudio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
@@ -81,15 +79,6 @@ Everything works signed out. To open your cloud places or load private assets, s
 ## Contributing
 
 Interested in contributing? **Please read [CONTRIBUTING.md](CONTRIBUTING.md) first** — it covers Android build setup, mobile engineering rules, required test checklists, and pull request guidelines.
-
-## Docs
-
-- [docs/ANDROID.md](docs/ANDROID.md): Android build, touch controls, and mobile architecture.
-- [CONTRIBUTING.md](CONTRIBUTING.md): How to contribute, mobile/graphics rules, and PR checklist.
-- [docs/DEVELOPING.md](docs/DEVELOPING.md): Workspace layout, command-line options, and tests.
-- [docs/MECHANICS.md](docs/MECHANICS.md): Every tuning number and where it comes from.
-- [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md): Missing Luau engine API tracker.
-- [docs/TEAMCREATE.md](docs/TEAMCREATE.md): Team Create protocol and networking.
 
 ## Roblox Terms of Use & Compliance Policy
 

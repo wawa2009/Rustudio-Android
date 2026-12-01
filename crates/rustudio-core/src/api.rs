@@ -142,6 +142,8 @@ enum RawSecurity {
     Obj {
         #[serde(rename = "Read", default)]
         read: Option<String>,
+        #[serde(rename = "Write", default)]
+        write: Option<String>,
     },
 }
 
@@ -224,12 +226,24 @@ fn build_api(raw: RawDump) -> Option<Api> {
                 Some("Callback") => Kind::Callback,
                 _ => continue,
             };
-            let security = match m.security {
-                Some(RawSecurity::Str(s)) => s,
-                Some(RawSecurity::Obj { read }) => read.unwrap_or_else(|| "None".into()),
-                None => "None".into(),
+            let (security, write_sec) = match m.security {
+                Some(RawSecurity::Str(s)) => (s.clone(), s),
+                Some(RawSecurity::Obj { read, write }) => (
+                    read.unwrap_or_else(|| "None".into()),
+                    write.unwrap_or_else(|| "None".into()),
+                ),
+                None => ("None".into(), "None".into()),
             };
-            let read_only = has_tag(&m.tags, "ReadOnly");
+            let studio_editable = matches!(
+                (c.name.as_str(), mname.as_str()),
+                ("MeshPart", "MeshId")
+                    | ("MeshPart", "MeshContent")
+                    | ("HttpService", "HttpEnabled")
+            );
+            let read_only = !studio_editable
+                && (has_tag(&m.tags, "ReadOnly")
+                    || (kind == Kind::Property
+                        && !matches!(write_sec.as_str(), "None" | "PluginSecurity")));
             let deprecated = has_tag(&m.tags, "Deprecated");
             let unhide_2026 = c.name == "UIGradient" && matches!(mname.as_str(), "Scale" | "TileMode" | "Type");
             let hidden = !unhide_2026 && (has_tag(&m.tags, "Hidden") || has_tag(&m.tags, "NotBrowsable"));
@@ -379,5 +393,18 @@ mod tests {
         assert!(api.lookup("Part", "Destroy").is_some());
         assert_eq!(api.enums.len(), 652);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
+    }
+
+    #[test]
+    fn write_security_read_only_parity() {
+        let Some(api) = super::get() else { return };
+        let (_, tri) = api.lookup("PartOperation", "TriangleCount").unwrap();
+        assert!(tri.read_only, "PartOperation.TriangleCount should be read_only");
+        let (_, mesh_id) = api.lookup("MeshPart", "MeshId").unwrap();
+        assert!(!mesh_id.read_only, "MeshPart.MeshId should be Studio-editable");
+        let (_, mesh_content) = api.lookup("MeshPart", "MeshContent").unwrap();
+        assert!(!mesh_content.read_only, "MeshPart.MeshContent should be Studio-editable");
+        let (_, http_enabled) = api.lookup("HttpService", "HttpEnabled").unwrap();
+        assert!(!http_enabled.read_only, "HttpService.HttpEnabled should be Studio-editable");
     }
 }
