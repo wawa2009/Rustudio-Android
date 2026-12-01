@@ -16,6 +16,7 @@ impl Editor {
         let screen = ctx.content_rect();
         egui::Window::new("GPU & Display Info")
             .id(egui::Id::new("graphics_settings_window"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

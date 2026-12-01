@@ -646,14 +646,34 @@ pub struct Runtime {
     shared: Table,
     /// This VM's lua_Callbacks (the watchdog arms its interrupt).
     callbacks: usize,
+    /// Last entered Document id (for clearing per-doc thread-local maps on drop).
+    doc_id: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        let doc_id = self.doc_id.load(std::sync::atomic::Ordering::Relaxed);
+        if doc_id != 0 {
+            domains::world::clear_doc(doc_id);
+        }
         interrupt_watchdog::unregister(self.callbacks);
         crate::script_profiler::detach(self.callbacks);
         crate::debugger::detach(self.callbacks);
     }
+}
+
+/// Clears process-wide engine static caches on place reset or Play stop.
+pub fn clear_engine_caches() {
+    extern "Rust" {
+        fn __rustudio_path2d_clear_cache();
+    }
+    domains::anim::anim_tracks::clear_cache();
+    domains::avatar::web::clear_cache();
+    domains::avatar::face::clear_cache();
+    domains::media::video::clear_cache();
+    // SAFETY: crate-internal symbol defined in `domains::gui_input_path2d`.
+    unsafe { __rustudio_path2d_clear_cache() };
+    editable::clear_links();
 }
 
 /// Luau calls the interrupt callback at every call and loop edge while one is
@@ -6397,7 +6417,12 @@ impl Runtime {
         crate::script_profiler::attach(&lua, callbacks as *mut mlua::ffi::lua_Callbacks);
         crate::debugger::attach(&lua, callbacks as *mut mlua::ffi::lua_Callbacks);
         interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
-        let rt = Runtime { lua, shared, callbacks };
+        let rt = Runtime {
+            lua,
+            shared,
+            callbacks,
+            doc_id: std::sync::atomic::AtomicU64::new(0),
+        };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install().map_err(|e| describe_error(&e))?;
         rustudio_core::load_trace::mark("runtime: installed");
@@ -7260,6 +7285,8 @@ impl Runtime {
 
     /// Hands the play document (inside its World) to Lua for this frame.
     pub fn enter(&self, world: World) {
+        self.doc_id
+            .store(world.d().id, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "android")]
         {
             let limit = if world.mode == RunMode::Edit {

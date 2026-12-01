@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rustudio_account::cloud::{CloudApi, CloudPlace, Endpoints};
+use rustudio_account::cloud::{CloudApi, CloudPlace, CreatePlaceOutcome, Endpoints, PlaceConfig, PlaceUpdate};
 use rustudio_account::session::Session;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
@@ -14,6 +14,33 @@ use crate::toolbox::api::{self as tb_api, Failure, Filters, Http, ListReq, Sourc
 pub fn fetch_places(session: &Session, universe_id: u64) -> Result<Vec<CloudPlace>, String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
     api.places(universe_id).map_err(|e| e.0)
+}
+
+/// Creates a new subplace in `universe_id`.
+pub fn create_place(
+    session: &Session,
+    universe_id: u64,
+    name: &str,
+    description: &str,
+) -> Result<CreatePlaceOutcome, String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.create_place_with_outcome(universe_id, name, description).map_err(|e| e.0)
+}
+
+/// Fetches editable configuration for a single place.
+pub fn fetch_place_config(session: &Session, place_id: u64) -> Result<PlaceConfig, String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.get_place_config(place_id).map_err(|e| e.0)
+}
+
+/// Updates editable configuration fields on a single place.
+pub fn update_place(
+    session: &Session,
+    place_id: u64,
+    patch: &PlaceUpdate,
+) -> Result<(), String> {
+    let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
+    api.update_place(place_id, patch).map_err(|e| e.0)
 }
 
 /// Fetches the first page of a user's or group's creations + inventory across

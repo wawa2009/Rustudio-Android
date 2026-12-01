@@ -121,6 +121,17 @@ pub struct AnimEditorState {
 }
 
 impl AnimEditorState {
+    /// Whether an Animation Editor blocking modal or plugin download popup is visible.
+    pub fn has_modal_open(&self) -> bool {
+        self.publish.is_some()
+            || (!self.plugin_popup_dismissed
+                && matches!(
+                    rustudio_core::studio_content::download_ui_status(),
+                    rustudio_core::studio_content::DownloadUiStatus::Downloading(_)
+                        | rustudio_core::studio_content::DownloadUiStatus::OfflineError(_)
+                ))
+    }
+
     pub fn has_publish_dialog(&self) -> bool {
         self.publish.is_some()
     }
@@ -3371,6 +3382,7 @@ impl Editor {
 
         egui::Window::new(title)
             .id(egui::Id::new("rustudio_publish_asset_modal"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3480,6 +3492,7 @@ impl Editor {
             DownloadUiStatus::Downloading(msg) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 egui::Window::new("Downloading Official Roblox Plugins")
+                    .order(egui::Order::Foreground)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -3505,6 +3518,7 @@ impl Editor {
             }
             DownloadUiStatus::OfflineError(err) => {
                 egui::Window::new("Official Roblox Plugins Offline")
+                    .order(egui::Order::Foreground)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)

@@ -51,6 +51,15 @@ pub struct ImportedSkin {
     pub corner_weights: Vec<[f32; 4]>,
 }
 
+/// glTF 2.0 material alpha mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GltfAlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
 /// One mesh decoded from a `.glb` or `.gltf` file.
 pub struct ImportedMesh {
     pub name: String,
@@ -71,6 +80,18 @@ pub struct ImportedMesh {
     pub normal_texture: Option<Vec<u8>>,
     /// Optional embedded metallic-roughness texture bytes (G=Roughness, B=Metalness).
     pub metallic_roughness_texture: Option<Vec<u8>>,
+    /// Optional embedded emissive map texture bytes.
+    pub emissive_texture: Option<Vec<u8>>,
+    /// Linear RGB emissive factor (`[0, 0, 0]` when not emissive).
+    pub emissive_factor: [f32; 3],
+    /// `KHR_materials_emissive_strength` multiplier (default `1.0`).
+    pub emissive_strength: f32,
+    /// Material alpha mode (`Opaque`, `Mask`, or `Blend`).
+    pub alpha_mode: GltfAlphaMode,
+    /// PBR metallic factor in `0.0..=1.0` (glTF default `1.0`).
+    pub metallic_factor: f32,
+    /// PBR roughness factor in `0.0..=1.0` (glTF default `1.0`).
+    pub roughness_factor: f32,
     /// Whether the glTF material requested double-sided rendering.
     pub double_sided: bool,
     /// Opacity in `0.0..=1.0` (`1.0` for OPAQUE/MASK; `baseColorFactor[3]` for BLEND).
@@ -746,10 +767,16 @@ pub fn mesh_data_to_v4_skinned(
     rustudio_core::mesh::encode_mesh_v4_skinned(positions, normals, uvs, color_slice, &bones, &weights)
 }
 
-/// Parses a `.zip` archive containing a `.gltf` (plus sibling `.bin` / textures)
-/// or `.glb` by extracting to a temporary directory and delegating to [`parse_gltf`].
-/// Designed for Android SAF single-file pickers where users bundle `.gltf` + `.bin` + textures.
-pub fn parse_zip_gltf(bytes: &[u8]) -> Result<Vec<ImportedMesh>, String> {
+/// Decoded 3D scene from a `.zip` bundle (`.glb`/`.gltf`, `.fbx`, or `.obj` + `.mtl` + textures).
+pub enum Zip3DScene {
+    Gltf(Vec<ImportedMesh>),
+    Fbx(Vec<rustudio_core::fbx::ImportNode>),
+    Obj(Vec<rustudio_core::mesh::ObjMeshPart>),
+}
+
+/// Parses a `.zip` archive containing a `.glb`/`.gltf`, `.fbx` (+ textures), or
+/// `.obj` (+ `.mtl` + textures) by extracting to a temporary directory.
+pub fn parse_zip_3d(bytes: &[u8]) -> Result<Zip3DScene, String> {
     use std::io::Read as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -902,21 +929,145 @@ pub fn parse_zip_gltf(bytes: &[u8]) -> Result<Vec<ImportedMesh>, String> {
             .map_err(|e| format!("Could not extract {raw_name}: {e}"))?;
 
         if let Some(ext) = dst.extension().and_then(|e| e.to_str()) {
-            if ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb") {
+            let ext_low = ext.to_ascii_lowercase();
+            let priority = match ext_low.as_str() {
+                "glb" => Some(0usize),
+                "gltf" => Some(1usize),
+                "fbx" => Some(2usize),
+                "obj" => Some(3usize),
+                _ => None,
+            };
+            if let Some(prio) = priority {
                 let depth = rel_path.components().count();
-                candidates.push((depth, dst));
+                candidates.push((depth * 10 + prio, dst));
             }
         }
     }
 
-    candidates.sort_by_key(|(depth, p)| (*depth, p.clone()));
+    candidates.sort_by_key(|(rank, p)| (*rank, p.clone()));
     let (_, main_path) = candidates
         .into_iter()
         .next()
-        .ok_or("ZIP archive contains no .gltf or .glb file")?;
+        .ok_or("ZIP archive contains no .glb, .gltf, .fbx, or .obj file")?;
     let main_bytes = std::fs::read(&main_path)
-        .map_err(|e| format!("Could not read extracted glTF file: {e}"))?;
-    parse_gltf(&main_path, &main_bytes)
+        .map_err(|e| format!("Could not read extracted 3D file: {e}"))?;
+    let ext_low = main_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext_low.as_str() {
+        "glb" | "gltf" => parse_gltf(&main_path, &main_bytes).map(Zip3DScene::Gltf),
+        "fbx" => rustudio_core::fbx::import_with_base_dir(&main_bytes, main_path.parent())
+            .map(Zip3DScene::Fbx),
+        "obj" => rustudio_core::mesh::parse_obj_scene(&main_bytes, main_path.parent())
+            .map(Zip3DScene::Obj),
+        _ => Err("ZIP archive contains no supported 3D model".into()),
+    }
+}
+
+/// Parses a `.zip` archive containing a `.gltf`/`.glb`, `.fbx`, or `.obj` (+ `.mtl` + textures)
+/// into a unified list of [`ImportedMesh`]es.
+pub fn parse_zip_gltf(bytes: &[u8]) -> Result<Vec<ImportedMesh>, String> {
+    match parse_zip_3d(bytes)? {
+        Zip3DScene::Gltf(meshes) => Ok(meshes),
+        Zip3DScene::Obj(parts) => Ok(parts
+            .into_iter()
+            .map(|p| {
+                let alpha = (1.0 - p.transparency).clamp(0.0, 1.0);
+                let colors = if p.mesh.colors.len() == p.mesh.positions.len() {
+                    p.mesh
+                        .colors
+                        .iter()
+                        .map(|c| {
+                            [
+                                (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (c.w.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ]
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ImportedMesh {
+                    name: p.name,
+                    positions: p.mesh.positions,
+                    normals: p.mesh.normals,
+                    uvs: p.mesh.uvs,
+                    colors,
+                    color: p.color,
+                    texture: p.diffuse_texture,
+                    normal_texture: p.normal_texture,
+                    metallic_roughness_texture: None,
+                    emissive_texture: p.emissive_texture,
+                    emissive_factor: [0.0, 0.0, 0.0],
+                    emissive_strength: 1.0,
+                    alpha_mode: if alpha < 0.999 {
+                        GltfAlphaMode::Blend
+                    } else {
+                        GltfAlphaMode::Opaque
+                    },
+                    metallic_factor: 0.0,
+                    roughness_factor: 0.6,
+                    double_sided: false,
+                    alpha,
+                    skin: None,
+                }
+            })
+            .collect()),
+        Zip3DScene::Fbx(nodes) => {
+            let mut out = Vec::new();
+            for n in nodes {
+                let Some(g) = n.mesh else { continue };
+                if g.positions.len() < 3 {
+                    continue;
+                }
+                let skin = n.skin.map(|s| ImportedSkin {
+                    bones: s
+                        .bones
+                        .iter()
+                        .map(|b| ImportedBone {
+                            name: b.name.clone(),
+                            parent: b.parent,
+                            rot: b.rot,
+                            pos: b.pos,
+                            local_rot: b.rot,
+                            local_pos: b.pos,
+                        })
+                        .collect(),
+                    corner_bones: s.corner_bones,
+                    corner_weights: s.corner_weights,
+                });
+                out.push(ImportedMesh {
+                    name: n.name,
+                    positions: g.positions,
+                    normals: g.normals,
+                    uvs: g.uvs,
+                    colors: Vec::new(),
+                    color: n.color,
+                    texture: n.texture.map(|(_, b)| b),
+                    normal_texture: n.normal_texture.map(|(_, b)| b),
+                    metallic_roughness_texture: None,
+                    emissive_texture: n.emissive_texture.map(|(_, b)| b),
+                    emissive_factor: [0.0, 0.0, 0.0],
+                    emissive_strength: 1.0,
+                    alpha_mode: GltfAlphaMode::Opaque,
+                    metallic_factor: 0.0,
+                    roughness_factor: 0.6,
+                    double_sided: false,
+                    alpha: 1.0,
+                    skin,
+                });
+            }
+            if out.is_empty() {
+                Err("ZIP FBX contains no triangle geometry".into())
+            } else {
+                Ok(out)
+            }
+        }
+    }
 }
 
 /// Parses a glTF 2.0 `.glb` or `.gltf` file into world-transformed meshes.
@@ -973,11 +1124,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
         for (i, buf) in arr.iter().enumerate() {
             if let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) {
                 if let Some(rest) = uri.strip_prefix("data:") {
-                    let b64 = rest
-                        .split_once(',')
-                        .map(|(_, d)| d)
-                        .ok_or("Invalid data URI in glTF buffer")?;
-                    buffers.push(decode_base64(b64)?);
+                    buffers.push(decode_data_uri(rest)?);
                 } else {
                     let buf_path = safe_gltf_uri_path(base_dir, uri)?;
                     let data = std::fs::read(&buf_path)
@@ -1078,8 +1225,9 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
         }
     }
 
-    // Compute world transforms for all reachable nodes (with cycle guard).
+    // Compute world transforms for active-scene reachable nodes (with cycle guard).
     let mut world_xforms: HashMap<usize, Mat4> = HashMap::new();
+    let mut active_order: Vec<usize> = Vec::new();
     let mut visited: Vec<bool> = vec![false; nodes.len()];
     let mut stack: Vec<(usize, Mat4)> = roots.into_iter().rev().map(|r| (r, Mat4::IDENTITY)).collect();
     while let Some((idx, parent_xf)) = stack.pop() {
@@ -1088,6 +1236,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
             continue;
         }
         visited[idx] = true;
+        active_order.push(idx);
         let local = node_local_mat4(node);
         let world = parent_xf * local;
         world_xforms.insert(idx, world);
@@ -1137,7 +1286,8 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
             )?;
         }
     } else {
-        for (ni, node) in nodes.iter().enumerate() {
+        for ni in active_order {
+            let Some(node) = nodes.get(ni) else { continue };
             let Some(mesh_idx) = node.get("mesh").and_then(|v| v.as_u64()).map(|v| v as usize) else {
                 continue;
             };
@@ -1155,6 +1305,57 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 .or_else(|| mesh.get("name").and_then(|v| v.as_str()))
                 .unwrap_or("Mesh")
                 .to_string();
+
+            // Support EXT_mesh_gpu_instancing (TRANSLATION, ROTATION, SCALE).
+            if let Some(inst_attrs) = node
+                .get("extensions")
+                .and_then(|e| e.get("EXT_mesh_gpu_instancing"))
+                .and_then(|g| g.get("attributes"))
+            {
+                let translations = inst_attrs
+                    .get("TRANSLATION")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|acc| read_vec3_accessor(&json, &buffers, acc as usize).ok())
+                    .unwrap_or_default();
+                let rotations = inst_attrs
+                    .get("ROTATION")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|acc| read_quat_accessor(&json, &buffers, acc as usize).ok())
+                    .unwrap_or_default();
+                let scales = inst_attrs
+                    .get("SCALE")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|acc| read_vec3_accessor(&json, &buffers, acc as usize).ok())
+                    .unwrap_or_default();
+                let inst_count = translations.len().max(rotations.len()).max(scales.len());
+                if inst_count > 0 {
+                    for k in 0..inst_count {
+                        let t = translations.get(k).copied().unwrap_or(Vec3::ZERO);
+                        let r = rotations.get(k).copied().unwrap_or(Quat::IDENTITY);
+                        let s = scales.get(k).copied().unwrap_or(Vec3::ONE);
+                        let inst_world = world * Mat4::from_scale_rotation_translation(s, r, t);
+                        let inst_name = if inst_count > 1 {
+                            format!("{name}_{k}")
+                        } else {
+                            name.clone()
+                        };
+                        extract_gltf_mesh(
+                            &json,
+                            &buffers,
+                            base_dir,
+                            mesh,
+                            &materials,
+                            &inst_name,
+                            ni,
+                            inst_world,
+                            skin_bones,
+                            &mut out,
+                        )?;
+                    }
+                    continue;
+                }
+            }
+
             extract_gltf_mesh(
                 &json,
                 &buffers,
@@ -1257,33 +1458,82 @@ fn parse_gltf_skin_bones(
     if joints.is_empty() {
         return Vec::new();
     }
-    let _skeleton_root = skin.get("skeleton").and_then(|v| v.as_u64()).map(|x| x as usize);
+    let skeleton_root = skin
+        .get("skeleton")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .filter(|&sr| sr < nodes.len());
 
     let ibms: Option<Vec<Mat4>> = skin
         .get("inverseBindMatrices")
         .and_then(|v| v.as_u64())
         .and_then(|acc| read_mat4_accessor(json, buffers, acc as usize).ok());
 
-    let joint_to_bone: HashMap<usize, usize> = joints
+    // Preserve original skin.joints at indices 0..orig_joint_count so vertex JOINTS_0
+    // indices stay valid, and append skeleton_root + any unweighted intermediate ancestors.
+    let orig_joint_count = joints.len();
+    let mut bone_nodes: Vec<usize> = joints;
+    let mut joint_to_bone: HashMap<usize, usize> = bone_nodes
         .iter()
         .enumerate()
         .map(|(bi, &ni)| (ni, bi))
         .collect();
 
-    let mut bind_mats: Vec<Mat4> = Vec::with_capacity(joints.len());
-    for (bi, &ni) in joints.iter().enumerate() {
-        let bind_m = ibms
-            .as_ref()
-            .and_then(|arr| arr.get(bi).copied())
-            .filter(|m| m.determinant().abs() > 1e-12)
-            .map(|m| m.inverse())
-            .or_else(|| world_xforms.get(&ni).copied())
-            .unwrap_or(Mat4::IDENTITY);
+    if let Some(skel_root) = skeleton_root {
+        if !joint_to_bone.contains_key(&skel_root) {
+            let idx = bone_nodes.len();
+            bone_nodes.push(skel_root);
+            joint_to_bone.insert(skel_root, idx);
+        }
+        for j_i in 0..orig_joint_count {
+            let mut chain = Vec::new();
+            let mut cur = bone_nodes[j_i];
+            let mut guard = 0;
+            let mut reached_root = cur == skel_root;
+            while !reached_root {
+                let Some(&p_node) = node_parents.get(&cur) else {
+                    break;
+                };
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                if p_node == skel_root {
+                    reached_root = true;
+                    break;
+                }
+                chain.push(p_node);
+                cur = p_node;
+            }
+            if reached_root {
+                for anc in chain.into_iter().rev() {
+                    if anc < nodes.len() && !joint_to_bone.contains_key(&anc) {
+                        let idx = bone_nodes.len();
+                        bone_nodes.push(anc);
+                        joint_to_bone.insert(anc, idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bind_mats: Vec<Mat4> = Vec::with_capacity(bone_nodes.len());
+    for (bi, &ni) in bone_nodes.iter().enumerate() {
+        let bind_m = if bi < orig_joint_count {
+            ibms.as_ref()
+                .and_then(|arr| arr.get(bi).copied())
+                .filter(|m| m.determinant().abs() > 1e-12)
+                .map(|m| m.inverse())
+                .or_else(|| world_xforms.get(&ni).copied())
+                .unwrap_or(Mat4::IDENTITY)
+        } else {
+            world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY)
+        };
         bind_mats.push(bind_m);
     }
 
-    let mut bones = Vec::with_capacity(joints.len());
-    for (bi, &ni) in joints.iter().enumerate() {
+    let mut bones = Vec::with_capacity(bone_nodes.len());
+    for (bi, &ni) in bone_nodes.iter().enumerate() {
         let name = nodes
             .get(ni)
             .and_then(|n| n.get("name"))
@@ -1400,15 +1650,37 @@ fn decode_draco_primitive(
 
     let pos_attr = find_attr("POSITION")
         .ok_or("KHR_draco_mesh_compression missing POSITION attribute")?;
+    let pos_scale = if pos_attr.normalized() {
+        draco_norm_scale(pos_attr.data_type())
+    } else {
+        1.0
+    };
     let pos_raw = pos_attr.read_f32s(n, 3);
     let positions: Vec<Vec3> = (0..n)
-        .map(|i| Vec3::new(pos_raw[i * 3], pos_raw[i * 3 + 1], pos_raw[i * 3 + 2]))
+        .map(|i| {
+            Vec3::new(
+                pos_raw[i * 3] * pos_scale,
+                pos_raw[i * 3 + 1] * pos_scale,
+                pos_raw[i * 3 + 2] * pos_scale,
+            )
+        })
         .collect();
 
     let normals = find_attr("NORMAL").map(|a| {
+        let scale = if a.normalized() {
+            draco_norm_scale(a.data_type())
+        } else {
+            1.0
+        };
         let raw = a.read_f32s(n, 3);
         (0..n)
-            .map(|i| Vec3::new(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]))
+            .map(|i| {
+                Vec3::new(
+                    raw[i * 3] * scale,
+                    raw[i * 3 + 1] * scale,
+                    raw[i * 3 + 2] * scale,
+                )
+            })
             .collect()
     });
 
@@ -1525,8 +1797,21 @@ fn extract_gltf_mesh(
             .get("material")
             .and_then(|v| v.as_u64())
             .and_then(|mi| materials.get(mi as usize));
-        let (texture, tex_coord) = match mat.and_then(|m| extract_material_texture_info(json, buffers, base_dir, m)) {
-            Some((bytes, tc)) => (Some(bytes), tc),
+        let base_tex_info = mat.and_then(material_base_texture_info);
+        let tex_transform = base_tex_info.and_then(parse_khr_texture_transform);
+        let (texture, tex_coord) = match base_tex_info {
+            Some(ti) => {
+                let tc_override = tex_transform.as_ref().and_then(|t| t.tex_coord);
+                match extract_gltf_texture_by_info(json, buffers, base_dir, ti) {
+                    Some((bytes, tc)) => (Some(bytes), tc_override.unwrap_or(tc)),
+                    None => (
+                        None,
+                        tc_override.unwrap_or_else(|| {
+                            ti.get("texCoord").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+                        }),
+                    ),
+                }
+            }
             None => (None, 0),
         };
         let uv_attr = if tex_coord == 0 {
@@ -1537,17 +1822,53 @@ fn extract_gltf_mesh(
 
         let (raw_pos, raw_norm, raw_uv, raw_col, raw_joints, raw_weights, indices) =
             if let Some(d_ext) = draco_ext {
-                let d = decode_draco_primitive(json, buffers, d_ext, &uv_attr)?;
+                let d = match decode_draco_primitive(json, buffers, d_ext, &uv_attr) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("Skipping Draco primitive {pi} of '{base_name}': {e}");
+                        continue;
+                    }
+                };
                 if d.positions.len() < 3 {
                     continue;
                 }
+                let n_pts = d.positions.len();
+                let attrs = prim.get("attributes");
+                let raw_uv = d.uvs.or_else(|| {
+                    attrs
+                        .and_then(|a| a.get(uv_attr.as_str()).or_else(|| a.get("TEXCOORD_0")))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|idx| read_vec2_accessor(json, buffers, idx as usize).ok())
+                        .filter(|v| v.len() == n_pts)
+                });
+                let raw_col = d.colors.or_else(|| {
+                    attrs
+                        .and_then(|a| a.get("COLOR_0"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|idx| read_color_accessor(json, buffers, idx as usize).ok())
+                        .filter(|v| v.len() == n_pts)
+                });
+                let raw_joints = d.joints.or_else(|| {
+                    attrs
+                        .and_then(|a| a.get("JOINTS_0"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|idx| read_joints_accessor(json, buffers, idx as usize).ok())
+                        .filter(|v| v.len() == n_pts)
+                });
+                let raw_weights = d.weights.or_else(|| {
+                    attrs
+                        .and_then(|a| a.get("WEIGHTS_0"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|idx| read_weights_accessor(json, buffers, idx as usize).ok())
+                        .filter(|v| v.len() == n_pts)
+                });
                 (
                     d.positions,
                     d.normals,
-                    d.uvs,
-                    d.colors,
-                    d.joints,
-                    d.weights,
+                    raw_uv,
+                    raw_col,
+                    raw_joints,
+                    raw_weights,
                     d.indices,
                 )
             } else {
@@ -1555,7 +1876,13 @@ fn extract_gltf_mesh(
                 let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_u64()).map(|v| v as usize) else {
                     continue;
                 };
-                let raw_pos = read_vec3_accessor(json, buffers, pos_acc)?;
+                let raw_pos = match read_vec3_accessor(json, buffers, pos_acc) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("Skipping glTF primitive {pi} of '{base_name}' (POSITION): {e}");
+                        continue;
+                    }
+                };
                 if raw_pos.len() < 3 {
                     continue;
                 }
@@ -1581,7 +1908,13 @@ fn extract_gltf_mesh(
                     .and_then(|v| v.as_u64())
                     .and_then(|idx| read_weights_accessor(json, buffers, idx as usize).ok());
                 let indices: Vec<u32> = match prim.get("indices").and_then(|v| v.as_u64()) {
-                    Some(idx) => read_indices_accessor(json, buffers, idx as usize)?,
+                    Some(idx) => match read_indices_accessor(json, buffers, idx as usize) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!("Skipping glTF primitive {pi} of '{base_name}' (indices): {e}");
+                            continue;
+                        }
+                    },
                     None => (0..raw_pos.len() as u32).collect(),
                 };
                 (raw_pos, raw_norm, raw_uv, raw_col, raw_joints, raw_weights, indices)
@@ -1673,12 +2006,14 @@ fn extract_gltf_mesh(
                 normals.push(n);
                 // glTF TEXCOORD_0 already uses top-left (0, 0) origin with V
                 // growing downwards, matching binary Roblox v2 mesh UVs.
-                uvs.push(
-                    raw_uv
-                        .as_ref()
-                        .and_then(|us| us.get(vi).copied())
-                        .unwrap_or(Vec2::ZERO),
-                );
+                let uv_raw = raw_uv
+                    .as_ref()
+                    .and_then(|us| us.get(vi).copied())
+                    .unwrap_or(Vec2::ZERO);
+                uvs.push(match &tex_transform {
+                    Some(tf) => tf.apply(uv_raw),
+                    None => uv_raw,
+                });
                 if let Some(cols) = &raw_col {
                     linear_vcols.push(cols.get(vi).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]));
                 }
@@ -1755,11 +2090,16 @@ fn extract_gltf_mesh(
             .and_then(|m| m.get("doubleSided"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let alpha_mode = mat
+        let alpha_mode_str = mat
             .and_then(|m| m.get("alphaMode"))
             .and_then(|v| v.as_str())
             .unwrap_or("OPAQUE");
-        let alpha = if alpha_mode == "BLEND" {
+        let alpha_mode = match alpha_mode_str {
+            "MASK" => GltfAlphaMode::Mask,
+            "BLEND" => GltfAlphaMode::Blend,
+            _ => GltfAlphaMode::Opaque,
+        };
+        let alpha = if alpha_mode == GltfAlphaMode::Blend {
             let raw_a = factor_linear.map(|f| f[3]).unwrap_or(1.0);
             // Prevent broken exports with `baseColorFactor[3] == 0.0` from making
             // models silently invisible; preserve intentional translucent values.
@@ -1861,6 +2201,38 @@ fn extract_gltf_mesh(
             .and_then(|p| p.get("metallicRoughnessTexture"))
             .and_then(|ti| extract_gltf_texture_by_info(json, buffers, base_dir, ti))
             .map(|(b, _)| b);
+        let emissive_texture = mat
+            .and_then(|m| m.get("emissiveTexture"))
+            .and_then(|ti| extract_gltf_texture_by_info(json, buffers, base_dir, ti))
+            .map(|(b, _)| b);
+        let emissive_factor = mat
+            .and_then(|m| m.get("emissiveFactor"))
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() >= 3)
+            .map(|a| {
+                [
+                    finite_f32(&a[0], 0.0).clamp(0.0, 1.0),
+                    finite_f32(&a[1], 0.0).clamp(0.0, 1.0),
+                    finite_f32(&a[2], 0.0).clamp(0.0, 1.0),
+                ]
+            })
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let emissive_strength = mat
+            .and_then(|m| m.get("extensions"))
+            .and_then(|e| e.get("KHR_materials_emissive_strength"))
+            .and_then(|s| s.get("emissiveStrength"))
+            .map(|v| finite_f32(v, 1.0).max(0.0))
+            .unwrap_or(1.0);
+        let metallic_factor = mat
+            .and_then(|m| m.get("pbrMetallicRoughness"))
+            .and_then(|p| p.get("metallicFactor"))
+            .map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        let roughness_factor = mat
+            .and_then(|m| m.get("pbrMetallicRoughness"))
+            .and_then(|p| p.get("roughnessFactor"))
+            .map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
         out.push(ImportedMesh {
             name,
             positions,
@@ -1871,6 +2243,12 @@ fn extract_gltf_mesh(
             texture,
             normal_texture,
             metallic_roughness_texture,
+            emissive_texture,
+            emissive_factor,
+            emissive_strength,
+            alpha_mode,
+            metallic_factor,
+            roughness_factor,
             double_sided,
             alpha,
             skin,
@@ -1879,21 +2257,62 @@ fn extract_gltf_mesh(
     Ok(())
 }
 
-fn extract_material_texture_info(
-    json: &serde_json::Value,
-    buffers: &[Vec<u8>],
-    base_dir: &Path,
-    mat: &serde_json::Value,
-) -> Option<(Vec<u8>, usize)> {
-    let tex_info = mat
-        .get("pbrMetallicRoughness")
+struct TextureTransform {
+    offset: Vec2,
+    rotation: f32,
+    scale: Vec2,
+    tex_coord: Option<usize>,
+}
+
+impl TextureTransform {
+    fn apply(&self, uv: Vec2) -> Vec2 {
+        let (s, c) = self.rotation.sin_cos();
+        let su = uv.x * self.scale.x;
+        let sv = uv.y * self.scale.y;
+        Vec2::new(
+            c * su + s * sv + self.offset.x,
+            -s * su + c * sv + self.offset.y,
+        )
+    }
+}
+
+fn parse_khr_texture_transform(tex_info: &serde_json::Value) -> Option<TextureTransform> {
+    let ext = tex_info
+        .get("extensions")
+        .and_then(|e| e.get("KHR_texture_transform"))?;
+    let offset = ext
+        .get("offset")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 2)
+        .map(|a| Vec2::new(finite_f32(&a[0], 0.0), finite_f32(&a[1], 0.0)))
+        .unwrap_or(Vec2::ZERO);
+    let rotation = ext
+        .get("rotation")
+        .map(|v| finite_f32(v, 0.0))
+        .unwrap_or(0.0);
+    let scale = ext
+        .get("scale")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 2)
+        .map(|a| Vec2::new(finite_f32(&a[0], 1.0), finite_f32(&a[1], 1.0)))
+        .unwrap_or(Vec2::ONE);
+    let tex_coord = ext.get("texCoord").and_then(|v| v.as_u64()).map(|v| v as usize);
+    Some(TextureTransform {
+        offset,
+        rotation,
+        scale,
+        tex_coord,
+    })
+}
+
+fn material_base_texture_info(mat: &serde_json::Value) -> Option<&serde_json::Value> {
+    mat.get("pbrMetallicRoughness")
         .and_then(|p| p.get("baseColorTexture"))
         .or_else(|| {
             mat.get("extensions")
                 .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
                 .and_then(|sg| sg.get("diffuseTexture"))
-        })?;
-    extract_gltf_texture_by_info(json, buffers, base_dir, tex_info)
+        })
 }
 
 fn extract_gltf_texture_by_info(
@@ -1929,8 +2348,7 @@ fn extract_gltf_texture_by_info(
     }
     if let Some(uri) = img.get("uri").and_then(|u| u.as_str()) {
         if let Some(rest) = uri.strip_prefix("data:") {
-            let b64 = rest.split_once(',').map(|(_, d)| d)?;
-            return decode_base64(b64).ok().map(|b| (b, tex_coord));
+            return decode_data_uri(rest).ok().map(|b| (b, tex_coord));
         } else {
             let img_path = safe_gltf_uri_path(base_dir, uri).ok()?;
             return std::fs::read(img_path).ok().map(|b| (b, tex_coord));
@@ -2438,6 +2856,91 @@ fn read_indices_accessor(
     Ok(out)
 }
 
+fn read_quat_accessor(
+    json: &serde_json::Value,
+    buffers: &[Vec<u8>],
+    acc_idx: usize,
+) -> Result<Vec<Quat>, String> {
+    let acc = json
+        .get("accessors")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!("glTF missing QUAT accessor {acc_idx}"))?;
+    let comp = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(0);
+    if !matches!(comp, 5120 | 5121 | 5122 | 5123 | 5126) {
+        return Err(format!("Unsupported glTF QUAT componentType {comp}"));
+    }
+    let normalized = acc
+        .get("normalized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(comp != 5126);
+    let csize = component_byte_size(comp).unwrap();
+    let elem = csize * 4;
+    let (data, count, _) = read_accessor_bytes(json, buffers, acc_idx, elem)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * elem;
+        let q = Quat::from_xyzw(
+            read_component_f32(&data, o, comp, normalized),
+            read_component_f32(&data, o + csize, comp, normalized),
+            read_component_f32(&data, o + csize * 2, comp, normalized),
+            read_component_f32(&data, o + csize * 3, comp, normalized),
+        );
+        let len_sq = q.length_squared();
+        out.push(if len_sq > 1e-12 && len_sq.is_finite() {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        });
+    }
+    Ok(out)
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_data_uri(rest: &str) -> Result<Vec<u8>, String> {
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or("Invalid data URI in glTF")?;
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if is_base64 {
+        if payload.contains('%') {
+            let decoded_str = percent_decode(payload);
+            decode_base64(&decoded_str)
+        } else {
+            decode_base64(payload)
+        }
+    } else {
+        Ok(percent_decode_bytes(payload))
+    }
+}
+
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = 0u32;
@@ -2447,8 +2950,8 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'A'..=b'Z' => (b - b'A') as u32,
             b'a'..=b'z' => (b - b'a' + 26) as u32,
             b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
             b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
             _ => return Err("Invalid base64 character in glTF buffer".into()),
         };
@@ -2665,5 +3168,106 @@ mod gltf_import_tests {
         let ps = parsed.skin.expect("v4 skin present");
         assert_eq!(ps.bones.len(), 2);
         assert_eq!(ps.bones[1].name, "ChildBone");
+    }
+
+    #[test]
+    fn active_scene_gpu_instancing_texture_transform_and_pbr_factors() {
+        let mut bin = Vec::new();
+        // 0: Positions (3 * VEC3)
+        let pos_off = bin.len();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // 1: TEXCOORD_1 (3 * VEC2)
+        let uv_off = bin.len();
+        for f in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // 2: Instance TRANSLATION (2 * VEC3)
+        let tr_off = bin.len();
+        for f in [10.0f32, 0.0, 0.0, 20.0, 0.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [
+                { "nodes": [0] },
+                { "nodes": [1] }
+            ],
+            "nodes": [
+                {
+                    "name": "Instanced",
+                    "mesh": 0,
+                    "extensions": {
+                        "EXT_mesh_gpu_instancing": {
+                            "attributes": { "TRANSLATION": 2 }
+                        }
+                    }
+                },
+                { "name": "InactiveSceneNode", "mesh": 0 }
+            ],
+            "materials": [{
+                "alphaMode": "MASK",
+                "emissiveFactor": [0.2, 0.4, 0.6],
+                "extensions": {
+                    "KHR_materials_emissive_strength": { "emissiveStrength": 2.5 }
+                },
+                "pbrMetallicRoughness": {
+                    "metallicFactor": 0.3,
+                    "roughnessFactor": 0.7,
+                    "baseColorTexture": {
+                        "index": 0,
+                        "extensions": {
+                            "KHR_texture_transform": {
+                                "offset": [0.5, 0.25],
+                                "scale": [2.0, 4.0],
+                                "texCoord": 1
+                            }
+                        }
+                    }
+                }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "uri": "data:application/octet-stream,%01%02%03" }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "TEXCOORD_1": 1 },
+                    "material": 0
+                }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": tr_off, "byteLength": 24 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = pack_glb(&json, &bin);
+        let meshes = parse_gltf(Path::new("scene.glb"), &glb).expect("parse instanced glb");
+        // Only active scene node (2 GPU instances); InactiveSceneNode is excluded.
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].name, "Instanced_0");
+        assert_eq!(meshes[1].name, "Instanced_1");
+        assert!((meshes[0].positions[0] - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((meshes[1].positions[0] - Vec3::new(20.0, 0.0, 0.0)).length() < 1e-5);
+        // KHR_texture_transform applied to TEXCOORD_1: (1, 0) * (2, 4) + (0.5, 0.25) = (2.5, 0.25).
+        assert!((meshes[0].uvs[1] - Vec2::new(2.5, 0.25)).length() < 1e-5);
+        // Percent-encoded data URI decoded.
+        assert_eq!(meshes[0].texture.as_deref(), Some(&[1u8, 2, 3][..]));
+        // PBR / emissive / alphaMode fields populated.
+        assert_eq!(meshes[0].alpha_mode, GltfAlphaMode::Mask);
+        assert!((meshes[0].metallic_factor - 0.3).abs() < 1e-5);
+        assert!((meshes[0].roughness_factor - 0.7).abs() < 1e-5);
+        assert!((meshes[0].emissive_strength - 2.5).abs() < 1e-5);
+        assert!((meshes[0].emissive_factor[2] - 0.6).abs() < 1e-5);
+
+        // URL-safe base64 decoding (`-` and `_`).
+        assert_eq!(decode_base64("-_8").unwrap(), vec![0xFB, 0xFF]);
     }
 }

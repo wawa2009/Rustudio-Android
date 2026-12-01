@@ -753,6 +753,8 @@ impl PluginHost {
         if e.doc_id != doc.id {
             return None;
         }
+        let was_clean = !doc.dirty();
+        let rev = doc.revision;
         let mut w = e.world.take()?;
         // Edits the editor made since the last frame reach the plugins
         // first (signals, deleted instances lent back): otherwise the
@@ -775,7 +777,10 @@ impl PluginHost {
         *doc = w.doc.take().expect("edit document returned");
         self.log.extend(std::mem::take(&mut w.output));
         e.world = Some(w);
-        self.sync.after_frame(doc);
+        let touched = self.sync.after_frame(doc);
+        if was_clean && doc.revision != rev && !touched {
+            doc.mark_saved_at(doc.revision);
+        }
         Some(r)
     }
 

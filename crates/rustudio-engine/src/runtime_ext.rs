@@ -3905,9 +3905,14 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
                     })?);
                 for (i, node) in n.iter().enumerate() {
                     if let Some(g) = &node.mesh {
+                        let mesh_bytes = if let Some(skin) = &node.skin {
+                            rustudio_core::fbx::mesh_v4_skinned(g, skin)
+                        } else {
+                            rustudio_core::fbx::mesh_v2(g)
+                        };
                         rustudio_core::assets::register_generated(
                             &format!("rbxtemp://rustudio/fbx/{id}/{i}"),
-                            rustudio_core::fbx::mesh_v2(g),
+                            mesh_bytes,
                         );
                     }
                     if let Some((_, tex)) = &node.texture {
@@ -3922,15 +3927,36 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
             }
         }
     };
+    let mut has_mesh_in_subtree = vec![false; nodes.len()];
+    let mut has_bone_in_subtree = vec![false; nodes.len()];
+    for i in (0..nodes.len()).rev() {
+        if nodes[i].mesh.as_ref().is_some_and(|g| !g.positions.is_empty()) {
+            has_mesh_in_subtree[i] = true;
+        }
+        if nodes[i].is_bone {
+            has_bone_in_subtree[i] = true;
+        }
+        if let Some(p) = nodes[i].parent {
+            if p < nodes.len() {
+                if has_mesh_in_subtree[i] {
+                    has_mesh_in_subtree[p] = true;
+                }
+                if has_bone_in_subtree[i] {
+                    has_bone_in_subtree[p] = true;
+                }
+            }
+        }
+    }
     let mut w = world(lua)?;
     let dom = &mut w.dm().dom;
     let model = dom.insert(
         Ref::none(),
         InstanceBuilder::new("Model").with_name("Model"),
     );
-    let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
+    let mut any_skinned = false;
+    let mut made: Vec<Option<Ref>> = Vec::with_capacity(nodes.len());
     for (i, n) in nodes.iter().enumerate() {
-        let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
+        let parent = n.parent.and_then(|p| made.get(p).and_then(|o| *o)).unwrap_or(model);
         let r = match &n.mesh {
             Some(g) => {
                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -3967,14 +3993,61 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
                         Variant::ContentId(format!("rbxtemp://rustudio/fbx/{id}/{i}.tex").into()),
                     );
                 }
-                dom.insert(parent, b)
+                let part_ref = dom.insert(parent, b);
+                if let Some(skin) = &n.skin {
+                    any_skinned = true;
+                    let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
+                    for bone in &skin.bones {
+                        let b_parent = bone
+                            .parent
+                            .and_then(|pi| bone_refs.get(pi).copied())
+                            .unwrap_or(part_ref);
+                        let (lrot, lpos) = if let Some(pi) = bone.parent {
+                            if let Some(pb) = skin.bones.get(pi) {
+                                let inv = pb.rot.transpose();
+                                (inv * bone.rot, inv * (bone.pos - pb.pos))
+                            } else {
+                                (bone.rot, bone.pos - centre)
+                            }
+                        } else {
+                            (bone.rot, bone.pos - centre)
+                        };
+                        let cf = CFrame::new(
+                            Vector3::new(lpos.x, lpos.y, lpos.z),
+                            Matrix3::new(
+                                Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                            ),
+                        );
+                        let br = dom.insert(
+                            b_parent,
+                            InstanceBuilder::new("Bone")
+                                .with_name(bone.name.clone())
+                                .with_property("CFrame", cf),
+                        );
+                        bone_refs.push(br);
+                    }
+                }
+                Some(part_ref)
             }
-            None => dom.insert(
+            None if n.is_bone || (!has_mesh_in_subtree[i] && has_bone_in_subtree[i]) => None,
+            None => Some(dom.insert(
                 parent,
                 InstanceBuilder::new("Model").with_name(n.name.clone()),
-            ),
+            )),
         };
         made.push(r);
+    }
+    if any_skinned {
+        let ac = dom.insert(
+            model,
+            InstanceBuilder::new("AnimationController").with_name("AnimationController"),
+        );
+        let _ = dom.insert(
+            ac,
+            InstanceBuilder::new("Animator").with_name("Animator"),
+        );
     }
     Ok(model)
 }

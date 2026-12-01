@@ -8,6 +8,7 @@
 //! [`crate::mock::MockServer`]: nothing here writes to Roblox in a test.
 //! Creation and place uploads both use the signed-in session.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -180,6 +181,31 @@ pub struct CloudPlace {
     pub id: u64,
     pub universe_id: u64,
     pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceConfig {
+    pub id: u64,
+    pub universe_id: u64,
+    pub name: String,
+    pub description: String,
+    pub max_player_count: u32,
+    pub allow_copying: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceUpdate {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub max_player_count: Option<u32>,
+    pub allow_copying: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatePlaceOutcome {
+    pub place_id: u64,
+    pub patch_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,6 +376,20 @@ pub(crate) fn create_place(
     universe: u64,
     name: &str,
 ) -> Result<u64> {
+    let outcome = create_place_with_description(session, ep, universe, name, "")?;
+    if let Some(warn) = outcome.patch_warning {
+        return Err(Error::new(warn));
+    }
+    Ok(outcome.place_id)
+}
+
+fn create_place_with_description(
+    session: &Session,
+    ep: &Endpoints,
+    universe: u64,
+    name: &str,
+    description: &str,
+) -> Result<CreatePlaceOutcome> {
     if name.trim().is_empty() {
         return Err(Error::new("Enter a name for the place"));
     }
@@ -367,14 +407,41 @@ pub(crate) fn create_place(
     let reply = json(&text).unwrap_or_default();
     let place = created_id(&reply, "placeId", "Create place")?;
 
-    write_json(
-        session,
-        "PATCH",
-        &format!("{}/v2/places/{place}", ep.develop),
-        &format!("Place {place} was created in experience {universe}, but setting its name"),
-        json!({ "name": name }),
-    )?;
-    Ok(place)
+    let mut patch = serde_json::Map::new();
+    patch.insert("name".into(), json!(name));
+    if !description.trim().is_empty() {
+        patch.insert("description".into(), json!(description));
+    }
+    let patch_url = format!("{}/v2/places/{place}", ep.develop);
+    let patch_action = format!("Place {place} was created in experience {universe}, but setting its name");
+    let patch_value = Value::Object(patch);
+
+    // Newly created places can briefly lag on develop.roblox.com; retry transient
+    // 404/429/5xx/network errors with short backoff before returning the created ID.
+    const PATCH_BACKOFF_MS: [u64; 2] = [400, 800];
+    let mut patch_warning = None;
+    for attempt in 0..=PATCH_BACKOFF_MS.len() {
+        match write_json_status(session, "PATCH", &patch_url, &patch_action, &patch_value) {
+            Ok(_) => {
+                patch_warning = None;
+                break;
+            }
+            Err((status, err)) => {
+                let transient = status.is_none() || matches!(status, Some(404 | 429) | Some(500..=599));
+                if transient && attempt < PATCH_BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(PATCH_BACKOFF_MS[attempt]));
+                    continue;
+                }
+                patch_warning = Some(err.0);
+                break;
+            }
+        }
+    }
+
+    Ok(CreatePlaceOutcome {
+        place_id: place,
+        patch_warning,
+    })
 }
 
 fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
@@ -385,6 +452,23 @@ fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
         .ok_or_else(|| Error::new(format!("{action} succeeded but Roblox did not return a valid {field}")))
 }
 
+fn write_json_status(
+    session: &Session,
+    method: &str,
+    url: &str,
+    action: &str,
+    payload: &Value,
+) -> std::result::Result<String, (Option<u16>, Error)> {
+    let (status, text) = session
+        .send_csrf(method, url, "application/json", payload.to_string().as_bytes())
+        .map_err(|e| (None, Error::new(format!("{action} failed: {e}"))))?;
+    if !(200..300).contains(&status) {
+        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
+        return Err((Some(status), Error::new(format!("{action} returned HTTP {status}{why}"))));
+    }
+    Ok(text)
+}
+
 fn write_json(
     session: &Session,
     method: &str,
@@ -392,14 +476,7 @@ fn write_json(
     action: &str,
     payload: Value,
 ) -> Result<String> {
-    let (status, text) = session
-        .send_csrf(method, url, "application/json", payload.to_string().as_bytes())
-        .map_err(|e| Error::new(format!("{action} failed: {e}")))?;
-    if !(200..300).contains(&status) {
-        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
-        return Err(Error::new(format!("{action} returned HTTP {status}{why}")));
-    }
-    Ok(text)
+    write_json_status(session, method, url, action, &payload).map_err(|(_, e)| e)
 }
 
 /// How many group requests go out at once: enough that ~90 groups load
@@ -454,6 +531,7 @@ impl CloudApi {
     fn develop_pages(&self, base: &str, what: &str) -> Result<Vec<serde_json::Value>> {
         let mut out = Vec::new();
         let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
         for _ in 0..50 {
             let sep = if base.contains('?') { '&' } else { '?' };
             let mut url = format!("{base}{sep}limit=50&sortOrder=Asc");
@@ -463,7 +541,9 @@ impl CloudApi {
             let v = self.get_json(&url, what)?;
             out.extend(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default());
             match v.get("nextPageCursor").and_then(|c| c.as_str()) {
-                Some(c) if !c.is_empty() => cursor = c.to_string(),
+                Some(c) if !c.is_empty() && seen_cursors.insert(c.to_string()) => {
+                    cursor = c.to_string();
+                }
                 _ => break,
             }
         }
@@ -615,16 +695,101 @@ impl CloudApi {
     pub fn places(&self, universe_id: u64) -> Result<Vec<CloudPlace>> {
         let base = format!("{}/v1/universes/{universe_id}/places", self.ep.develop);
         let rows = self.develop_pages(&base, "develop.roblox.com/v1/universes/{id}/places")?;
+        let mut seen = HashSet::new();
         Ok(rows
             .iter()
             .filter_map(|p| {
+                let id = p.get("id")?.as_u64()?;
+                if !seen.insert(id) {
+                    return None;
+                }
                 Some(CloudPlace {
-                    id: p.get("id")?.as_u64()?,
+                    id,
                     universe_id,
                     name: p.get("name").and_then(|n| n.as_str()).unwrap_or("Place").to_string(),
+                    description: p.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string(),
                 })
             })
             .collect())
+    }
+
+    /// Creates a new subplace in `universe_id`, then patches its name and optional description.
+    /// Returns the created `place_id` even if the metadata PATCH fails after retries.
+    pub fn create_place(&self, universe_id: u64, name: &str, description: &str) -> Result<u64> {
+        let outcome = create_place_with_description(&self.session, &self.ep, universe_id, name, description)?;
+        if let Some(warn) = outcome.patch_warning {
+            eprintln!("[rustudio-account] {warn}");
+        }
+        Ok(outcome.place_id)
+    }
+
+    /// Creates a new subplace in `universe_id` and returns both the created `place_id`
+    /// and any non-fatal warning if the follow-up metadata PATCH failed after retries.
+    pub fn create_place_with_outcome(
+        &self,
+        universe_id: u64,
+        name: &str,
+        description: &str,
+    ) -> Result<CreatePlaceOutcome> {
+        create_place_with_description(&self.session, &self.ep, universe_id, name, description)
+    }
+
+    /// Fetches place configuration from develop `v2/places/{place_id}`.
+    pub fn get_place_config(&self, place_id: u64) -> Result<PlaceConfig> {
+        if place_id == 0 {
+            return Err(Error::new("Invalid place ID"));
+        }
+        let url = format!("{}/v2/places/{place_id}", self.ep.develop);
+        let v = self.get_json(&url, "develop.roblox.com/v2/places/{id}")?;
+        Ok(PlaceConfig {
+            id: v.get("id").and_then(|x| x.as_u64()).unwrap_or(place_id),
+            universe_id: v.get("universeId").and_then(|x| x.as_u64()).unwrap_or(0),
+            name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            description: v.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            max_player_count: v
+                .get("maxPlayerCount")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(50),
+            allow_copying: v.get("allowCopying").and_then(|x| x.as_bool()).unwrap_or(false),
+        })
+    }
+
+    /// Updates place configuration via develop `PATCH v2/places/{place_id}`.
+    pub fn update_place(&self, place_id: u64, patch: &PlaceUpdate) -> Result<()> {
+        if place_id == 0 {
+            return Err(Error::new("Invalid place ID"));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(name) = &patch.name {
+            if name.trim().is_empty() {
+                return Err(Error::new("Enter a name for the place"));
+            }
+            body.insert("name".into(), json!(name));
+        }
+        if let Some(description) = &patch.description {
+            body.insert("description".into(), json!(description));
+        }
+        if let Some(max_players) = patch.max_player_count {
+            if !(1..=700).contains(&max_players) {
+                return Err(Error::new("Max players must be between 1 and 700"));
+            }
+            body.insert("maxPlayerCount".into(), json!(max_players));
+        }
+        if let Some(allow_copying) = patch.allow_copying {
+            body.insert("allowCopying".into(), json!(allow_copying));
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        write_json(
+            &self.session,
+            "PATCH",
+            &format!("{}/v2/places/{place_id}", self.ep.develop),
+            &format!("Update place {place_id}"),
+            Value::Object(body),
+        )?;
+        Ok(())
     }
 
     /// Experience icons (thumbnails `v1/games/icons`, 150x150 PNG URLs).
@@ -841,10 +1006,12 @@ impl CloudApi {
             }
         }
         let body = format!("{{\"universeId\":{universe_id}}}");
-        if let Ok((200, text)) = self.session.post_csrf(
+        let uid = self.session.profile.id.to_string();
+        if let Ok((200, text)) = self.session.post_csrf_with(
             &format!("{}/team-create-service/v1/GetCanCollaborate", self.ep.apis),
             "application/json",
             body.as_bytes(),
+            &[("robloxctx-authenticated-userid", uid.as_str())],
         ) {
             if let Some(v) = json(&text) {
                 st.can_collaborate = v.get("CanCollaborate").and_then(|b| b.as_bool());
@@ -2300,6 +2467,200 @@ mod tests {
             .patch_universe_config(28220420, json!({ "name": "My Game", "universeAvatarType": "MorphToR6" }))
             .expect("minimal patch");
         assert_eq!(s.requests().len(), 1);
+    }
+
+    #[test]
+    fn cloud_api_create_place_posts_and_patches_name_and_optional_description() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/user/universes/42/places") => {
+                    assert_eq!(body, json!({ "templatePlaceId": 95206881 }));
+                    if req.header("x-csrf-token").is_none() {
+                        return MockReply::json(403, "{}").with_header("x-csrf-token", "tok-place");
+                    }
+                    MockReply::json(200, r#"{"placeId":555}"#)
+                }
+                ("PATCH", "/develop/v2/places/555") => {
+                    assert_eq!(req.header("x-csrf-token"), Some("tok-place"));
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        assert!(a.create_place(42, "   ", "desc").is_err());
+        assert!(a.create_place(0, "Lobby", "desc").is_err());
+        assert!(server.requests().is_empty());
+
+        let id1 = a.create_place(42, "Lobby", "Main hub area").unwrap();
+        assert_eq!(id1, 555);
+        let id2 = a.create_place(42, "Arena", "   ").unwrap();
+        assert_eq!(id2, 555);
+
+        let reqs = server.requests();
+        let patches: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.method == "PATCH" && r.path == "/develop/v2/places/555")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0], json!({ "name": "Lobby", "description": "Main hub area" }));
+        assert_eq!(patches[1], json!({ "name": "Arena" }));
+    }
+
+    #[test]
+    fn cloud_api_get_place_config_and_places_parse_description() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/develop/v2/places/777") => MockReply::json(
+                    200,
+                    r#"{"id":777,"universeId":42,"name":"Boss Room","description":"Final stage","maxPlayerCount":24,"allowCopying":true}"#,
+                ),
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") => MockReply::json(
+                    200,
+                    r#"{"data":[{"id":777,"name":"Boss Room","description":"Final stage"},{"id":778,"name":"No Desc"}],"nextPageCursor":null}"#,
+                ),
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        assert!(a.get_place_config(0).is_err());
+        let cfg = a.get_place_config(777).unwrap();
+        assert_eq!(
+            cfg,
+            PlaceConfig {
+                id: 777,
+                universe_id: 42,
+                name: "Boss Room".into(),
+                description: "Final stage".into(),
+                max_player_count: 24,
+                allow_copying: true,
+            }
+        );
+
+        let list = a.places(42).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].description, "Final stage");
+        assert_eq!(list[1].description, "");
+    }
+
+    #[test]
+    fn cloud_api_update_place_patches_selected_fields_and_validates() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/develop/v2/places/777");
+            if req.header("x-csrf-token").is_none() {
+                return MockReply::json(403, "{}").with_header("x-csrf-token", "tok-upd");
+            }
+            MockReply::json(200, "{}")
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        assert!(a.update_place(0, &PlaceUpdate { name: Some("X".into()), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { name: Some("  ".into()), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { max_player_count: Some(0), ..Default::default() }).is_err());
+        assert!(a.update_place(777, &PlaceUpdate { max_player_count: Some(701), ..Default::default() }).is_err());
+        a.update_place(777, &PlaceUpdate::default()).unwrap();
+        assert!(server.requests().is_empty());
+
+        a.update_place(
+            777,
+            &PlaceUpdate {
+                name: Some("Updated Room".into()),
+                description: Some("New desc".into()),
+                max_player_count: Some(100),
+                allow_copying: Some(true),
+            },
+        )
+        .unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "name": "Updated Room",
+                "description": "New desc",
+                "maxPlayerCount": 100,
+                "allowCopying": true,
+            })
+        );
+    }
+
+    #[test]
+    fn cloud_api_places_deduplicates_ids_and_guards_repeated_cursors() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") && !p.contains("cursor=") => {
+                    MockReply::json(
+                        200,
+                        r#"{"data":[{"id":10,"name":"Start","description":"Root"},{"id":20,"name":"Lobby","description":""},{"id":10,"name":"Start Dup","description":"Dup"}],"nextPageCursor":"cur1"}"#,
+                    )
+                }
+                ("GET", p) if p.starts_with("/develop/v1/universes/42/places") && p.contains("cursor=cur1") => {
+                    // Repeated cursor "cur1" plus overlapping place ID 20 must not loop or duplicate.
+                    MockReply::json(
+                        200,
+                        r#"{"data":[{"id":20,"name":"Lobby Dup","description":""},{"id":30,"name":"Arena","description":"PvP"}],"nextPageCursor":"cur1"}"#,
+                    )
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let list = a.places(42).unwrap();
+        assert_eq!(
+            list.iter().map(|p| (p.id, p.name.as_str())).collect::<Vec<_>>(),
+            vec![(10, "Start"), (20, "Lobby"), (30, "Arena")]
+        );
+        // Only 2 pages fetched; repeated "cur1" broke the pagination loop immediately.
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn create_place_retries_transient_patch_and_preserves_created_id_on_failure() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/user/universes/42/places") => {
+                    MockReply::json(200, r#"{"placeId":901}"#)
+                }
+                ("PATCH", "/develop/v2/places/901") => {
+                    let n = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(404, r#"{"errors":[{"message":"Not found yet"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                ("POST", "/apis/universes/v1/user/universes/43/places") => {
+                    MockReply::json(200, r#"{"placeId":902}"#)
+                }
+                ("PATCH", "/develop/v2/places/902") => {
+                    MockReply::json(503, r#"{"errors":[{"message":"Service unavailable"}]}"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let ok = a.create_place_with_outcome(42, "Retry Room", "").unwrap();
+        assert_eq!(ok.place_id, 901);
+        assert_eq!(ok.patch_warning, None);
+
+        let partial = a.create_place_with_outcome(43, "Still Created", "").unwrap();
+        assert_eq!(partial.place_id, 902);
+        assert!(partial.patch_warning.as_deref().unwrap_or("").contains("HTTP 503"));
     }
 }
 

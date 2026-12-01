@@ -166,6 +166,7 @@ pub struct VibratorInfo {
 }
 
 static VIBRATOR: Mutex<Option<VibratorInfo>> = Mutex::new(None);
+static LAST_VIBRATE: Mutex<Option<(u32, i32, std::time::Instant)>> = Mutex::new(None);
 
 pub fn vibrator_info() -> VibratorInfo {
     let mut cached = VIBRATOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,7 +201,19 @@ pub fn vibrate(millis: u32, strength: f32) -> Result<()> {
         return cancel_vibration();
     }
     let amplitude = ((strength.clamp(0.0, 1.0) * 255.0).round() as i32).clamp(1, 255);
-    with_activity(|env, activity| {
+    let now = std::time::Instant::now();
+    {
+        let last = LAST_VIBRATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_ms, prev_amp, at)) = *last {
+            if prev_ms == millis && prev_amp == amplitude {
+                let renew_ms = (u64::from(millis).saturating_mul(3) / 4).max(16);
+                if now.duration_since(at) < std::time::Duration::from_millis(renew_ms) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let res = with_activity(|env, activity| {
         let vib = system_service(env, activity, "vibrator")?;
         if vib.is_null() {
             return Ok(());
@@ -218,7 +231,11 @@ pub fn vibrate(millis: u32, strength: f32) -> Result<()> {
             env.call_method(&vib, jni_str!("vibrate"), jni_sig!("(J)V"), &[JValue::Long(i64::from(millis))])?;
         }
         Ok(())
-    })
+    });
+    if res.is_ok() {
+        *LAST_VIBRATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((millis, amplitude, now));
+    }
+    res
 }
 
 /// A pattern: alternating off / on lengths in ms with a strength per step
@@ -228,6 +245,7 @@ pub fn vibrate_pattern(steps: &[(u32, f32)]) -> Result<()> {
     if steps.is_empty() {
         return Ok(());
     }
+    *LAST_VIBRATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, 0, std::time::Instant::now()));
     with_activity(|env, activity| {
         let vib = system_service(env, activity, "vibrator")?;
         if vib.is_null() {
@@ -260,6 +278,13 @@ pub fn vibrate_pattern(steps: &[(u32, f32)]) -> Result<()> {
 }
 
 pub fn cancel_vibration() -> Result<()> {
+    {
+        let mut last = LAST_VIBRATE.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none() {
+            return Ok(());
+        }
+        *last = None;
+    }
     with_activity(|env, activity| {
         let vib = system_service(env, activity, "vibrator")?;
         if !vib.is_null() {
@@ -538,20 +563,29 @@ pub fn content_bytes(env: &mut Env, activity: &JObject, uri: &str) -> jni::error
         if stream.is_null() {
             return Err(jni::errors::Error::NullPtr("openInputStream"));
         }
-        let mut out = Vec::new();
-        let chunk = env.new_byte_array(1 << 16)?;
-        let mut buf = vec![0i8; 1 << 16];
-        loop {
-            let n = env.call_method(&stream, jni_str!("read"), jni_sig!("([B)I"), &[JValue::Object(&chunk)])?.i()?;
-            if n <= 0 {
-                break;
+        let res = (|| -> jni::errors::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let chunk = env.new_byte_array(1 << 16)?;
+            let mut buf = vec![0i8; 1 << 16];
+            loop {
+                let n = env.call_method(&stream, jni_str!("read"), jni_sig!("([B)I"), &[JValue::Object(&chunk)])?.i()?;
+                if n <= 0 {
+                    break;
+                }
+                let n = n as usize;
+                chunk.get_region(env, 0, &mut buf[..n])?;
+                out.extend(buf[..n].iter().map(|b| *b as u8));
             }
-            let n = n as usize;
-            chunk.get_region(env, 0, &mut buf[..n])?;
-            out.extend(buf[..n].iter().map(|b| *b as u8));
+            Ok(out)
+        })();
+        let close_res = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
+        match res {
+            Ok(out) => {
+                close_res?;
+                Ok(out)
+            }
+            Err(e) => Err(e),
         }
-        env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[])?;
-        Ok(out)
     }
 }
 
@@ -585,16 +619,25 @@ pub fn display_name(env: &mut Env, activity: &JObject, uri: &str) -> jni::errors
         if cursor.is_null() {
             return Ok(None);
         }
-        let mut name = None;
-        if env.call_method(&cursor, jni_str!("moveToFirst"), jni_sig!("()Z"), &[])?.z()? {
-            let s = env.call_method(&cursor, jni_str!("getString"), jni_sig!("(I)Ljava/lang/String;"), &[JValue::Int(0)])?.l()?;
-            if !s.is_null() {
-                let s = env.as_cast::<jni::objects::JString>(&s)?;
-                name = Some((*s).to_string());
+        let res = (|| -> jni::errors::Result<Option<String>> {
+            let mut name = None;
+            if env.call_method(&cursor, jni_str!("moveToFirst"), jni_sig!("()Z"), &[])?.z()? {
+                let s = env.call_method(&cursor, jni_str!("getString"), jni_sig!("(I)Ljava/lang/String;"), &[JValue::Int(0)])?.l()?;
+                if !s.is_null() {
+                    let s = env.as_cast::<jni::objects::JString>(&s)?;
+                    name = Some((*s).to_string());
+                }
             }
+            Ok(name)
+        })();
+        let close_res = env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[]);
+        match res {
+            Ok(name) => {
+                close_res?;
+                Ok(name)
+            }
+            Err(e) => Err(e),
         }
-        env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[])?;
-        Ok(name)
     }
 }
 
@@ -982,38 +1025,41 @@ pub fn hardware_input_devices() -> Result<HardwareInput> {
         arr.get_region(env, 0, &mut raw)?;
         let mut hw = HardwareInput::default();
         for id in raw {
-            let dev = env
-                .call_static_method(
-                    jni_str!("android/view/InputDevice"),
-                    jni_str!("getDevice"),
-                    jni_sig!("(I)Landroid/view/InputDevice;"),
-                    &[JValue::Int(id)],
-                )?
-                .l()?;
-            if dev.is_null() {
-                continue;
-            }
-            let is_virtual = env
-                .call_method(&dev, jni_str!("isVirtual"), jni_sig!("()Z"), &[])?
-                .z()?;
-            if is_virtual {
-                continue;
-            }
-            let src = env
-                .call_method(&dev, jni_str!("getSources"), jni_sig!("()I"), &[])?
-                .i()?;
-            let ktype = env
-                .call_method(&dev, jni_str!("getKeyboardType"), jni_sig!("()I"), &[])?
-                .i()?;
-            if (src & 0x101) == 0x101 && ktype == 2 {
-                hw.keyboard = true;
-            }
-            if (src & 0x2002) == 0x2002
-                || (src & 0x20004) == 0x20004
-                || (src & 0x100008) == 0x100008
-            {
-                hw.mouse = true;
-            }
+            env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                let dev = env
+                    .call_static_method(
+                        jni_str!("android/view/InputDevice"),
+                        jni_str!("getDevice"),
+                        jni_sig!("(I)Landroid/view/InputDevice;"),
+                        &[JValue::Int(id)],
+                    )?
+                    .l()?;
+                if dev.is_null() {
+                    return Ok(());
+                }
+                let is_virtual = env
+                    .call_method(&dev, jni_str!("isVirtual"), jni_sig!("()Z"), &[])?
+                    .z()?;
+                if is_virtual {
+                    return Ok(());
+                }
+                let src = env
+                    .call_method(&dev, jni_str!("getSources"), jni_sig!("()I"), &[])?
+                    .i()?;
+                let ktype = env
+                    .call_method(&dev, jni_str!("getKeyboardType"), jni_sig!("()I"), &[])?
+                    .i()?;
+                if (src & 0x101) == 0x101 && ktype == 2 {
+                    hw.keyboard = true;
+                }
+                if (src & 0x2002) == 0x2002
+                    || (src & 0x20004) == 0x20004
+                    || (src & 0x100008) == 0x100008
+                {
+                    hw.mouse = true;
+                }
+                Ok(())
+            })?;
         }
         Ok(hw)
     })

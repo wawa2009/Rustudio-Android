@@ -418,7 +418,14 @@ pub struct SceneChanges {
 fn style_prop(name: &str) -> bool {
     matches!(
         name,
-        "Transparency" | "LocalTransparencyModifier" | "Color" | "Color3uint8" | "BrickColor" | "Reflectance" | "CastShadow"
+        "Transparency"
+            | "LocalTransparencyModifier"
+            | "Color"
+            | "Color3uint8"
+            | "BrickColor"
+            | "Reflectance"
+            | "Material"
+            | "CastShadow"
     )
 }
 
@@ -719,7 +726,7 @@ impl Scene {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
+                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
                         rig = true;
@@ -821,7 +828,97 @@ impl Scene {
             if full.contains(&r) {
                 continue;
             }
-            // (still a part under the root: a removal comes as a Tree mark)
+            // Fast path: patch style fields in place when geometry, deps, clothing,
+            // MaterialVariant decals, and light-grid primitive kind cannot change.
+            let mut patched = false;
+            if let (Some(&i), Some(inst)) = (self.index.get(&r), doc.dom.get_by_ref(r)) {
+                let p = &mut self.parts[i];
+                let class = inst.class.as_str();
+                let material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+                let mat_changed = material_id != p.draw.material_id;
+                let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
+                let cast_shadow = !matches!(doc.prop(r, "CastShadow"), Some(Variant::Bool(false)));
+                let wants_light = cast_shadow && light_transparency < 1.0 && class != "NegateOperation";
+                let can_patch_light = !wants_light || p.light.is_some();
+                let can_patch_mat = !mat_changed
+                    || (material_id != 256
+                        && p.draw.material_id != 256
+                        && material_variant(doc, r, material_id).is_none());
+                if !p.variant
+                    && p.clothing.is_none()
+                    && p.r15_look.is_none()
+                    && p.tex_kind != crate::render::TexMode::OpaqueTinted
+                    && can_patch_light
+                    && can_patch_mat
+                {
+                    let rgb = color_of(doc.prop(r, "Color"))
+                        .or_else(|| color_of(doc.prop(r, "BrickColor")))
+                        .unwrap_or(mech::NEW_PART_COLOR);
+                    let modifier = f32_of(doc.prop(r, "LocalTransparencyModifier"))
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let transparency = 1.0
+                        - (1.0 - light_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
+                    let mut alpha = 1.0 - transparency;
+                    let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
+                    let has_active_sa = p.draw.surface_tint.is_some()
+                        || p.emissive.is_some()
+                        || surface_maps(doc, r).is_some();
+                    let albedo = if has_active_sa {
+                        [1.0; 3]
+                    } else {
+                        crate::matpack::fallback_albedo(material_id, use_2022_materials(doc))
+                    };
+                    let material = if has_active_sa {
+                        0.0
+                    } else {
+                        match material_id {
+                            288 => 1.0,
+                            272 => 2.0,
+                            1568 => 3.0,
+                            1584 => {
+                                alpha *= 0.5;
+                                3.0
+                            }
+                            _ => 0.0,
+                        }
+                    };
+                    if class == "NegateOperation" {
+                        alpha = alpha.min(0.5);
+                    }
+                    let old_alpha = p.draw.alpha;
+                    p.draw.color = [
+                        srgb_to_linear(rgb[0]) * albedo[0],
+                        srgb_to_linear(rgb[1]) * albedo[1],
+                        srgb_to_linear(rgb[2]) * albedo[2],
+                    ];
+                    p.draw.alpha = alpha;
+                    p.draw.reflectance = reflectance;
+                    p.draw.material = material;
+                    p.draw.material_id = material_id;
+                    if wants_light {
+                        if let Some(lp) = p.light.as_mut() {
+                            let t = if class == "TrussPart" {
+                                light_transparency * 0.25 + 0.75
+                            } else {
+                                light_transparency
+                            };
+                            *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &p.xf, t);
+                        }
+                    } else {
+                        p.light = None;
+                    }
+                    if glass_alpha(old_alpha) != glass_alpha(alpha) {
+                        self.glass_generation = self.glass_generation.wrapping_add(1);
+                    }
+                    self.changes.restyled.push(r);
+                    patched = true;
+                }
+            }
+            if patched {
+                continue;
+            }
+            // Fallback: full rebuild when variant, clothing, MaterialVariant, or light-prim kind changes.
             let layer = self.get(r).and_then(|p| p.layer);
             let p = doc.dom.get_by_ref(r).and_then(|inst| part_draw(doc, inst)).map(|mut p| {
                 p.layer = layer;

@@ -499,3 +499,17 @@ pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     let _ = doc_id;
     Ok(())
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    SEEN.with(|m| {
+        let mut m = m.borrow_mut();
+        m.remove(&doc_id);
+        if m.is_empty() {
+            SENSED.with(|s| {
+                let mut s = s.borrow_mut();
+                s.clear();
+                s.shrink_to_fit();
+            });
+        }
+    });
+}

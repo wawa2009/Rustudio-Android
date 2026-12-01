@@ -380,3 +380,7 @@ mod tests {
         assert!(ok && hum.is_some());
     }
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    INTERP.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+}

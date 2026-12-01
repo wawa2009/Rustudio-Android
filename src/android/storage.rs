@@ -67,7 +67,7 @@ impl FileBadge {
             .unwrap_or_default();
         match ext.as_str() {
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "gif" => Self::Img,
-            "glb" | "gltf" | "obj" | "fbx" | "stl" | "dae" => Self::Model3D,
+            "glb" | "gltf" | "obj" | "fbx" | "stl" | "dae" | "mesh" | "zip" => Self::Model3D,
             "mp3" | "ogg" | "wav" | "flac" | "m4a" => Self::Audio,
             "rbxl" | "rbxlx" | "rbxm" | "rbxmx" => Self::Roblox,
             "lua" | "luau" => Self::Lua,
@@ -680,8 +680,17 @@ impl Picker {
         let mut open = true;
         let mut nav_dir: Option<PathBuf> = None;
 
+        egui::Area::new(egui::Id::new("android-file-picker-backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+            });
+
         egui::Window::new(RichText::new(title).strong().color(TEXT_PRIMARY))
             .id(egui::Id::new("android-file-picker"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)

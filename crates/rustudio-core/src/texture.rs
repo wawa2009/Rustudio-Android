@@ -13,7 +13,8 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-/// Decodes PNG, JPEG or DDS bytes, detected by magic number.
+/// Decodes PNG, JPEG, DDS, WebP, BMP, or TGA bytes, detected by magic number
+/// (with TGA header detection via the `image` crate).
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
     if bytes.starts_with(b"\x89PNG") {
         decode_with_image(bytes, image::ImageFormat::Png)
@@ -21,6 +22,12 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
         decode_with_image(bytes, image::ImageFormat::Jpeg)
     } else if bytes.starts_with(b"DDS ") {
         decode_dds(bytes)
+    } else if (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+    {
+        decode_with_image_auto(bytes)
+    } else if looks_like_tga(bytes) {
+        decode_with_image(bytes, image::ImageFormat::Tga)
     } else {
         let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
         Err(format!(
@@ -39,6 +46,34 @@ fn decode_with_image(bytes: &[u8], format: image::ImageFormat) -> Result<Rgba, S
         height: img.height(),
         pixels: img.into_raw(),
     })
+}
+
+fn decode_with_image_auto(bytes: &[u8]) -> Result<Rgba, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("texture: image decode failed: {e}"))?
+        .into_rgba8();
+    Ok(Rgba {
+        width: img.width(),
+        height: img.height(),
+        pixels: img.into_raw(),
+    })
+}
+
+/// Heuristic check for an 18-byte TGA header (TGA has no fixed magic bytes).
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let pixel_depth = bytes[16];
+    matches!(color_map_type, 0 | 1)
+        && matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11)
+        && width > 0
+        && height > 0
+        && matches!(pixel_depth, 8 | 15 | 16 | 24 | 32)
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +460,29 @@ mod tests {
         let out = decode(&png).unwrap();
         assert_eq!((out.width, out.height), (3, 2));
         assert_eq!(out.pixels, img.into_raw());
+    }
+
+    #[test]
+    fn webp_bmp_tga_round_trip() {
+        let mut img = image::RgbaImage::new(3, 2);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([x as u8 * 80, y as u8 * 100, 42, 255]);
+        }
+        let expected = img.clone().into_raw();
+
+        for fmt in [
+            image::ImageFormat::WebP,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Tga,
+        ] {
+            let mut encoded = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut encoded), fmt)
+                .unwrap_or_else(|e| panic!("encode {fmt:?} failed: {e}"));
+            let out = decode(&encoded)
+                .unwrap_or_else(|e| panic!("decode {fmt:?} failed: {e}"));
+            assert_eq!((out.width, out.height), (3, 2), "dims mismatch for {fmt:?}");
+            assert_eq!(out.pixels, expected, "pixels mismatch for {fmt:?}");
+        }
     }
 
     #[test]

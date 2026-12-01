@@ -205,11 +205,22 @@ impl Painter {
                 return Err(err.into());
             }
         };
+        let current_size = window.inner_size();
+        let width = if current_size.width > 0 {
+            current_size.width
+        } else {
+            old_state.width
+        };
+        let height = if current_size.height > 0 {
+            current_size.height
+        } else {
+            old_state.height
+        };
         self.install_surface(
             surface,
             viewport_id,
-            old_state.width,
-            old_state.height,
+            width,
+            height,
             old_state.resizing,
         );
         Ok(())
@@ -601,6 +612,21 @@ impl Painter {
             }
         }
 
+        if self.render_state.is_some() {
+            let current_size = window.inner_size();
+            if let (Some(w), Some(h)) = (
+                NonZeroU32::new(current_size.width),
+                NonZeroU32::new(current_size.height),
+            ) {
+                let needs_resize = self.surfaces.get(&viewport_id).is_some_and(|s| {
+                    (current_size.width, current_size.height) != (s.width, s.height)
+                });
+                if needs_resize {
+                    self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, w, h);
+                }
+            }
+        }
+
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
@@ -624,13 +650,13 @@ impl Painter {
                     label: Some("encoder"),
                 });
 
-        // Upload all resources for the GPU.
-        let screen_descriptor = renderer::ScreenDescriptor {
+        // Upload all texture resources before acquiring the frame so deltas are never dropped.
+        let mut screen_descriptor = renderer::ScreenDescriptor {
             size_in_pixels: [surface_state.width, surface_state.height],
             pixels_per_point,
         };
 
-        let user_cmd_bufs = {
+        {
             let mut renderer = render_state.renderer.write();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
@@ -643,15 +669,7 @@ impl Painter {
                     );
                 }
             }
-
-            renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            )
-        };
+        }
 
         if surface_state.needs_reconfigure {
             Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -692,6 +710,24 @@ impl Painter {
                 }
                 return vsync_sec;
             }
+        };
+
+        // Sync screen_descriptor to the acquired swapchain texture size so a 1-frame
+        // Suboptimal swapchain image never renders stretched.
+        let tex_size = output_frame.texture.size();
+        if [tex_size.width, tex_size.height] != screen_descriptor.size_in_pixels {
+            screen_descriptor.size_in_pixels = [tex_size.width, tex_size.height];
+        }
+
+        let user_cmd_bufs = {
+            let mut renderer = render_state.renderer.write();
+            renderer.update_buffers(
+                &render_state.device,
+                &render_state.queue,
+                &mut encoder,
+                clipped_primitives,
+                &screen_descriptor,
+            )
         };
 
         let mut capture_buffer = None;

@@ -120,6 +120,13 @@ const _: fn() = || {
 static SEQ_CACHE: LazyLock<Mutex<HashMap<u64, Arc<Seq>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub fn clear_cache() {
+    if let Ok(mut g) = SEQ_CACHE.lock() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+}
+
 struct Track {
     me: Value,
     anim: Value,

@@ -41,6 +41,13 @@ pub const CONTROLS: &[&str] = &[
 static RIGS: std::sync::LazyLock<Mutex<HashMap<u64, Option<Option<Arc<Facs>>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub fn clear_cache() {
+    if let Ok(mut g) = RIGS.lock() {
+        g.retain(|_, v| v.is_none());
+        g.shrink_to_fit();
+    }
+}
+
 fn rig_for(id: u64) -> Option<Arc<Facs>> {
     let mut g = RIGS.lock().unwrap_or_else(|e| e.into_inner());
     match g.get(&id) {

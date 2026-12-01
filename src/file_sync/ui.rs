@@ -327,11 +327,19 @@ impl Editor {
         let mut new_project = false;
         let recent = if action == Action::Attach && self.file_sync_pick().is_none() { self.file_sync_recent(3) } else { Vec::new() };
         let blocked = self.file_sync_blocked();
+        let screen = ctx.content_rect();
+        let backdrop = egui::Area::new(egui::Id::new("filesync_popover_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| ui.allocate_exact_size(screen.size(), Sense::click_and_drag()).1);
         let area = egui::Area::new(egui::Id::new("filesync_popover"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(Pos2::new(button.max.x, button.max.y + 4.0))
             .show(ctx, |ui| {
+                if !egui::Popup::is_any_open(ctx) {
+                    ui.ctx().move_to_top(ui.layer_id());
+                }
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(270.0);
                     ui.horizontal(|ui| {
@@ -394,7 +402,9 @@ impl Editor {
                     }
                 });
             });
-        let clicked_outside = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !button.contains(p)));
+        let clicked_outside = ((backdrop.inner.clicked() || backdrop.inner.drag_started())
+            && !backdrop.inner.interact_pointer_pos().is_some_and(|p| button.contains(p)))
+            || ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !button.contains(p)));
         let closed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if let Some(a) = run {
             self.file_sync_do(a);

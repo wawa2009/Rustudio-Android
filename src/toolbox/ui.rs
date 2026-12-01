@@ -1571,7 +1571,7 @@ impl Editor {
             ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
             ui.visuals_mut().override_text_color = Some(theme::TEXT);
             ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(120));
-            let bg = ui.interact(full, ui.id().with("tbsheetclick"), Sense::click());
+            let bg = ui.interact(full, ui.id().with("tbsheetclick"), Sense::click_and_drag());
             if bg.clicked() && !sheet.contains(bg.interact_pointer_pos().unwrap_or(Pos2::ZERO)) {
                 close = true;
             }
@@ -1707,7 +1707,7 @@ impl Editor {
                 vec![("Open Store Page", true, false), ("Cancel", false, false)],
             ),
         };
-        egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(title).order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.set_max_width(320.0);
             ui.add(egui::Label::new(text).wrap());
             ui.add_space(8.0);

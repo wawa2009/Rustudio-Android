@@ -119,6 +119,7 @@ impl Editor {
         let max_h = (ctx.content_rect().height() - 68.0).clamp(240.0, 760.0);
         egui::Window::new("MCP Server")
             .id(egui::Id::new("mcp_panel"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .pivot(egui::Align2::RIGHT_TOP)
             .default_pos(at)
@@ -383,6 +384,7 @@ impl Editor {
         let mut answer = None;
         egui::Window::new("Allow this MCP call?")
             .id(egui::Id::new("mcp_confirm"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)

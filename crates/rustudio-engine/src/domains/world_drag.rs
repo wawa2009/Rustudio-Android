@@ -444,3 +444,9 @@ pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
     DRAGS.with(|m| m.borrow_mut().insert(id, dr));
     Ok(())
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    DRAGS.with(|m| {
+        m.borrow_mut().remove(&doc_id);
+    });
+}

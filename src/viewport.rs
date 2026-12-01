@@ -36,6 +36,116 @@ enum GuiHandle {
     L,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OrientedBox {
+    center: Pos2,
+    size: Vec2,
+    quad: [Pos2; 4],
+    ux: Vec2,
+    uy: Vec2,
+}
+
+impl OrientedBox {
+    fn from_parts(center: Pos2, size: Vec2, rot_deg: f32, mut quad: [Pos2; 4]) -> Self {
+        let e0 = quad[1] - quad[0];
+        let e1 = quad[3] - quad[0];
+        let (ux, uy) = if e0.length_sq() > 1e-4 && e1.length_sq() > 1e-4 {
+            let ux = e0.normalized();
+            let uy = e1.normalized();
+            // If layout fallback returned an axis-aligned quad despite non-zero rotation, rotate it.
+            if rot_deg.abs() > 0.05 && ux.y.abs() < 1e-4 && ux.x > 0.999 {
+                let (s, c) = rot_deg.to_radians().sin_cos();
+                let ux = Vec2::new(c, s);
+                let uy = Vec2::new(-s, c);
+                let hx = ux * (size.x * 0.5);
+                let hy = uy * (size.y * 0.5);
+                quad = [center - hx - hy, center + hx - hy, center + hx + hy, center - hx + hy];
+                (ux, uy)
+            } else {
+                (ux, uy)
+            }
+        } else {
+            let (s, c) = rot_deg.to_radians().sin_cos();
+            let ux = Vec2::new(c, s);
+            let uy = Vec2::new(-s, c);
+            let hx = ux * (size.x * 0.5);
+            let hy = uy * (size.y * 0.5);
+            quad = [center - hx - hy, center + hx - hy, center + hx + hy, center - hx + hy];
+            (ux, uy)
+        };
+        Self { center, size, quad, ux, uy }
+    }
+
+    fn aabb(&self) -> Rect {
+        let mut r = Rect::NOTHING;
+        for &pt in &self.quad {
+            r.extend_with(pt);
+        }
+        r
+    }
+
+    fn contains(&self, p: Pos2) -> bool {
+        let v = p - self.center;
+        v.dot(self.ux).abs() <= self.size.x * 0.5 && v.dot(self.uy).abs() <= self.size.y * 0.5
+    }
+
+    fn local_point(&self, norm: Vec2) -> Pos2 {
+        self.center
+            + self.ux * ((norm.x - 0.5) * self.size.x)
+            + self.uy * ((norm.y - 0.5) * self.size.y)
+    }
+
+    fn to_local_norm(&self, p: Pos2) -> Vec2 {
+        let v = p - self.center;
+        Vec2::new(
+            v.dot(self.ux) / self.size.x.max(1.0) + 0.5,
+            v.dot(self.uy) / self.size.y.max(1.0) + 0.5,
+        )
+    }
+
+    fn handle_centers(&self) -> [(GuiHandle, Pos2); 8] {
+        let mid = |a: Pos2, b: Pos2| Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        [
+            (GuiHandle::TL, self.quad[0]),
+            (GuiHandle::T, mid(self.quad[0], self.quad[1])),
+            (GuiHandle::TR, self.quad[1]),
+            (GuiHandle::R, mid(self.quad[1], self.quad[2])),
+            (GuiHandle::BR, self.quad[2]),
+            (GuiHandle::B, mid(self.quad[2], self.quad[3])),
+            (GuiHandle::BL, self.quad[3]),
+            (GuiHandle::L, mid(self.quad[3], self.quad[0])),
+        ]
+    }
+
+    fn rotate_lollipop(&self, viewport: Rect) -> (Pos2, Pos2) {
+        let stem = if gui_precise_pointer() { 20.0 } else { 26.0 };
+        let rot_r = if gui_precise_pointer() { 4.5 } else { 6.0 };
+        let top_mid = Pos2::new((self.quad[0].x + self.quad[1].x) * 0.5, (self.quad[0].y + self.quad[1].y) * 0.5);
+        let bot_mid = Pos2::new((self.quad[2].x + self.quad[3].x) * 0.5, (self.quad[2].y + self.quad[3].y) * 0.5);
+        let inner = viewport.shrink(rot_r + 2.0);
+        let top_cand = top_mid - self.uy * stem;
+        if inner.contains(top_cand) {
+            return (top_cand, top_mid);
+        }
+        let bot_cand = bot_mid + self.uy * stem;
+        if inner.contains(bot_cand) {
+            return (bot_cand, bot_mid);
+        }
+        let clamped = Pos2::new(
+            top_cand.x.clamp(inner.left(), inner.right().max(inner.left())),
+            top_cand.y.clamp(inner.top(), inner.bottom().max(inner.top())),
+        );
+        (clamped, top_mid)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SnapGuide {
+    coord: f32,
+    span: (f32, f32),
+    is_parent: bool,
+}
+
 #[derive(Debug, Clone)]
 struct GuiMultiDragItem {
     r: Ref,
@@ -55,10 +165,10 @@ struct GuiDragState {
     parent_rect: Rect,
     ui_scale: f32,
     anchor: Vec2,
-    orig_rect: Rect,
+    orig_box: OrientedBox,
     moved: bool,
-    snap_x: Option<f32>,
-    snap_y: Option<f32>,
+    snap_x: Option<SnapGuide>,
+    snap_y: Option<SnapGuide>,
     extras: Vec<GuiMultiDragItem>,
 }
 
@@ -70,21 +180,34 @@ fn gui_drag_active() -> bool {
     GUI_DRAG.with(|g| g.borrow().is_some())
 }
 
-fn gui_handle_centers(r: Rect) -> [(GuiHandle, Pos2); 8] {
-    [
-        (GuiHandle::TL, r.left_top()),
-        (GuiHandle::T, Pos2::new(r.center().x, r.top())),
-        (GuiHandle::TR, r.right_top()),
-        (GuiHandle::R, Pos2::new(r.right(), r.center().y)),
-        (GuiHandle::BR, r.right_bottom()),
-        (GuiHandle::B, Pos2::new(r.center().x, r.bottom())),
-        (GuiHandle::BL, r.left_bottom()),
-        (GuiHandle::L, Pos2::new(r.left(), r.center().y)),
-    ]
+fn gui_precise_pointer() -> bool {
+    !cfg!(target_os = "android")
+        || rustudio_engine::touch_input::kbm_active()
+        || rustudio_core::rustudio_settings::virtual_mouse_enabled()
 }
 
 fn gui_handle_hit_radius() -> f32 {
-    if cfg!(target_os = "android") { 18.0 } else { 9.0 }
+    if gui_precise_pointer() { 9.0 } else { 18.0 }
+}
+
+fn fmt_udim_scale(s: f32) -> String {
+    let r = (s * 1000.0).round() / 1000.0;
+    if r.abs() < 1e-4 {
+        "0".to_string()
+    } else {
+        let out = format!("{r:.3}");
+        out.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn fmt_udim2(u: rbx_dom_weak::types::UDim2) -> String {
+    format!(
+        "{{{}, {}}}, {{{}, {}}}",
+        fmt_udim_scale(u.x.scale),
+        u.x.offset,
+        fmt_udim_scale(u.y.scale),
+        u.y.offset
+    )
 }
 
 fn apply_udim_delta(orig: rbx_dom_weak::types::UDim, delta_px: f32, parent_px: f32, ui_scale: f32) -> rbx_dom_weak::types::UDim {
@@ -1136,10 +1259,27 @@ impl Editor {
         let modal_open = rustudio_engine::touch_input::is_modal_open()
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
-        let press_started_on_overlay = ctx.input(|i| i.pointer.press_origin()).is_some_and(|orig| {
-            self.mobile_window_rects.iter().any(|r| r.contains(orig))
-                || ctx.layer_id_at(orig).is_some_and(|l| l.order != egui::Order::Background)
-        });
+        let mobile_window_rects = self.mobile_window_rects.clone();
+        let vm_pad_rect = self.game.touch.zones.virtual_mouse_pad;
+        let vm_pill_rect = self.game.touch.zones.virtual_mouse_pill;
+        let overlay_ctx = ctx.clone();
+        let is_on_overlay = move |p: Pos2| -> bool {
+            mobile_window_rects.iter().any(|r| r.contains(p))
+                || vm_pad_rect.is_some_and(|r| r.contains(p))
+                || vm_pill_rect.is_some_and(|r| r.contains(p))
+                || overlay_ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
+        };
+        let press_started_on_overlay = ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(&is_on_overlay);
+        let hover_on_overlay = ctx
+            .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+            .is_some_and(&is_on_overlay);
+        let active_viewport_drag = self.drag.is_some()
+            || self.part_drag.is_some()
+            || self.marquee.is_some()
+            || self.game.look_grab.is_some()
+            || gui_drag_active();
         let over_selector = native_view_selector
             && !self.game.is_playing()
             && ui.input(|i| {
@@ -1148,7 +1288,7 @@ impl Editor {
             });
         let resp = ui.allocate_rect(
             rect,
-            if over_selector || modal_open || press_started_on_overlay {
+            if over_selector || modal_open || press_started_on_overlay || (hover_on_overlay && !active_viewport_drag) {
                 Sense::hover()
             } else {
                 Sense::click_and_drag()
@@ -1181,13 +1321,13 @@ impl Editor {
             self.game.release_game_mouse(&ctx);
         }
         if driving {
-            let (game_delta, game_notches) = if ui_pointer || ui_scrolling {
+            let (game_delta, game_notches) = if modal_open || press_started_on_overlay || ui_pointer || ui_scrolling {
                 (Vec2::ZERO, 0.0)
             } else {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !modal_open && !press_started_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -1195,10 +1335,10 @@ impl Editor {
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
-        if modal_open && self.game.look_grab.is_some() {
+        if (modal_open || press_started_on_overlay) && self.game.look_grab.is_some() {
             let _ = self.game.update_look_grab(&ctx, &resp, Vec2::ZERO);
         }
-        if !driving && !modal_open && !press_started_on_overlay && !ui_pointer && !ui_scrolling && (!over_selector || self.game.look_grab.is_some()) {
+        if !driving && !modal_open && !press_started_on_overlay && !ui_pointer && !ui_scrolling && (!hover_on_overlay || self.game.look_grab.is_some()) && (!over_selector || self.game.look_grab.is_some()) {
             let allow_look = !self.plugins.active_plugin_exclusive_mouse()
                 || self.game.look_grab.is_some()
                 || (ctx.input(|i| i.pointer.secondary_down()) && !self.game.touch.any());
@@ -1254,11 +1394,7 @@ impl Editor {
                     // even if the thumb drifted onto a side/bottom panel or floating window.
                     // Never skip joystick touches for ScreenGui elements or resize handles beneath it.
                     let owns_joy = self.editor_joystick.active_touch() == Some(tid);
-                    if !owns_joy
-                        && (self.game.touch.is_ui_touch(tid)
-                            || self.mobile_window_rects.iter().any(|r| r.contains(pos))
-                            || ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background))
-                    {
+                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || is_on_overlay(pos)) {
                         continue;
                     }
                     let _ = self.editor_joystick.handle_touch(tid, phase, pos, rect, driving, &joystick_cfg);
@@ -1296,8 +1432,7 @@ impl Editor {
         if !modal_open && !press_started_on_overlay && !self.editor_joystick.is_active() && !self.game.touch.any_ui_touch() && !ui_scrolling {
         if let Some(mt) = ctx.input(|i| i.multi_touch()) {
             self.touch_look.on_multi_touch(mt.num_touches);
-            let on_view = rect.contains(mt.center_pos)
-                && ctx.layer_id_at(mt.center_pos).is_none_or(|l| l.order == egui::Order::Background);
+            let on_view = rect.contains(mt.center_pos) && !is_on_overlay(mt.center_pos);
             if on_view && mt.num_touches == 2 {
                 let notches = mt.zoom_delta.max(1e-3).ln() / std::f32::consts::LN_2 * mech::PINCH_NOTCHES_PER_DOUBLING;
                 if driving {
@@ -1325,6 +1460,7 @@ impl Editor {
         // while a text field or the script editor has the keyboard, a game
         // TextBox is focused, the game has the input (Play), or Ctrl is held.
         let keyboard_ok = !driving
+            && !modal_open
             && !context_menu_open
             && !ctx.egui_wants_keyboard_input()
             && self.game.gui.focus.is_none()
@@ -1406,7 +1542,12 @@ impl Editor {
             self.game.vf_scene.sync(&mut self.game.doc);
         }
         let vp_pick = rustudio_core::bench::scope("vp_pick");
-        let pointer = resp.hover_pos();
+        let pointer = resp.hover_pos().or_else(|| {
+            self.drag
+                .is_some()
+                .then(|| ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten()))
+                .flatten()
+        });
         let handles = if pointer.is_some() || resp.drag_started_by(PointerButton::Primary) {
             self.handles(rect)
         } else {
@@ -1456,18 +1597,30 @@ impl Editor {
                         .unwrap_or_default()
                 });
                 direct_drag.extend(modal_drags);
-                if self.ui.show_gui && !self.clean_view {
-                    direct_drag.extend(self.game.gui.edit_selectable_rects(visible));
-                }
-                if let Some((_, gui_rect)) = self.selected_gui_overlay_rect(rect) {
-                    direct_drag.push(gui_rect.expand(gui_handle_hit_radius() + 28.0));
-                }
-                if matches!(self.tool, Tool::Rotate | Tool::Transform) {
-                    if let Some(center_px) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
-                        direct_drag.push(Rect::from_center_size(
-                            center_px,
-                            Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0),
-                        ));
+                if !modal_open {
+                    if self.ui.show_gui && !self.clean_view {
+                        direct_drag.extend(self.game.gui.edit_selectable_rects(visible));
+                    }
+                    let sel_guis = self.selected_gui_objects_oriented(rect);
+                    if !sel_guis.is_empty() {
+                        let pad = gui_handle_hit_radius() + 28.0;
+                        let mut group = Rect::NOTHING;
+                        for (_, ob) in &sel_guis {
+                            let bb = ob.aabb();
+                            group = group.union(bb);
+                            direct_drag.push(bb.expand(pad));
+                        }
+                        if sel_guis.len() > 1 && group.is_positive() {
+                            direct_drag.push(group.expand(pad));
+                        }
+                    }
+                    if matches!(self.tool, Tool::Rotate | Tool::Transform) {
+                        if let Some(center_px) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
+                            direct_drag.push(Rect::from_center_size(
+                                center_px,
+                                Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0),
+                            ));
+                        }
                     }
                 }
             } else {
@@ -1504,7 +1657,7 @@ impl Editor {
             .input(|i| i.pointer.press_origin())
             .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
-        let pointer_on_overlay = pointer.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let pointer_on_overlay = pointer.is_some_and(&is_on_overlay);
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -1683,6 +1836,7 @@ impl Editor {
             && !modal_open
             && !press_started_on_overlay
             && !pointer_on_overlay
+            && !ui_scrolling
             && !self.clean_view
             && self.ui.show_gui
             && !in_game
@@ -1703,8 +1857,8 @@ impl Editor {
         };
 
         // -------------------------------------------------- select & gizmo
-        let primary_drag = resp.dragged_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
-        if resp.drag_started_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        let primary_drag = resp.dragged_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
+        if resp.drag_started_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
                 // A handle takes the press even with Alt held (Alt = scale all axes).
@@ -1770,7 +1924,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             if let Some(p) = pointer {
                 if hover_handle.is_none() && self.handle_at(rect, &handles, p).is_none() {
                     // A GUI object under the cursor is picked first, as in Studio.
@@ -1799,7 +1953,7 @@ impl Editor {
             }
         }
 
-        if !modal_open && !press_started_on_overlay && !pointer_on_overlay && self.game.look_ended_frame != self.game.frame_no {
+        if !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -3614,19 +3768,33 @@ mod outline_tests {
 }
 
 impl Editor {
-    /// Returns the single selected `GuiObject` and its screen-space rect when
-    /// editing StarterGui in edit mode.
-    fn selected_gui_overlay_rect(&self, viewport: Rect) -> Option<(Ref, Rect)> {
-        if self.game.is_playing() || !self.ui.show_gui || self.game.doc.selection.len() != 1 {
-            return None;
+    /// Returns all currently selected `GuiObject`s with their oriented screen-space boxes.
+    fn selected_gui_objects_oriented(&self, viewport: Rect) -> Vec<(Ref, OrientedBox)> {
+        if self.game.is_playing() || !self.ui.show_gui || self.game.doc.selection.is_empty() {
+            return Vec::new();
         }
-        let r = self.game.doc.selection[0];
-        let class = self.game.doc.class_of(r)?;
-        if !rustudio_core::doc::is_a(class.as_str(), "GuiObject") {
-            return None;
+        let gui_viewport = rustudio_engine::gui::Gui::active_screen_rect(viewport, false);
+        let mut out = Vec::new();
+        for &r in &self.game.doc.selection {
+            let Some(class) = self.game.doc.class_of(r) else { continue };
+            if !rustudio_core::doc::is_a(class.as_str(), "GuiObject") {
+                continue;
+            }
+            if let Some((c, sz, rot, quad)) = self.game.gui.oriented_rect_of(r, gui_viewport) {
+                out.push((r, OrientedBox::from_parts(c, sz, rot, quad)));
+            }
         }
-        let gui_rect = self.game.gui.rect_of(r, viewport)?;
-        Some((r, gui_rect))
+        out
+    }
+
+    /// Returns the single selected `GuiObject` and its oriented screen-space box.
+    fn selected_gui_overlay_box(&self, viewport: Rect) -> Option<(Ref, OrientedBox)> {
+        let mut sel = self.selected_gui_objects_oriented(viewport);
+        if sel.len() == 1 {
+            sel.pop()
+        } else {
+            None
+        }
     }
 
     /// Returns `(pos_locked, size_locked)` when `r` is controlled by a sibling `UILayout`.
@@ -3653,8 +3821,8 @@ impl Editor {
     }
 
     /// When a child `UIBase` modifier (`UIStroke`, `UICorner`, `UIShadow`, etc.) is selected,
-    /// returns its enclosing `GuiObject` and screen rect for passive preview highlighting.
-    fn selected_gui_modifier_host_rect(&self, viewport: Rect) -> Option<(Ref, Rect)> {
+    /// returns its enclosing `GuiObject` and oriented box for passive preview highlighting.
+    fn selected_gui_modifier_host_box(&self, viewport: Rect) -> Option<(Ref, OrientedBox)> {
         if self.game.is_playing() || !self.ui.show_gui || self.game.doc.selection.len() != 1 {
             return None;
         }
@@ -3672,7 +3840,10 @@ impl Editor {
                 break;
             }
             if self.game.doc.class_of(p).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
-                return self.game.gui.rect_of(p, viewport).map(|rect| (p, rect));
+                let gui_viewport = rustudio_engine::gui::Gui::active_screen_rect(viewport, false);
+                return self.game.gui.oriented_rect_of(p, gui_viewport).map(|(c, sz, rot, quad)| {
+                    (p, OrientedBox::from_parts(c, sz, rot, quad))
+                });
             }
             cur = self.game.doc.dom.get_by_ref(p).map(|i| i.parent());
             guard += 1;
@@ -3680,55 +3851,74 @@ impl Editor {
         None
     }
 
-    /// Returns `(handle_center, stem_base)` for the 2D rotation lollipop, flipping below or
-    /// clamping inside `viewport` when the object sits against the top edge.
-    fn gui_rotate_handle_pos(gui_rect: Rect, viewport: Rect) -> (Pos2, Pos2) {
-        let stem = if cfg!(target_os = "android") { 26.0 } else { 20.0 };
-        let rot_r = if cfg!(target_os = "android") { 6.0 } else { 4.5 };
-        let cx = gui_rect.center().x.clamp(viewport.left() + rot_r + 2.0, viewport.right() - rot_r - 2.0);
-        if gui_rect.top() - stem - rot_r >= viewport.top() + 2.0 {
-            (Pos2::new(cx, gui_rect.top() - stem), Pos2::new(cx, gui_rect.top()))
-        } else if gui_rect.bottom() + stem + rot_r <= viewport.bottom() - 2.0 {
-            (Pos2::new(cx, gui_rect.bottom() + stem), Pos2::new(cx, gui_rect.bottom()))
-        } else {
-            let y = (gui_rect.top() + stem).min(viewport.bottom() - rot_r - 2.0);
-            (Pos2::new(cx, y), Pos2::new(cx, gui_rect.top().max(viewport.top())))
-        }
-    }
-
-    /// Returns which handle (8 resize, Rotate, or AnchorPoint) contains `pos`.
+    /// Returns which handle (8 rotated resize, Rotate lollipop/corner-outside, or AnchorPoint) contains `pos`.
     fn gui_overlay_handle_at(&self, viewport: Rect, pos: Pos2) -> Option<GuiHandle> {
-        let (r, gui_rect) = self.selected_gui_overlay_rect(viewport)?;
+        let (r, ob) = self.selected_gui_overlay_box(viewport)?;
         let hit_r = gui_handle_hit_radius();
+        let precise = gui_precise_pointer();
         let (_, size_locked) = self.gui_layout_locks(r);
-        let (rot_c, _) = Self::gui_rotate_handle_pos(gui_rect, viewport);
+        let (rot_c, _) = ob.rotate_lollipop(viewport);
         if (pos - rot_c).length() <= hit_r {
             return Some(GuiHandle::Rotate);
         }
+        let handles = ob.handle_centers();
         if !size_locked {
-            for (h, c) in gui_handle_centers(gui_rect) {
-                if (pos.x - c.x).abs() <= hit_r && (pos.y - c.y).abs() <= hit_r {
+            for (h, c) in handles {
+                if (pos - c).length() <= hit_r {
                     return Some(h);
                 }
             }
         }
-        // Do not hijack center-of-button drags with the AnchorPoint dot on Android touch;
-        // on desktop mouse, allow direct AnchorPoint dragging.
-        #[cfg(not(target_os = "android"))]
-        {
-            let anchor = match self.game.doc.prop(r, "AnchorPoint") {
-                Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
-                _ => Vec2::ZERO,
-            };
-            let ap = gui_rect.min + Vec2::new(gui_rect.width() * anchor.x, gui_rect.height() * anchor.y);
-            if (pos - ap).length() <= hit_r * 0.75 {
-                return Some(GuiHandle::AnchorPoint);
+        // Roblox Studio corner-outside rotation hit zones for mouse / KBM / Virtual Mouse.
+        if precise && !ob.contains(pos) {
+            for corner in ob.quad {
+                let dist = (pos - corner).length();
+                if dist > hit_r && dist <= hit_r + 14.0 {
+                    let outward = (corner - ob.center).normalized();
+                    if (pos - corner).dot(outward) > 0.0 {
+                        return Some(GuiHandle::Rotate);
+                    }
+                }
             }
+        }
+        // AnchorPoint handle: always enabled on precise pointer (desktop / Android KBM / Virtual Mouse),
+        // and enabled on Android touch when separated from the object center so it won't hijack center drags.
+        let anchor = match self.game.doc.prop(r, "AnchorPoint") {
+            Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
+            _ => Vec2::ZERO,
+        };
+        let ap = ob.local_point(anchor);
+        let allow_anchor = precise || (ap - ob.center).length() > hit_r * 0.9;
+        if allow_anchor && (pos - ap).length() <= hit_r * 0.85 {
+            return Some(GuiHandle::AnchorPoint);
         }
         None
     }
 
-    /// Handles 2D move/resize dragging of the selected `GuiObject` in edit mode.
+    /// Collects visible sibling `GuiObject` screen-space rects for smart snap guides.
+    fn gui_sibling_rects(&self, r: Ref, viewport: Rect) -> Vec<Rect> {
+        let mut out = Vec::new();
+        let Some(parent_ref) = self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) else {
+            return out;
+        };
+        let Some(pinst) = self.game.doc.dom.get_by_ref(parent_ref) else {
+            return out;
+        };
+        let gui_viewport = rustudio_engine::gui::Gui::active_screen_rect(viewport, false);
+        for &sib in pinst.children() {
+            if sib == r || self.game.doc.selection.contains(&sib) {
+                continue;
+            }
+            if let Some(sr) = self.game.gui.rect_of(sib, gui_viewport) {
+                if sr.is_positive() {
+                    out.push(sr);
+                }
+            }
+        }
+        out
+    }
+
+    /// Handles 2D move/resize/rotate/anchor dragging of selected `GuiObject`(s) in edit mode.
     /// Returns true when the GUI overlay consumed the pointer interaction.
     fn update_gui_2d_drag(
         &mut self,
@@ -3744,10 +3934,9 @@ impl Editor {
             let mods = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift);
             if !mods {
                 if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(pointer) {
-                    let on_cur = self
-                        .gui_overlay_handle_at(viewport, p)
-                        .is_some()
-                        || self.selected_gui_overlay_rect(viewport).is_some_and(|(_, gr)| gr.contains(p));
+                    let sel_guis = self.selected_gui_objects_oriented(viewport);
+                    let on_cur = self.gui_overlay_handle_at(viewport, p).is_some()
+                        || sel_guis.iter().any(|(_, ob)| ob.contains(p));
                     if !on_cur {
                         if let Some(hit_r) = self.game.gui.object_at(p) {
                             self.select(vec![hit_r]);
@@ -3757,20 +3946,40 @@ impl Editor {
             }
         }
 
-        let Some((r, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
+        let sel_guis = self.selected_gui_objects_oriented(viewport);
+        if sel_guis.is_empty() {
             if gui_drag_active() {
                 self.finish_gui_2d_drag();
             }
             return false;
-        };
+        }
 
         if pressed || resp.drag_started_by(PointerButton::Primary) {
             if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(pointer) {
-                let (pos_locked, _) = self.gui_layout_locks(r);
-                let handle = self.gui_overlay_handle_at(viewport, p).or_else(|| {
-                    (!pos_locked && gui_rect.contains(p)).then_some(GuiHandle::Move)
-                });
-                if let Some(handle) = handle {
+                let start_target: Option<(Ref, OrientedBox, GuiHandle)> = if sel_guis.len() == 1 {
+                    let (r, ob) = sel_guis[0];
+                    let (pos_locked, _) = self.gui_layout_locks(r);
+                    let handle = self.gui_overlay_handle_at(viewport, p).or_else(|| {
+                        (!pos_locked && ob.contains(p)).then_some(GuiHandle::Move)
+                    });
+                    handle.map(|h| (r, ob, h))
+                } else {
+                    let mut group = Rect::NOTHING;
+                    for (_, ob) in &sel_guis {
+                        group = group.union(ob.aabb());
+                    }
+                    let hit_inside = sel_guis.iter().find(|(_, ob)| ob.contains(p)).copied();
+                    if hit_inside.is_some() || group.contains(p) {
+                        let primary = hit_inside
+                            .filter(|(r, _)| !self.gui_layout_locks(*r).0)
+                            .or_else(|| sel_guis.iter().copied().find(|(r, _)| !self.gui_layout_locks(*r).0));
+                        primary.map(|(r, ob)| (r, ob, GuiHandle::Move))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((r, ob, handle)) = start_target {
                     let orig_pos = match self.game.doc.prop(r, "Position") {
                         Some(Variant::UDim2(u)) => u,
                         _ => rbx_dom_weak::types::UDim2::new(
@@ -3781,8 +3990,8 @@ impl Editor {
                     let orig_size = match self.game.doc.prop(r, "Size") {
                         Some(Variant::UDim2(u)) => u,
                         _ => rbx_dom_weak::types::UDim2::new(
-                            rbx_dom_weak::types::UDim::new(0.0, gui_rect.width().round() as i32),
-                            rbx_dom_weak::types::UDim::new(0.0, gui_rect.height().round() as i32),
+                            rbx_dom_weak::types::UDim::new(0.0, ob.size.x.round() as i32),
+                            rbx_dom_weak::types::UDim::new(0.0, ob.size.y.round() as i32),
                         ),
                     };
                     let orig_rot = match self.game.doc.prop(r, "Rotation") {
@@ -3794,22 +4003,22 @@ impl Editor {
                         Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
                         _ => Vec2::ZERO,
                     };
-                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, viewport);
+                    let gui_viewport = rustudio_engine::gui::Gui::active_screen_rect(viewport, false);
+                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, gui_viewport);
                     let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
                     let mut extras = Vec::new();
                     if handle == GuiHandle::Move {
-                        for &sel_r in &self.game.doc.selection {
-                            if sel_r == r || !self.game.doc.class_of(sel_r).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
-                                continue;
-                            }
-                            if self.gui_layout_locks(sel_r).0 {
+                        for &(sel_r, _) in &sel_guis {
+                            if sel_r == r || self.gui_layout_locks(sel_r).0 {
                                 continue;
                             }
                             // Skip descendants of another selected GuiObject so we don't double-move.
                             let mut anc = self.game.doc.dom.get_by_ref(sel_r).map(|i| i.parent()).unwrap_or(Ref::none());
                             let mut covered = false;
                             while anc.is_some() {
-                                if self.game.doc.selection.contains(&anc) && self.game.doc.class_of(anc).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
+                                if self.game.doc.selection.contains(&anc)
+                                    && self.game.doc.class_of(anc).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject"))
+                                {
                                     covered = true;
                                     break;
                                 }
@@ -3828,7 +4037,7 @@ impl Editor {
                             extras.push(GuiMultiDragItem {
                                 r: sel_r,
                                 orig_pos: ep,
-                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, viewport),
+                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, gui_viewport),
                                 ui_scale: self.game.gui.ancestor_ui_scale(&self.game.doc, sel_r),
                             });
                         }
@@ -3844,7 +4053,7 @@ impl Editor {
                             parent_rect,
                             ui_scale,
                             anchor,
-                            orig_rect: gui_rect,
+                            orig_box: ob,
                             moved: false,
                             snap_x: None,
                             snap_y: None,
@@ -3856,7 +4065,7 @@ impl Editor {
             }
         }
 
-        // Hover resize cursors on desktop / HW mouse.
+        // Hover resize / rotate / anchor cursors on desktop / HW mouse / Virtual Mouse.
         if !down && !gui_drag_active() {
             if let Some(p) = pointer {
                 if let Some(h) = self.gui_overlay_handle_at(viewport, p) {
@@ -3876,10 +4085,11 @@ impl Editor {
 
         let active = GUI_DRAG.with(|g| g.borrow().clone());
         if let Some(st) = active {
-            if st.r != r {
+            if !self.game.doc.selection.contains(&st.r) {
                 self.finish_gui_2d_drag();
                 return false;
             }
+            let r = st.r;
             if down {
                 if let Some(p) = ctx.input(|i| i.pointer.interact_pos()).or(pointer) {
                     let mut d = p - st.start_pointer;
@@ -3888,12 +4098,12 @@ impl Editor {
                         let parent_size = st.parent_rect.size();
                         let snap_on = !ctx.input(|i| i.modifiers.alt);
                         let shift_held = ctx.input(|i| i.modifiers.shift);
-                        let mut snap_x: Option<f32> = None;
-                        let mut snap_y: Option<f32> = None;
+                        let mut snap_x: Option<SnapGuide> = None;
+                        let mut snap_y: Option<SnapGuide> = None;
                         const SNAP_PX: f32 = 5.0;
                         match st.handle {
                             GuiHandle::Rotate => {
-                                let c = st.orig_rect.center();
+                                let c = st.orig_box.center;
                                 let a0 = (st.start_pointer - c).angle();
                                 let a1 = (p - c).angle();
                                 let mut deg = st.orig_rot + (a1 - a0).to_degrees();
@@ -3903,10 +4113,11 @@ impl Editor {
                                 self.game.doc.set_prop_live(r, ustr("Rotation"), Variant::Float32(deg));
                             }
                             GuiHandle::AnchorPoint => {
-                                let w = st.orig_rect.width().max(1.0);
-                                let h = st.orig_rect.height().max(1.0);
-                                let mut ax = ((p.x - st.orig_rect.left()) / w).clamp(0.0, 1.0);
-                                let mut ay = ((p.y - st.orig_rect.top()) / h).clamp(0.0, 1.0);
+                                let w = st.orig_box.size.x.max(1.0);
+                                let h = st.orig_box.size.y.max(1.0);
+                                let norm = st.orig_box.to_local_norm(p);
+                                let mut ax = norm.x.clamp(0.0, 1.0);
+                                let mut ay = norm.y.clamp(0.0, 1.0);
                                 if snap_on {
                                     for t in [0.0f32, 0.5, 1.0] {
                                         if ((ax - t) * w).abs() <= SNAP_PX {
@@ -3932,49 +4143,73 @@ impl Editor {
                             }
                             GuiHandle::Move => {
                                 if snap_on {
-                                    let moved_r = st.orig_rect.translate(d);
+                                    let orig_aabb = st.orig_box.aabb();
+                                    let moved_r = orig_aabb.translate(d);
                                     let pr = st.parent_rect;
-                                    let mut xs = vec![pr.center().x, pr.left(), pr.right()];
-                                    let mut ys = vec![pr.center().y, pr.top(), pr.bottom()];
-                                    // Also collect visible sibling GuiObject edges & centers for smart guides.
-                                    if let Some(parent_ref) = self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
-                                        if let Some(pinst) = self.game.doc.dom.get_by_ref(parent_ref) {
-                                            for &sib in pinst.children() {
-                                                if sib == r || self.game.doc.selection.contains(&sib) {
-                                                    continue;
-                                                }
-                                                if let Some(sr) = self.game.gui.rect_of(sib, viewport) {
-                                                    xs.push(sr.left());
-                                                    xs.push(sr.center().x);
-                                                    xs.push(sr.right());
-                                                    ys.push(sr.top());
-                                                    ys.push(sr.center().y);
-                                                    ys.push(sr.bottom());
-                                                }
-                                            }
-                                        }
+                                    let sibs = self.gui_sibling_rects(r, viewport);
+
+                                    // (coord, is_parent, sibling_span)
+                                    let mut xs: Vec<(f32, bool, (f32, f32))> = vec![
+                                        (pr.center().x, true, (pr.top(), pr.bottom())),
+                                        (pr.left(), true, (pr.top(), pr.bottom())),
+                                        (pr.right(), true, (pr.top(), pr.bottom())),
+                                    ];
+                                    let mut ys: Vec<(f32, bool, (f32, f32))> = vec![
+                                        (pr.center().y, true, (pr.left(), pr.right())),
+                                        (pr.top(), true, (pr.left(), pr.right())),
+                                        (pr.bottom(), true, (pr.left(), pr.right())),
+                                    ];
+                                    for sr in &sibs {
+                                        let y_span = (sr.top(), sr.bottom());
+                                        let x_span = (sr.left(), sr.right());
+                                        xs.push((sr.left(), false, y_span));
+                                        xs.push((sr.center().x, false, y_span));
+                                        xs.push((sr.right(), false, y_span));
+                                        ys.push((sr.top(), false, x_span));
+                                        ys.push((sr.center().y, false, x_span));
+                                        ys.push((sr.bottom(), false, x_span));
                                     }
+
                                     let mut best_dx = SNAP_PX + 1.0;
+                                    let mut chosen_x: Option<(f32, bool, (f32, f32))> = None;
                                     for edge in [moved_r.center().x, moved_r.left(), moved_r.right()] {
-                                        for &target in &xs {
+                                        for &(target, is_parent, span) in &xs {
                                             let diff = (target - edge).abs();
                                             if diff < best_dx {
                                                 best_dx = diff;
-                                                snap_x = Some(target);
-                                                d.x = (moved_r.min.x - st.orig_rect.min.x) + (target - edge);
+                                                chosen_x = Some((target, is_parent, span));
+                                                d.x = (moved_r.min.x - orig_aabb.min.x) + (target - edge);
                                             }
                                         }
                                     }
                                     let mut best_dy = SNAP_PX + 1.0;
+                                    let mut chosen_y: Option<(f32, bool, (f32, f32))> = None;
                                     for edge in [moved_r.center().y, moved_r.top(), moved_r.bottom()] {
-                                        for &target in &ys {
+                                        for &(target, is_parent, span) in &ys {
                                             let diff = (target - edge).abs();
                                             if diff < best_dy {
                                                 best_dy = diff;
-                                                snap_y = Some(target);
-                                                d.y = (moved_r.min.y - st.orig_rect.min.y) + (target - edge);
+                                                chosen_y = Some((target, is_parent, span));
+                                                d.y = (moved_r.min.y - orig_aabb.min.y) + (target - edge);
                                             }
                                         }
+                                    }
+                                    let snapped_r = orig_aabb.translate(d);
+                                    if let Some((coord, is_parent, span)) = chosen_x {
+                                        let guide_span = if is_parent {
+                                            span
+                                        } else {
+                                            (snapped_r.top().min(span.0), snapped_r.bottom().max(span.1))
+                                        };
+                                        snap_x = Some(SnapGuide { coord, span: guide_span, is_parent });
+                                    }
+                                    if let Some((coord, is_parent, span)) = chosen_y {
+                                        let guide_span = if is_parent {
+                                            span
+                                        } else {
+                                            (snapped_r.left().min(span.0), snapped_r.right().max(span.1))
+                                        };
+                                        snap_y = Some(SnapGuide { coord, span: guide_span, is_parent });
                                     }
                                 }
                                 let new_pos = rbx_dom_weak::types::UDim2::new(
@@ -3991,63 +4226,152 @@ impl Editor {
                                 }
                             }
                             h => {
-                                // Project drag delta into the object's local rotated frame when rotated.
-                                let d = if st.orig_rot.abs() > 0.5 {
-                                    let rad = (-st.orig_rot).to_radians();
-                                    let (s_r, c_r) = rad.sin_cos();
-                                    Vec2::new(d.x * c_r - d.y * s_r, d.x * s_r + d.y * c_r)
-                                } else {
-                                    d
-                                };
-                                let mut min_x = st.orig_rect.min.x;
-                                let mut max_x = st.orig_rect.max.x;
-                                let mut min_y = st.orig_rect.min.y;
-                                let mut max_y = st.orig_rect.max.y;
+                                // Local-space unrotated resize math keeping the opposite edge pinned.
+                                let w0 = st.orig_box.size.x.max(1.0);
+                                let h0 = st.orig_box.size.y.max(1.0);
+                                let ux = st.orig_box.ux;
+                                let uy = st.orig_box.uy;
+                                let d_local = Vec2::new(d.dot(ux), d.dot(uy));
+                                let mut lx0 = -w0 * 0.5;
+                                let mut lx1 = w0 * 0.5;
+                                let mut ly0 = -h0 * 0.5;
+                                let mut ly1 = h0 * 0.5;
                                 const MIN_SZ: f32 = 4.0;
-                                match h {
-                                    GuiHandle::TL | GuiHandle::L | GuiHandle::BL => {
-                                        min_x = (min_x + d.x).min(max_x - MIN_SZ);
-                                    }
-                                    GuiHandle::TR | GuiHandle::R | GuiHandle::BR => {
-                                        max_x = (max_x + d.x).max(min_x + MIN_SZ);
-                                    }
-                                    _ => {}
+                                let drag_left = matches!(h, GuiHandle::TL | GuiHandle::L | GuiHandle::BL);
+                                let drag_right = matches!(h, GuiHandle::TR | GuiHandle::R | GuiHandle::BR);
+                                let drag_top = matches!(h, GuiHandle::TL | GuiHandle::T | GuiHandle::TR);
+                                let drag_bottom = matches!(h, GuiHandle::BL | GuiHandle::B | GuiHandle::BR);
+
+                                if drag_left {
+                                    lx0 = (lx0 + d_local.x).min(lx1 - MIN_SZ);
                                 }
-                                match h {
-                                    GuiHandle::TL | GuiHandle::T | GuiHandle::TR => {
-                                        min_y = (min_y + d.y).min(max_y - MIN_SZ);
-                                    }
-                                    GuiHandle::BL | GuiHandle::B | GuiHandle::BR => {
-                                        max_y = (max_y + d.y).max(min_y + MIN_SZ);
-                                    }
-                                    _ => {}
+                                if drag_right {
+                                    lx1 = (lx1 + d_local.x).max(lx0 + MIN_SZ);
                                 }
+                                if drag_top {
+                                    ly0 = (ly0 + d_local.y).min(ly1 - MIN_SZ);
+                                }
+                                if drag_bottom {
+                                    ly1 = (ly1 + d_local.y).max(ly0 + MIN_SZ);
+                                }
+
+                                // Smart alignment snap guides during Resize (axis-aligned objects).
+                                if snap_on && st.orig_rot.abs() < 0.5 {
+                                    let cx = st.orig_box.center.x;
+                                    let cy = st.orig_box.center.y;
+                                    let mut min_x = cx + lx0;
+                                    let mut max_x = cx + lx1;
+                                    let mut min_y = cy + ly0;
+                                    let mut max_y = cy + ly1;
+                                    let pr = st.parent_rect;
+                                    let sibs = self.gui_sibling_rects(r, viewport);
+
+                                    let mut xs: Vec<(f32, bool, (f32, f32))> = vec![
+                                        (pr.center().x, true, (pr.top(), pr.bottom())),
+                                        (pr.left(), true, (pr.top(), pr.bottom())),
+                                        (pr.right(), true, (pr.top(), pr.bottom())),
+                                    ];
+                                    let mut ys: Vec<(f32, bool, (f32, f32))> = vec![
+                                        (pr.center().y, true, (pr.left(), pr.right())),
+                                        (pr.top(), true, (pr.left(), pr.right())),
+                                        (pr.bottom(), true, (pr.left(), pr.right())),
+                                    ];
+                                    for sr in &sibs {
+                                        let y_span = (sr.top(), sr.bottom());
+                                        let x_span = (sr.left(), sr.right());
+                                        xs.push((sr.left(), false, y_span));
+                                        xs.push((sr.center().x, false, y_span));
+                                        xs.push((sr.right(), false, y_span));
+                                        ys.push((sr.top(), false, x_span));
+                                        ys.push((sr.center().y, false, x_span));
+                                        ys.push((sr.bottom(), false, x_span));
+                                    }
+
+                                    let mut chosen_x: Option<(f32, bool, (f32, f32))> = None;
+                                    if drag_left || drag_right {
+                                        let edge = if drag_left { min_x } else { max_x };
+                                        let mut best = SNAP_PX + 1.0;
+                                        for &(target, is_parent, span) in &xs {
+                                            let diff = (target - edge).abs();
+                                            let valid = if drag_left {
+                                                target <= max_x - MIN_SZ
+                                            } else {
+                                                target >= min_x + MIN_SZ
+                                            };
+                                            if valid && diff < best {
+                                                best = diff;
+                                                chosen_x = Some((target, is_parent, span));
+                                            }
+                                        }
+                                        if let Some((target, _, _)) = chosen_x {
+                                            if drag_left { min_x = target; } else { max_x = target; }
+                                        }
+                                    }
+                                    let mut chosen_y: Option<(f32, bool, (f32, f32))> = None;
+                                    if drag_top || drag_bottom {
+                                        let edge = if drag_top { min_y } else { max_y };
+                                        let mut best = SNAP_PX + 1.0;
+                                        for &(target, is_parent, span) in &ys {
+                                            let diff = (target - edge).abs();
+                                            let valid = if drag_top {
+                                                target <= max_y - MIN_SZ
+                                            } else {
+                                                target >= min_y + MIN_SZ
+                                            };
+                                            if valid && diff < best {
+                                                best = diff;
+                                                chosen_y = Some((target, is_parent, span));
+                                            }
+                                        }
+                                        if let Some((target, _, _)) = chosen_y {
+                                            if drag_top { min_y = target; } else { max_y = target; }
+                                        }
+                                    }
+                                    lx0 = min_x - cx;
+                                    lx1 = max_x - cx;
+                                    ly0 = min_y - cy;
+                                    ly1 = max_y - cy;
+                                    if let Some((coord, is_parent, span)) = chosen_x {
+                                        let guide_span = if is_parent {
+                                            span
+                                        } else {
+                                            (min_y.min(span.0), max_y.max(span.1))
+                                        };
+                                        snap_x = Some(SnapGuide { coord, span: guide_span, is_parent });
+                                    }
+                                    if let Some((coord, is_parent, span)) = chosen_y {
+                                        let guide_span = if is_parent {
+                                            span
+                                        } else {
+                                            (min_x.min(span.0), max_x.max(span.1))
+                                        };
+                                        snap_y = Some(SnapGuide { coord, span: guide_span, is_parent });
+                                    }
+                                }
+
                                 // Shift locks aspect ratio on corner resize handles.
                                 if shift_held
                                     && matches!(h, GuiHandle::TL | GuiHandle::TR | GuiHandle::BL | GuiHandle::BR)
-                                    && st.orig_rect.width() > 1.0
-                                    && st.orig_rect.height() > 1.0
+                                    && w0 > 1.0
+                                    && h0 > 1.0
                                 {
-                                    let aspect = st.orig_rect.width() / st.orig_rect.height();
-                                    let rw = (max_x - min_x).max(MIN_SZ);
+                                    let aspect = w0 / h0;
+                                    let rw = (lx1 - lx0).max(MIN_SZ);
                                     let rh = (rw / aspect).max(MIN_SZ);
                                     match h {
-                                        GuiHandle::TL | GuiHandle::TR => min_y = max_y - rh,
-                                        GuiHandle::BL | GuiHandle::BR => max_y = min_y + rh,
+                                        GuiHandle::TL | GuiHandle::TR => ly0 = ly1 - rh,
+                                        GuiHandle::BL | GuiHandle::BR => ly1 = ly0 + rh,
                                         _ => {}
                                     }
                                 }
-                                let new_w = max_x - min_x;
-                                let new_h = max_y - min_y;
-                                let dw = new_w - st.orig_rect.width();
-                                let dh = new_h - st.orig_rect.height();
-                                let orig_anchor_pt = st.orig_rect.min
-                                    + Vec2::new(st.orig_rect.width() * st.anchor.x, st.orig_rect.height() * st.anchor.y);
-                                let new_anchor_pt = Pos2::new(
-                                    min_x + new_w * st.anchor.x,
-                                    min_y + new_h * st.anchor.y,
-                                );
-                                let dp = new_anchor_pt - orig_anchor_pt;
+                                let new_w = lx1 - lx0;
+                                let new_h = ly1 - ly0;
+                                let dw = new_w - w0;
+                                let dh = new_h - h0;
+                                let dc_local = Vec2::new((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5);
+                                let center_shift = ux * dc_local.x + uy * dc_local.y;
+                                let dp = center_shift
+                                    - Vec2::new((0.5 - st.anchor.x) * dw, (0.5 - st.anchor.y) * dh);
                                 let new_size = rbx_dom_weak::types::UDim2::new(
                                     apply_udim_delta(st.orig_size.x, dw, parent_size.x, st.ui_scale),
                                     apply_udim_delta(st.orig_size.y, dh, parent_size.y, st.ui_scale),
@@ -4124,6 +4448,7 @@ impl Editor {
         }
         if !changes.is_empty() {
             let label = match st.handle {
+                GuiHandle::Move if !st.extras.is_empty() => "Move GuiObjects",
                 GuiHandle::Move => "Move GuiObject",
                 GuiHandle::Rotate => "Rotate GuiObject",
                 GuiHandle::AnchorPoint => "Move AnchorPoint",
@@ -4133,92 +4458,167 @@ impl Editor {
         }
     }
 
-    /// Draws Roblox Studio's 2D blue selection box, 8 white touch-friendly
-    /// resize handles, AnchorPoint indicator, smart snap guides, and live Pos/Size readout.
+    /// Draws Roblox Studio's 2D blue rotated selection box(es), 8 rotated resize handles,
+    /// rotation lollipop, AnchorPoint crosshair, smart snap guides, and live UDim2 HUD readout.
     fn draw_gui_selection_overlay(&self, painter: &egui::Painter, viewport: Rect) {
         let blue = Color32::from_rgb(0, 162, 255);
-        let Some((r, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
+        let draw_quad_outline = |quad: [Pos2; 4], stroke: Stroke| {
+            for i in 0..4 {
+                painter.line_segment([quad[i], quad[(i + 1) % 4]], stroke);
+            }
+        };
+
+        let sel_guis = self.selected_gui_objects_oriented(viewport);
+        if sel_guis.is_empty() {
             // Passive host outline when a child UI modifier (UIStroke, UICorner, UIShadow, etc.) is selected.
-            if let Some((_, host_rect)) = self.selected_gui_modifier_host_rect(viewport) {
+            if let Some((_, host_ob)) = self.selected_gui_modifier_host_box(viewport) {
                 let soft = Color32::from_rgba_unmultiplied(0, 162, 255, 165);
-                painter.rect_stroke(host_rect, 0.0, Stroke::new(1.5, soft), egui::StrokeKind::Outside);
+                draw_quad_outline(host_ob.quad, Stroke::new(1.5, soft));
             }
             return;
-        };
-        // Smart alignment guide lines while dragging.
-        GUI_DRAG.with(|g| {
-            if let Some(st) = g.borrow().as_ref() {
-                if st.r == r && st.moved {
-                    let guide_col = Color32::from_rgb(255, 64, 160);
-                    if let Some(sx) = st.snap_x {
-                        painter.line_segment(
-                            [Pos2::new(sx, st.parent_rect.top()), Pos2::new(sx, st.parent_rect.bottom())],
-                            Stroke::new(1.0, guide_col),
-                        );
-                    }
-                    if let Some(sy) = st.snap_y {
-                        painter.line_segment(
-                            [Pos2::new(st.parent_rect.left(), sy), Pos2::new(st.parent_rect.right(), sy)],
-                            Stroke::new(1.0, guide_col),
-                        );
-                    }
+        }
+
+        // Smart alignment guide lines while moving or resizing.
+        let active_drag = GUI_DRAG.with(|g| g.borrow().clone());
+        if let Some(st) = active_drag.as_ref().filter(|s| s.moved) {
+            let parent_col = Color32::from_rgb(255, 64, 160);
+            let sib_col = Color32::from_rgb(0, 180, 255);
+            if let Some(gx) = st.snap_x {
+                let col = if gx.is_parent { parent_col } else { sib_col };
+                painter.line_segment(
+                    [Pos2::new(gx.coord, gx.span.0), Pos2::new(gx.coord, gx.span.1)],
+                    Stroke::new(1.0, col),
+                );
+            }
+            if let Some(gy) = st.snap_y {
+                let col = if gy.is_parent { parent_col } else { sib_col };
+                painter.line_segment(
+                    [Pos2::new(gy.span.0, gy.coord), Pos2::new(gy.span.1, gy.coord)],
+                    Stroke::new(1.0, col),
+                );
+            }
+        }
+
+        let hud_anchor_rect: Rect;
+        let primary_r: Ref;
+        let primary_ob: OrientedBox;
+
+        if sel_guis.len() > 1 {
+            // Multi-select: subtle blue outlines on every selected GuiObject + combined group box.
+            let soft = Color32::from_rgba_unmultiplied(0, 162, 255, 160);
+            let mut group = Rect::NOTHING;
+            for (_, ob) in &sel_guis {
+                draw_quad_outline(ob.quad, Stroke::new(1.25, soft));
+                group = group.union(ob.aabb());
+            }
+            painter.rect_stroke(group, 0.0, Stroke::new(1.75, blue), egui::StrokeKind::Outside);
+            hud_anchor_rect = group;
+            let active_r = active_drag.as_ref().map(|s| s.r);
+            let (pr, pob) = active_r
+                .and_then(|ar| sel_guis.iter().copied().find(|(sr, _)| *sr == ar))
+                .unwrap_or(sel_guis[0]);
+            primary_r = pr;
+            primary_ob = pob;
+        } else {
+            let (r, ob) = sel_guis[0];
+            primary_r = r;
+            primary_ob = ob;
+            hud_anchor_rect = ob.aabb();
+
+            // Rotated 4-vertex blue selection outline.
+            draw_quad_outline(ob.quad, Stroke::new(2.0, blue));
+            let (pos_locked, size_locked) = self.gui_layout_locks(r);
+            let precise = gui_precise_pointer();
+            let handle_half = if precise { 4.0 } else { 6.0 };
+            if !size_locked {
+                let hx = ob.ux * handle_half;
+                let hy = ob.uy * handle_half;
+                for (_, c) in ob.handle_centers() {
+                    let pts = vec![c - hx - hy, c + hx - hy, c + hx + hy, c - hx + hy];
+                    painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.5, blue)));
                 }
             }
-        });
-        painter.rect_stroke(gui_rect, 0.0, Stroke::new(2.0, blue), egui::StrokeKind::Outside);
-        let (pos_locked, size_locked) = self.gui_layout_locks(r);
-        let handle_sz = if cfg!(target_os = "android") { 12.0 } else { 8.0 };
-        if !size_locked {
-            for (_, c) in gui_handle_centers(gui_rect) {
-                let hr = Rect::from_center_size(c, Vec2::splat(handle_sz));
-                painter.rect_filled(hr, 1.5, Color32::WHITE);
-                painter.rect_stroke(hr, 1.5, Stroke::new(1.5, blue), egui::StrokeKind::Outside);
+            // Rotation lollipop handle along local -Y.
+            let (rot_c, rot_base) = ob.rotate_lollipop(viewport);
+            painter.line_segment([rot_base, rot_c], Stroke::new(1.5, blue));
+            let rot_r = if precise { 4.5 } else { 6.0 };
+            painter.circle_filled(rot_c, rot_r, Color32::WHITE);
+            painter.circle_stroke(rot_c, rot_r, Stroke::new(1.5, blue));
+            if pos_locked {
+                let font = egui::FontId::proportional(10.0);
+                let galley = painter.layout_no_wrap("Layout".into(), font, Color32::WHITE);
+                let pill = Rect::from_min_size(
+                    Pos2::new(hud_anchor_rect.left(), (hud_anchor_rect.top() - 18.0).max(viewport.top() + 2.0)),
+                    galley.size() + Vec2::new(8.0, 2.0),
+                );
+                painter.rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(0, 120, 210, 210));
+                painter.galley(pill.min + Vec2::new(4.0, 1.0), galley, Color32::WHITE);
             }
+            // AnchorPoint crosshair in rotated local frame.
+            let anchor = match self.game.doc.prop(r, "AnchorPoint") {
+                Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
+                _ => Vec2::ZERO,
+            };
+            let ap = ob.local_point(anchor);
+            let d = 5.5;
+            painter.line_segment([ap - ob.ux * d, ap + ob.ux * d], Stroke::new(1.5, blue));
+            painter.line_segment([ap - ob.uy * d, ap + ob.uy * d], Stroke::new(1.5, blue));
+            painter.circle_filled(ap, 2.5, Color32::WHITE);
+            painter.circle_stroke(ap, 2.5, Stroke::new(1.5, blue));
         }
-        // Rotation lollipop handle (flips below or clamps inside viewport near top edge).
-        let (rot_c, rot_base) = Self::gui_rotate_handle_pos(gui_rect, viewport);
-        painter.line_segment([rot_base, rot_c], Stroke::new(1.5, blue));
-        let rot_r = if cfg!(target_os = "android") { 6.0 } else { 4.5 };
-        painter.circle_filled(rot_c, rot_r, Color32::WHITE);
-        painter.circle_stroke(rot_c, rot_r, Stroke::new(1.5, blue));
-        if pos_locked {
-            let font = egui::FontId::proportional(10.0);
-            let galley = painter.layout_no_wrap("Layout".into(), font, Color32::WHITE);
-            let pill = Rect::from_min_size(
-                Pos2::new(gui_rect.left(), (gui_rect.top() - 18.0).max(viewport.top() + 2.0)),
-                galley.size() + Vec2::new(8.0, 2.0),
-            );
-            painter.rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(0, 120, 210, 210));
-            painter.galley(pill.min + Vec2::new(4.0, 1.0), galley, Color32::WHITE);
-        }
-        // AnchorPoint crosshair diamond marker.
-        let anchor = match self.game.doc.prop(r, "AnchorPoint") {
-            Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
-            _ => Vec2::ZERO,
-        };
-        let ap = gui_rect.min + Vec2::new(gui_rect.width() * anchor.x, gui_rect.height() * anchor.y);
-        let d = 5.0;
-        painter.line_segment([ap + Vec2::new(-d, 0.0), ap + Vec2::new(d, 0.0)], Stroke::new(1.5, blue));
-        painter.line_segment([ap + Vec2::new(0.0, -d), ap + Vec2::new(0.0, d)], Stroke::new(1.5, blue));
-        painter.circle_filled(ap, 2.5, Color32::WHITE);
-        painter.circle_stroke(ap, 2.5, Stroke::new(1.5, blue));
-        // Live Pos / Size readout pill while dragging or resizing.
-        let show_readout = GUI_DRAG.with(|g| g.borrow().as_ref().is_some_and(|st| st.r == r && st.moved));
-        if show_readout {
-            let label = format!(
-                "{} × {} px",
-                gui_rect.width().round() as i32,
-                gui_rect.height().round() as i32
-            );
+
+        // Live HUD Readout pill showing Roblox Studio {Scale, Offset} UDim2 / Rot / Anchor values.
+        if let Some(st) = active_drag.as_ref().filter(|s| s.r == primary_r && s.moved) {
+            let label = match st.handle {
+                GuiHandle::Move => {
+                    let pos = match self.game.doc.prop(primary_r, "Position") {
+                        Some(Variant::UDim2(u)) => u,
+                        _ => st.orig_pos,
+                    };
+                    if st.extras.is_empty() {
+                        format!("Pos: {}", fmt_udim2(pos))
+                    } else {
+                        format!("Pos: {}  ({} items)", fmt_udim2(pos), st.extras.len() + 1)
+                    }
+                }
+                GuiHandle::Rotate => {
+                    let rot = match self.game.doc.prop(primary_r, "Rotation") {
+                        Some(Variant::Float32(f)) => f,
+                        Some(Variant::Float64(f)) => f as f32,
+                        _ => st.orig_rot,
+                    };
+                    format!("Rot: {:.1}°", rot)
+                }
+                GuiHandle::AnchorPoint => {
+                    let ap = match self.game.doc.prop(primary_r, "AnchorPoint") {
+                        Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
+                        _ => st.anchor,
+                    };
+                    format!("Anchor: ({:.2}, {:.2})", ap.x, ap.y)
+                }
+                _ => {
+                    let sz = match self.game.doc.prop(primary_r, "Size") {
+                        Some(Variant::UDim2(u)) => u,
+                        _ => st.orig_size,
+                    };
+                    format!(
+                        "Size: {}  ({}×{} px)",
+                        fmt_udim2(sz),
+                        primary_ob.size.x.round() as i32,
+                        primary_ob.size.y.round() as i32
+                    )
+                }
+            };
             let font = egui::FontId::monospace(11.0);
             let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
             let pill_sz = galley.size() + Vec2::new(10.0, 4.0);
             let pill_pos = Pos2::new(
-                (gui_rect.center().x - pill_sz.x * 0.5).clamp(viewport.left() + 4.0, (viewport.right() - pill_sz.x - 4.0).max(viewport.left() + 4.0)),
-                (gui_rect.top() - pill_sz.y - 6.0).max(viewport.top() + 4.0),
+                (hud_anchor_rect.center().x - pill_sz.x * 0.5)
+                    .clamp(viewport.left() + 4.0, (viewport.right() - pill_sz.x - 4.0).max(viewport.left() + 4.0)),
+                (hud_anchor_rect.top() - pill_sz.y - 6.0).max(viewport.top() + 4.0),
             );
             let pill = Rect::from_min_size(pill_pos, pill_sz);
-            painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(20, 24, 30, 230));
+            painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(20, 24, 30, 232));
             painter.rect_stroke(pill, 4.0, Stroke::new(1.0, blue), egui::StrokeKind::Inside);
             painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
         }
@@ -4229,13 +4629,23 @@ impl Editor {
         if self.game.is_playing() || !self.ui.show_gui || gui_drag_active() {
             return;
         }
-        let Some((_, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
+        let sel_guis = self.selected_gui_objects_oriented(viewport);
+        if sel_guis.is_empty() {
             return;
+        }
+        let mut gui_rect = Rect::NOTHING;
+        for (_, ob) in &sel_guis {
+            gui_rect = gui_rect.union(ob.aabb());
+        }
+        let precise = gui_precise_pointer();
+        let handle_half = if precise { 4.0 } else { 6.0 };
+        let rot_stem = if precise { 20.0 } else { 26.0 };
+        let rot_below = if sel_guis.len() == 1 {
+            let (rot_c, _) = sel_guis[0].1.rotate_lollipop(viewport);
+            rot_c.y > gui_rect.bottom()
+        } else {
+            false
         };
-        let handle_half = if cfg!(target_os = "android") { 6.0 } else { 4.0 };
-        let rot_stem = if cfg!(target_os = "android") { 26.0 } else { 20.0 };
-        let (rot_c, _) = Self::gui_rotate_handle_pos(gui_rect, viewport);
-        let rot_below = rot_c.y > gui_rect.bottom();
         let bottom_gap = if rot_below { rot_stem + 12.0 } else { handle_half + 8.0 };
         let top_gap = if rot_below { handle_half + 8.0 } else { rot_stem + 12.0 };
         let bar_w = 300.0f32.min((viewport.width() - 12.0).max(120.0));

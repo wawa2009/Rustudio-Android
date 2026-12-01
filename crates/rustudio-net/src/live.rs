@@ -134,6 +134,10 @@ enum LiveEdit {
         id: u64,
         parent: u64,
     },
+    ResetFailed {
+        ids: Vec<u64>,
+        clear_rejected: bool,
+    },
 }
 
 impl LiveEdit {
@@ -148,6 +152,9 @@ impl LiveEdit {
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
+            LiveEdit::ResetFailed { ids, clear_rejected } => {
+                format!("reset failed ({} id(s), clear_rejected={clear_rejected})", ids.len())
+            }
         }
     }
 }
@@ -259,6 +266,9 @@ impl LiveSession {
     pub fn send_reparent(&self, id: u64, parent: u64) -> Result<()> {
         self.send_edit(LiveEdit::Reparent { id, parent })
     }
+    pub fn reset_failed(&self, ids: Vec<u64>, clear_rejected: bool) -> Result<()> {
+        self.send_edit(LiveEdit::ResetFailed { ids, clear_rejected })
+    }
 }
 
 impl Drop for LiveSession {
@@ -330,11 +340,21 @@ fn prepare_and_run(
             NetError::Http { status, .. } => {
                 NetError::Other(format!("Team Create request returned HTTP {status}"))
             }
-            NetError::CannotCollaborate(_) => {
-                NetError::Other("This account cannot collaborate on this universe".into())
+            NetError::CannotCollaborate(reason) => {
+                if reason.is_empty() || reason == "unknown" {
+                    NetError::Other("This account cannot collaborate on this universe".into())
+                } else {
+                    NetError::Other(format!("Cannot collaborate on this universe: {reason}"))
+                }
             }
             NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
-            _ => NetError::Other("Roblox could not prepare this Team Create session".into()),
+            NetError::Other(msg) => NetError::Other(msg),
+            NetError::JoinScript(msg) => {
+                NetError::Other(format!("Invalid Team Create join script: {msg}"))
+            }
+            other => NetError::Other(format!(
+                "Roblox could not prepare this Team Create session ({other})"
+            )),
         })?;
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -811,6 +831,13 @@ async fn run(
                 for _ in 0..EDITS_PER_TICK {
                     if written >= BYTES_PER_TICK { break; }
                     let Ok(edit) = commands.try_recv() else { break; };
+                    if let LiveEdit::ResetFailed { ids, clear_rejected } = edit {
+                        gate.reset_failed(&ids);
+                        if clear_rejected {
+                            rejected_document_edit = false;
+                        }
+                        continue;
+                    }
                     if rejected_document_edit && matches!(&edit,LiveEdit::Event {class,name,..} if class=="TeamCreatePublishService" && name=="TeamCreatePlaceUploadRequest") {
                         emit(&tx,&cancel,LiveEvent::EditRejected("Save blocked because a local edit could not be synchronized; retain a local copy and reopen the live place".into())).await;
                         continue;
@@ -888,6 +915,8 @@ struct EditGate {
     failed: std::collections::HashSet<u64>,
     /// Shared strings (script Source) already sent on this connection.
     shared: crate::writer::SharedSent,
+    /// `(class, prop)` pairs whose non-replicated notice was already emitted this session.
+    seen_non_replicated: std::collections::HashSet<(String, String)>,
 }
 
 /// Returns true when `class` is present in the negotiated server schema
@@ -903,7 +932,23 @@ fn is_non_replicated_prop(schema: &Schema, class: &str, name: &str) -> bool {
 }
 
 impl EditGate {
+    fn reset_failed(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.failed.remove(id);
+        }
+    }
+
+    fn record_non_replicated_notice(&mut self, class: &str, name: &str, message: String) -> Option<Outcome> {
+        self.seen_non_replicated
+            .insert((class.to_string(), name.to_string()))
+            .then_some(Outcome::Notice(message))
+    }
+
     fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
+        if let LiveEdit::ResetFailed { ids, .. } = edit {
+            self.reset_failed(&ids);
+            return Vec::new();
+        }
         let Some(schema) = schema else {
             let error = "The live schema is not ready".to_string();
             return vec![match edit {
@@ -913,6 +958,7 @@ impl EditGate {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
+                LiveEdit::ResetFailed { .. } => unreachable!(),
             }];
         };
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
@@ -928,13 +974,14 @@ impl EditGate {
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
                 }
-                vec![match crate::writer::property_with(schema, id, &class, &name, &value, &mut self.shared) {
-                    Ok(frame) => Outcome::Frame(frame),
-                    Err(error) if !document || is_non_replicated_prop(schema, &class, &name) => {
-                        Outcome::Notice(error)
+                match crate::writer::property_with(schema, id, &class, &name, &value, &mut self.shared) {
+                    Ok(frame) => vec![Outcome::Frame(frame)],
+                    Err(error) if !document => vec![Outcome::Notice(error)],
+                    Err(error) if is_non_replicated_prop(schema, &class, &name) => {
+                        self.record_non_replicated_notice(&class, &name, error).into_iter().collect()
                     }
-                    Err(error) => Outcome::Failed { id, error },
-                }]
+                    Err(error) => vec![Outcome::Failed { id, error }],
+                }
             }
             LiveEdit::Create { id, class, parent, mut props } => {
                 if self.failed.contains(&parent) {
@@ -951,13 +998,15 @@ impl EditGate {
                 });
                 match crate::writer::create_partial_with(schema, id, &class, parent, &props, &mut self.shared) {
                     Ok((frame, skipped)) => {
-                        out.extend(skipped.into_iter().map(|(name, reason)| {
+                        for (name, reason) in skipped {
                             if is_non_replicated_prop(schema, &class, &name) {
-                                Outcome::Notice(reason)
+                                if let Some(notice) = self.record_non_replicated_notice(&class, &name, reason) {
+                                    out.push(notice);
+                                }
                             } else {
-                                Outcome::Skipped { id, name, reason }
+                                out.push(Outcome::Skipped { id, name, reason });
                             }
-                        }));
+                        }
                         out.insert(0, Outcome::Frame(frame));
                     }
                     Err(error) => {
@@ -979,6 +1028,7 @@ impl EditGate {
                     Err(error) => Outcome::Failed { id, error },
                 }]
             }
+            LiveEdit::ResetFailed { .. } => unreachable!(),
         }
     }
 }
@@ -1142,6 +1192,66 @@ mod tests {
             value: PropValue::String("abc".into()),
         });
         assert!(matches!(out.as_slice(), [Outcome::Failed { id: 30, .. }]), "{out:?}");
+    }
+
+    #[test]
+    fn non_replicated_prop_notices_are_deduplicated_per_session() {
+        let s = schema();
+        let mut gate = EditGate::default();
+        let first = gate.encode(Some(&s), LiveEdit::Property {
+            id: 5,
+            class: "Folder".into(),
+            name: "HistoryId".into(),
+            value: PropValue::String("a".into()),
+        });
+        assert!(matches!(first.as_slice(), [Outcome::Notice(m)] if m.contains("HistoryId")), "{first:?}");
+
+        // Second occurrence on Property or Create is suppressed.
+        let second = gate.encode(Some(&s), LiveEdit::Property {
+            id: 6,
+            class: "Folder".into(),
+            name: "HistoryId".into(),
+            value: PropValue::String("b".into()),
+        });
+        assert!(second.is_empty(), "{second:?}");
+
+        let third = gate.encode(Some(&s), create(7, "Folder", 1, vec![
+            ("Name", PropValue::String("F".into())),
+            ("HistoryId", PropValue::String("c".into())),
+        ]));
+        assert!(matches!(third.as_slice(), [Outcome::Frame(_)]), "{third:?}");
+
+        // A distinct non-replicated property still emits one notice.
+        let other = gate.encode(Some(&s), LiveEdit::Property {
+            id: 5,
+            class: "Folder".into(),
+            name: "OtherLocalProp".into(),
+            value: PropValue::Bool(true),
+        });
+        assert!(matches!(other.as_slice(), [Outcome::Notice(m)] if m.contains("OtherLocalProp")), "{other:?}");
+    }
+
+    #[test]
+    fn reset_failed_removes_only_specified_ids() {
+        let s = schema();
+        let mut gate = EditGate::default();
+        let _ = gate.encode(Some(&s), create(40, "NotAClass", 1, vec![]));
+        let _ = gate.encode(Some(&s), create(41, "NotAClass", 1, vec![]));
+        assert!(gate.failed.contains(&40));
+        assert!(gate.failed.contains(&41));
+
+        let out = gate.encode(Some(&s), LiveEdit::ResetFailed {
+            ids: vec![40],
+            clear_rejected: true,
+        });
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!gate.failed.contains(&40));
+        assert!(gate.failed.contains(&41));
+
+        // ID 40 can now be created cleanly; ID 41 remains blocked.
+        assert_eq!(frames(&gate.encode(Some(&s), create(40, "Folder", 1, vec![("Name", PropValue::String("Retry".into()))]))), 1);
+        let blocked = gate.encode(Some(&s), create(42, "Folder", 41, vec![]));
+        assert!(matches!(blocked.as_slice(), [Outcome::Failed { id: 42, .. }]), "{blocked:?}");
     }
 
     #[test]

@@ -48,26 +48,34 @@ impl TeamCreateRequest {
 /// from `join_script_url`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct GameJoinResponse {
-    #[serde(default, rename = "status")]
-    pub status: i64,
-    #[serde(default, rename = "message")]
+    #[serde(default, rename = "status", alias = "Status")]
+    pub status: Option<i64>,
+    #[serde(default, rename = "message", alias = "Message")]
     pub message: Option<String>,
-    #[serde(default, rename = "jobId")]
+    #[serde(default, rename = "jobId", alias = "JobId")]
     pub job_id: Option<String>,
-    #[serde(default, rename = "joinScript", alias = "settings")]
+    #[serde(
+        default,
+        rename = "joinScript",
+        alias = "settings",
+        alias = "JoinScript",
+        alias = "Settings"
+    )]
     pub join_script: Option<serde_json::Value>,
-    #[serde(default, rename = "joinScriptUrl")]
+    #[serde(default, rename = "joinScriptUrl", alias = "JoinScriptUrl")]
     pub join_script_url: Option<String>,
-    #[serde(default, rename = "queuePosition")]
+    #[serde(default, rename = "queuePosition", alias = "QueuePosition")]
     pub queue_position: Option<i64>,
+    #[serde(default, rename = "statusData", alias = "StatusData")]
+    pub status_data: Option<serde_json::Value>,
 }
 
 impl GameJoinResponse {
     pub fn is_ready(&self) -> bool {
-        self.status == 2 && (self.join_script.is_some() || self.join_script_url.is_some())
+        self.status == Some(2) && (self.join_script.is_some() || self.join_script_url.is_some())
     }
     pub fn is_waiting(&self) -> bool {
-        matches!(self.status, 0 | 1)
+        matches!(self.status, Some(0 | 1 | 22))
     }
     /// Parse the inner join script, if present inline.
     pub fn parse_join_script(&self) -> Result<JoinScript> {
@@ -259,9 +267,28 @@ impl<'a> Matchmaker<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
-        let attempt_id = new_attempt_id();
-        let body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
+        let mut attempt_id = new_attempt_id();
+        let mut body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
+        // Best-effort preemptive warm-up for cold Team Create servers (short timeout so
+        // warm servers are unaffected; failures are non-fatal).
+        if !cancel.load(Ordering::Acquire) {
+            match self.post_timeout(
+                GAMEJOIN_TEAM_CREATE_PREEMPTIVE,
+                &body,
+                std::time::Duration::from_secs(3),
+            ) {
+                Ok((st, _)) => log::info!(
+                    "team-create preemptive warm-up for place {place_id}: HTTP {st}"
+                ),
+                Err(e) => log::debug!(
+                    "team-create preemptive warm-up skipped for place {place_id}: {e}"
+                ),
+            }
+        }
+        let mut attempt_started = std::time::Instant::now();
+        let mut attempt_rotations: u32 = 0;
         let mut last = String::new();
+        let mut last_logged_status: Option<Option<i64>> = None;
         for attempt in 0..budget.attempts {
             if cancel.load(Ordering::Acquire) {
                 return Err(NetError::Other("Cancelled".into()));
@@ -274,6 +301,7 @@ impl<'a> Matchmaker<'a> {
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
                     last = format!("Temporary server error (HTTP {status}); retrying");
+                    log::warn!("team-create place {place_id} check {}: HTTP {status}", attempt + 1);
                     progress(attempt + 1, &last);
                     if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
                         return Err(NetError::Other("Cancelled".into()));
@@ -283,6 +311,7 @@ impl<'a> Matchmaker<'a> {
                 Ok(reply) => reply,
                 Err(_) => {
                     last = "Request timed out or connection failed; retrying".into();
+                    log::warn!("team-create place {place_id} check {}: transport error", attempt + 1);
                     progress(attempt + 1, &last);
                     if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
                         return Err(NetError::Other("Cancelled".into()));
@@ -294,6 +323,37 @@ impl<'a> Matchmaker<'a> {
                 return Err(NetError::Http { what: "Team Create request".into(), status });
             }
             let resp: GameJoinResponse = serde_json::from_str(&text)?;
+            let Some(code) = resp.status else {
+                let keys = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object().map(|o| {
+                            let mut ks: Vec<&str> = o.keys().map(String::as_str).collect();
+                            ks.sort_unstable();
+                            ks.join(", ")
+                        })
+                    })
+                    .unwrap_or_else(|| "non-object".into());
+                log::warn!(
+                    "team-create place {place_id} check {}: HTTP 200 missing status field (keys: {keys})",
+                    attempt + 1
+                );
+                return Err(NetError::Other(format!(
+                    "Unexpected Team Create response (missing status; keys: {keys})"
+                )));
+            };
+            if attempt == 0 || last_logged_status != Some(resp.status) || (attempt + 1) % 5 == 0 {
+                last_logged_status = Some(resp.status);
+                log::info!(
+                    "team-create place {place_id} check {}: status={code} job={} queue={:?} has_script={} has_url={} msg={:?}",
+                    attempt + 1,
+                    resp.job_id.is_some(),
+                    resp.queue_position,
+                    resp.join_script.is_some(),
+                    resp.join_script_url.is_some(),
+                    resp.message.as_deref().unwrap_or("")
+                );
+            }
             if resp.is_ready() {
                 if let Some(js) = resp.join_script.as_ref() {
                     let raw = match js {
@@ -308,30 +368,57 @@ impl<'a> Matchmaker<'a> {
                         let join = JoinScript::parse(&fetched).map_err(NetError::JoinScript)?;
                         return Ok(JoinResult { join, raw: crate::Redacted::new(fetched) });
                     }
+                    return Err(NetError::JoinScript(format!(
+                        "joinScriptUrl returned HTTP {st}"
+                    )));
                 }
                 return Err(NetError::JoinScript("no inline joinScript".into()));
             }
             if !resp.is_waiting() {
-                return Err(NetError::Other(format!(
-                    "matchmaker status {}: {}",
-                    resp.status,
-                    resp.message.unwrap_or_default()
+                return Err(NetError::Other(describe_matchmaker_status(
+                    code,
+                    resp.message.as_deref(),
                 )));
             }
-            last = match resp.message.filter(|m| !m.trim().is_empty()) {
-                Some(m) => m,
-                None => match (resp.status, resp.queue_position) {
-                    (_, Some(q)) if q > 0 => format!("Queued for server (position {q})"),
-                    (1, _) => "Roblox server is loading the place".into(),
-                    _ => "Waiting for Roblox to start the server".into(),
-                },
-            };
+            // If a cold allocation stays at status 0 with no jobId and no queuePosition
+            // for 25 s, rotate to a fresh gameJoinAttemptId (up to twice) so a wedged
+            // server allocation gets a clean start instead of spinning for 90 s.
+            if code == 0
+                && resp.job_id.is_none()
+                && resp.queue_position.unwrap_or(0) <= 0
+                && attempt_started.elapsed() >= std::time::Duration::from_secs(25)
+                && attempt_rotations < 2
+            {
+                attempt_rotations += 1;
+                attempt_id = new_attempt_id();
+                body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
+                attempt_started = std::time::Instant::now();
+                log::warn!(
+                    "team-create place {place_id} stuck at status=0; rotating gameJoinAttemptId (retry {attempt_rotations})"
+                );
+                let _ = self.post_timeout(
+                    GAMEJOIN_TEAM_CREATE_PREEMPTIVE,
+                    &body,
+                    std::time::Duration::from_secs(3),
+                );
+                last = format!("Retrying Team Create server request (attempt {})", attempt_rotations + 1);
+            } else {
+                last = match resp.message.filter(|m| !m.trim().is_empty()) {
+                    Some(m) => m,
+                    None => match (code, resp.queue_position) {
+                        (_, Some(q)) if q > 0 => format!("Queued for server (position {q})"),
+                        (22, _) => "Waiting in Roblox server queue".into(),
+                        (1, _) => "Roblox server is loading the place".into(),
+                        _ => "Waiting for Roblox to start the server".into(),
+                    },
+                };
+            }
             if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
                 return Err(NetError::Other("Cancelled".into()));
             }
         }
         if !last.is_empty() {
-            eprintln!("rustudio: matchmaker still waiting: {last}");
+            log::warn!("team-create place {place_id} timed out: {last}");
         }
         Err(NetError::MatchmakerTimeout)
     }
@@ -339,6 +426,24 @@ impl<'a> Matchmaker<'a> {
 
 fn retryable_http(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
+}
+
+fn describe_matchmaker_status(status: i64, message: Option<&str>) -> String {
+    let reason = match status {
+        3 => "Team Create is disabled for this place",
+        4 => "Roblox server error starting Team Create",
+        5 => "Team Create session ended",
+        6 => "Team Create server is full",
+        10 => "Session disconnected before join",
+        11 => "Access to this place is restricted",
+        12 => "Account is not authorized to edit this place",
+        18 => "Too many join requests; please wait a moment",
+        _ => "Roblox rejected the Team Create request",
+    };
+    match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{reason} (status {status}: {m})"),
+        None => format!("{reason} (status {status})"),
+    }
 }
 
 /// A fresh GUID-shaped join-attempt id. Not a secret.

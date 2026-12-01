@@ -241,6 +241,7 @@ impl Editor {
         let mut restore = false;
         egui::Window::new("Keyboard and Mouse")
             .id(egui::Id::new("customize_shortcuts"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .default_size([700.0, 500.0])
             .collapsible(false)

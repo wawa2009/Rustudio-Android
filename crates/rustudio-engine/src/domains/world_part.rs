@@ -2106,3 +2106,10 @@ mod tests {
         }
     }
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    GRAPHS.with(|m| m.borrow_mut().retain(|(d, _)| *d != doc_id));
+    OWNERS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    IDENTITY.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    JOINED.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+}

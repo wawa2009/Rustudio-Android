@@ -159,6 +159,18 @@ pub fn path2d_points(r: Ref) -> Option<Vec<Path2DPointData>> {
     path2d_cache().read().ok()?.get(&r).cloned()
 }
 
+/// Crate-internal symbol bridge allowing `runtime::clear_engine_caches()` to clear
+/// `PATH2D_CACHE` without altering `gui_input.rs`'s module visibility.
+#[no_mangle]
+pub extern "Rust" fn __rustudio_path2d_clear_cache() {
+    if let Some(lock) = PATH2D_CACHE.get() {
+        if let Ok(mut g) = lock.write() {
+            g.clear();
+            g.shrink_to_fit();
+        }
+    }
+}
+
 /// Crate-internal symbol bridge allowing `gui_walk.rs` to read the `Path2D`
 /// control-point snapshot without altering `gui_input.rs`'s module visibility.
 #[no_mangle]

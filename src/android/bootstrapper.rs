@@ -6,7 +6,9 @@
 //!    (fast-paths cleanly when already cached so offline launches work without internet).
 //! 3. Reflection API dump warmup, then smooth transition into Home/Editor.
 
-use std::time::{Duration, Instant};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use rustudio_core::studio_content::{self, DownloadUiStatus};
@@ -16,6 +18,7 @@ use crate::update::{UpdateStageKind, Updater};
 const UPDATE_CHECK_SOFT_TIMEOUT: Duration = Duration::from_secs(5);
 const API_LOAD_SOFT_TIMEOUT: Duration = Duration::from_secs(4);
 const DONE_SETTLE_DELAY: Duration = Duration::from_millis(180);
+const RARE_LOGO_THRESHOLD_PER_MILLE: u64 = 15;
 
 const STUDIO_BLUE: Color32 = Color32::from_rgb(0, 162, 255);
 const STUDIO_BLUE_HOVER: Color32 = Color32::from_rgb(30, 178, 255);
@@ -46,6 +49,7 @@ pub struct Bootstrapper {
     phase_started: Instant,
     continued_offline: bool,
     assets_started: bool,
+    use_rare_logo: bool,
 }
 
 impl Default for Bootstrapper {
@@ -63,6 +67,7 @@ impl Bootstrapper {
             phase_started: now,
             continued_offline: false,
             assets_started: false,
+            use_rare_logo: roll_rare_logo(),
         }
     }
 
@@ -147,8 +152,12 @@ impl Bootstrapper {
                 let inner = card_rect.shrink2(Vec2::new(24.0, 22.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
-                        // Authentic Rustudio app logo (assets/icons/rustudio-256.png).
-                        crate::icons::logo(ui, 48.0);
+                        // Authentic Rustudio app logo (with rare 1.5% splash Easter egg).
+                        if self.use_rare_logo {
+                            crate::icons::rare_splash_logo(ui, 48.0);
+                        } else {
+                            crate::icons::logo(ui, 48.0);
+                        }
 
                         ui.add_space(8.0);
                         ui.label(
@@ -505,5 +514,37 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+fn is_rare_logo_hash(hash: u64) -> bool {
+    (hash % 1000) < RARE_LOGO_THRESHOLD_PER_MILLE
+}
+
+fn roll_rare_logo() -> bool {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let hash = RandomState::new().hash_one((nanos, std::process::id()));
+    is_rare_logo_hash(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rare_logo_threshold_matches_1_5_percent() {
+        assert!(is_rare_logo_hash(0));
+        assert!(is_rare_logo_hash(14));
+        assert!(!is_rare_logo_hash(15));
+        assert!(!is_rare_logo_hash(999));
+        assert!(is_rare_logo_hash(1000));
+        assert!(is_rare_logo_hash(1014));
+        assert!(!is_rare_logo_hash(1015));
+
+        let hits = (0u64..10_000).filter(|&h| is_rare_logo_hash(h)).count();
+        assert_eq!(hits, 150);
     }
 }

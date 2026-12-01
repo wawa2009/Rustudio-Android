@@ -124,6 +124,8 @@ pub fn wire_name(name: &str) -> &str {
         "Video" => "VideoContent",
         "SunTextureId" => "SunTextureContent",
         "MoonTextureId" => "MoonTextureContent",
+        "CursorIcon" => "CursorIconContent",
+        "ActivatedCursorIcon" => "ActivatedCursorIconContent",
         // Script capabilities: the reflection DB's canonical Sandboxed is
         // DefinesCapabilities in files and on the wire (the server's own
         // NewObject carries DefinesCapabilities = true).

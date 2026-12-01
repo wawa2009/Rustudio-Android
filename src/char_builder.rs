@@ -810,6 +810,7 @@ impl Editor {
         let anchor = self.ui_rects.get("avatar.character").or(self.ui_rects.get("home.character")).copied();
         let mut win = egui::Window::new("Characters")
             .id(egui::Id::new("character_builder"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .default_width(372.0)
             .default_height(560.0)

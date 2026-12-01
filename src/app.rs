@@ -454,6 +454,9 @@ pub struct RustudioApp {
     last_cutout_mode: &'static str,
     #[cfg(target_os = "android")]
     ribbon_focused_id: Option<egui::Id>,
+    discord_rpc: crate::discord_rpc::DiscordRpc,
+    discord_prompt_open: bool,
+    prev_discord_rpc_enabled: bool,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -818,6 +821,16 @@ impl RustudioApp {
             last_cutout_mode: "",
             #[cfg(target_os = "android")]
             ribbon_focused_id: None,
+            discord_rpc: crate::discord_rpc::DiscordRpc::default(),
+            discord_prompt_open: !rustudio_core::rustudio_settings::discord_prompt_seen()
+                || (rustudio_core::rustudio_settings::discord_rpc_enabled()
+                    && rustudio_core::rustudio_settings::discord_tokens()
+                        .discord_access_token
+                        .is_empty()
+                    && rustudio_core::rustudio_settings::discord_tokens()
+                        .discord_refresh_token
+                        .is_empty()),
+            prev_discord_rpc_enabled: rustudio_core::rustudio_settings::discord_rpc_enabled(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -1205,7 +1218,10 @@ impl Editor {
         let place = st.place.clone();
         self.project = Some(st);
         match (dirty, place) {
-            (false, _) => self.info("Saved: every synced file is up to date; nothing outside them changed"),
+            (false, _) => {
+                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.info("Saved: every synced file is up to date; nothing outside them changed");
+            }
             (true, Some(p)) => {
                 self.save_to(p);
                 if let Some(st) = self.project.as_mut() {
@@ -1547,7 +1563,7 @@ impl Editor {
             .set_title("Insert from File")
             .add_filter(
                 "Models & 3D files",
-                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "mesh"],
+                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "mesh", "zip"],
             );
         self.dialogs.start(Purpose::InsertModel(parent), d, Kind::PickFile);
     }
@@ -1560,7 +1576,7 @@ impl Editor {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let fmt = Self::detect_model_format(&path, &bytes);
-                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "mesh") {
+                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "mesh" | "zip") {
                     self.import_3d_file(path);
                     return;
                 }
@@ -1605,7 +1621,7 @@ impl Editor {
             .set_title("Import 3D Model")
             .add_filter(
                 "3D & Roblox Models",
-                &["glb", "gltf", "obj", "fbx", "mesh", "rbxm", "rbxmx", "rbxl", "rbxlx"],
+                &["glb", "gltf", "obj", "fbx", "mesh", "zip", "rbxm", "rbxmx", "rbxl", "rbxlx"],
             );
         self.dialogs.start(Purpose::Import3D, d, Kind::PickFile);
     }
@@ -1680,33 +1696,154 @@ impl Editor {
             target_center - ((min_all + max_all) * 0.5 * import_scale)
         };
 
+        let mut registered_tex: std::collections::HashMap<[u8; 32], String> =
+            std::collections::HashMap::new();
+        let mut register_tex_dedup = |prefix: &str, data: &[u8]| -> String {
+            let hash = *blake3::hash(data).as_bytes();
+            registered_tex
+                .entry(hash)
+                .or_insert_with(|| {
+                    let mut hex = String::with_capacity(16);
+                    for b in &hash[..8] {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{b:02x}");
+                    }
+                    let id = format!("rbxtemp://rustudio/import/{prefix}/{seq}/{hex}");
+                    rustudio_core::assets::register_generated(&id, data.to_vec());
+                    id
+                })
+                .clone()
+        };
+        let mut split_mr_cache: std::collections::HashMap<([u8; 32], u32, u32), Option<(String, String)>> =
+            std::collections::HashMap::new();
+
         match fmt {
-            "obj" => match rustudio_core::mesh::parse(&bytes) {
-                Ok(m) if m.positions.len() >= 3 => {
-                    let size = (m.max - m.min).max(Vec3::splat(0.001));
-                    let centre = (m.max + m.min) * 0.5;
-                    let pos = centre + placement_offset(m.min, m.max);
-                    let centered: Vec<Vec3> = m.positions.iter().map(|p| *p - centre).collect();
-                    let mesh_id = format!("rbxtemp://rustudio/import/obj/{seq}");
-                    let v2 = crate::export_3d::mesh_data_to_v2(&centered, &m.normals, &m.uvs);
-                    rustudio_core::assets::register_generated(&mesh_id, v2);
+            "obj" => match rustudio_core::mesh::parse_obj_scene(&bytes, path.parent()) {
+                Ok(parts) if !parts.is_empty() => {
+                    let mut min_all = Vec3::splat(f32::MAX);
+                    let mut max_all = Vec3::splat(f32::MIN);
+                    for part in &parts {
+                        if part.mesh.min.is_finite() && part.mesh.max.is_finite() {
+                            min_all = min_all.min(part.mesh.min);
+                            max_all = max_all.max(part.mesh.max);
+                        }
+                    }
+                    let offset = if min_all.is_finite() && max_all.is_finite() {
+                        placement_offset(min_all, max_all)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let container = if parts.len() > 1 {
+                        Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem.clone())))
+                    } else {
+                        None
+                    };
+                    let target_parent = container.unwrap_or(parent);
+                    let mut inserted = Vec::new();
+                    for (i, part) in parts.iter().enumerate() {
+                        if part.mesh.positions.len() < 3 {
+                            continue;
+                        }
+                        let raw_size = (part.mesh.max - part.mesh.min).max(Vec3::splat(0.001));
+                        let size = (raw_size * import_scale).max(Vec3::splat(0.001));
+                        let centre = (part.mesh.max + part.mesh.min) * 0.5;
+                        let pos = centre * import_scale + offset;
+                        let centered: Vec<Vec3> = part.mesh.positions.iter().map(|pt| *pt - centre).collect();
+                        let mesh_id = format!("rbxtemp://rustudio/import/obj/{seq}/{i}");
+                        let colors_u8: Vec<[u8; 4]> = part
+                            .mesh
+                            .colors
+                            .iter()
+                            .map(|c| {
+                                [
+                                    (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.w.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ]
+                            })
+                            .collect();
+                        let v2 = crate::export_3d::mesh_data_to_v2_colored(
+                            &centered,
+                            &part.mesh.normals,
+                            &part.mesh.uvs,
+                            &colors_u8,
+                        );
+                        rustudio_core::assets::register_generated(&mesh_id, v2);
+                        let part_name = if parts.len() == 1 { stem.clone() } else { part.name.clone() };
+                        let color = part.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                        let mut builder = InstanceBuilder::new("MeshPart")
+                            .with_name(part_name)
+                            .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
+                            .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
+                            .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                            .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                            .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                            .with_property(
+                                "CFrame",
+                                CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
+                            )
+                            .with_property("Color", Color3::new(color[0], color[1], color[2]))
+                            .with_property("Anchored", import_anchored);
+                        if part.transparency > 0.001 {
+                            builder = builder.with_property("Transparency", part.transparency.clamp(0.0, 1.0));
+                        }
+                        let mut color_tex_id: Option<String> = None;
+                        if let Some(tex) = &part.diffuse_texture {
+                            let tid = register_tex_dedup("obj", tex);
+                            color_tex_id = Some(tid.clone());
+                            builder = builder
+                                .with_property("TextureID", Variant::ContentId(tid.clone().into()))
+                                .with_property("TextureContent", Variant::Content(Content::from_uri(tid)));
+                        }
+                        let part_ref = self.game.doc.insert(target_parent, builder);
+                        if import_pbr
+                            && (part.normal_texture.is_some()
+                                || part.roughness_texture.is_some()
+                                || part.metalness_texture.is_some()
+                                || part.emissive_texture.is_some())
+                        {
+                            let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
+                            if let Some(cid) = &color_tex_id {
+                                sa = sa
+                                    .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
+                                    .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                            }
+                            if let Some(norm) = &part.normal_texture {
+                                let nid = register_tex_dedup("obj_n", norm);
+                                sa = sa
+                                    .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
+                                    .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
+                            }
+                            if let Some(rough) = &part.roughness_texture {
+                                let rid = register_tex_dedup("obj_r", rough);
+                                sa = sa
+                                    .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
+                                    .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)));
+                            }
+                            if let Some(metal) = &part.metalness_texture {
+                                let mid = register_tex_dedup("obj_m", metal);
+                                sa = sa
+                                    .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
+                                    .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
+                            }
+                            if let Some(em) = &part.emissive_texture {
+                                let eid = register_tex_dedup("obj_e", em);
+                                sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                            }
+                            let _ = self.game.doc.insert(part_ref, sa);
+                        }
+                        inserted.push(part_ref);
+                    }
                     rustudio_core::assets::bump_mesh_generation();
-                    let builder = InstanceBuilder::new("MeshPart")
-                        .with_name(stem)
-                        .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
-                        .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
-                        .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                        .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
-                        .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
-                        .with_property(
-                            "CFrame",
-                            CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
-                        )
-                        .with_property("Anchored", true);
-                    let r = self.game.doc.insert(parent, builder);
                     self.explorer.expanded.insert(parent);
-                    self.select(vec![r]);
-                    self.info(format!("Imported OBJ mesh from {}", path.display()));
+                    if let Some(c) = container {
+                        self.explorer.expanded.insert(c);
+                        self.select(vec![c]);
+                    } else if !inserted.is_empty() {
+                        self.select(inserted.clone());
+                    }
+                    self.info(format!("Imported {} OBJ mesh(es) from {}", inserted.len(), path.display()));
                 }
                 Ok(_) => self.error(format!("OBJ file {} contains no triangles", path.display())),
                 Err(e) => self.error(format!("Could not import OBJ {}: {e}", path.display())),
@@ -1828,7 +1965,7 @@ impl Editor {
                 Ok(_) => self.error(format!("Mesh file {} contains no triangles", path.display())),
                 Err(e) => self.error(format!("Could not import mesh {}: {e}", path.display())),
             },
-            "fbx" => match rustudio_core::fbx::import(&bytes) {
+            "fbx" => match rustudio_core::fbx::import_with_base_dir(&bytes, path.parent()) {
                 Ok(nodes) => {
                     let mut min_all = Vec3::splat(f32::MAX);
                     let mut max_all = Vec3::splat(f32::MIN);
@@ -1871,9 +2008,37 @@ impl Editor {
                     let offset = placement_offset(min_all, max_all);
                     rustudio_core::assets::bump_mesh_generation();
                     let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem));
+                    let mut has_mesh_in_subtree = vec![false; nodes.len()];
+                    let mut has_bone_in_subtree = vec![false; nodes.len()];
+                    for i in (0..nodes.len()).rev() {
+                        if nodes[i].mesh.as_ref().is_some_and(|g| g.positions.len() >= 3) {
+                            has_mesh_in_subtree[i] = true;
+                        }
+                        if nodes[i].is_bone {
+                            has_bone_in_subtree[i] = true;
+                        }
+                        if let Some(p_idx) = nodes[i].parent {
+                            if p_idx < nodes.len() {
+                                if has_mesh_in_subtree[i] {
+                                    has_mesh_in_subtree[p_idx] = true;
+                                }
+                                if has_bone_in_subtree[i] {
+                                    has_bone_in_subtree[p_idx] = true;
+                                }
+                            }
+                        }
+                    }
                     let mut made: Vec<Option<Ref>> = Vec::with_capacity(nodes.len());
                     for (i, n) in nodes.iter().enumerate() {
-                        let p_ref = n.parent.and_then(|pi| made.get(pi).and_then(|o| *o)).unwrap_or(root_model);
+                        let mut p_ref = root_model;
+                        let mut cur_p = n.parent;
+                        while let Some(pi) = cur_p {
+                            if let Some(Some(r)) = made.get(pi) {
+                                p_ref = *r;
+                                break;
+                            }
+                            cur_p = nodes.get(pi).and_then(|pn| pn.parent);
+                        }
                         let r = match &n.mesh {
                             Some(g) if g.positions.len() >= 3 => {
                                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -1906,13 +2071,51 @@ impl Editor {
                                     )
                                     .with_property("Color", Color3::new(color[0], color[1], color[2]))
                                     .with_property("Anchored", import_anchored);
-                                if n.texture.is_some() {
-                                    b = b.with_property(
-                                        "TextureID",
-                                        Variant::ContentId(format!("rbxtemp://rustudio/import/fbx/{seq}/{i}.tex").into()),
-                                    );
+                                let mut color_tex_id: Option<String> = None;
+                                if let Some((_, tex_bytes)) = &n.texture {
+                                    let tid = register_tex_dedup("fbx", tex_bytes);
+                                    color_tex_id = Some(tid.clone());
+                                    b = b
+                                        .with_property("TextureID", Variant::ContentId(tid.clone().into()))
+                                        .with_property("TextureContent", Variant::Content(Content::from_uri(tid)));
                                 }
                                 let part_ref = self.game.doc.insert(p_ref, b);
+                                if import_pbr
+                                    && (n.normal_texture.is_some()
+                                        || n.roughness_texture.is_some()
+                                        || n.metalness_texture.is_some()
+                                        || n.emissive_texture.is_some())
+                                {
+                                    let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
+                                    if let Some(cid) = &color_tex_id {
+                                        sa = sa
+                                            .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
+                                            .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                                    }
+                                    if let Some((_, norm)) = &n.normal_texture {
+                                        let nid = register_tex_dedup("fbx_n", norm);
+                                        sa = sa
+                                            .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
+                                            .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
+                                    }
+                                    if let Some((_, rough)) = &n.roughness_texture {
+                                        let rid = register_tex_dedup("fbx_r", rough);
+                                        sa = sa
+                                            .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
+                                            .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)));
+                                    }
+                                    if let Some((_, metal)) = &n.metalness_texture {
+                                        let mid = register_tex_dedup("fbx_m", metal);
+                                        sa = sa
+                                            .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
+                                            .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
+                                    }
+                                    if let Some((_, em)) = &n.emissive_texture {
+                                        let eid = register_tex_dedup("fbx_e", em);
+                                        sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                                    }
+                                    let _ = self.game.doc.insert(part_ref, sa);
+                                }
                                 if let Some(skin) = &n.skin {
                                     let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
                                     for bone in &skin.bones {
@@ -1949,7 +2152,7 @@ impl Editor {
                                 }
                                 Some(part_ref)
                             }
-                            _ if n.is_bone => None,
+                            _ if n.is_bone || (!has_mesh_in_subtree[i] && has_bone_in_subtree[i]) => None,
                             _ => Some(self.game.doc.insert(p_ref, InstanceBuilder::new("Model").with_name(n.name.clone()))),
                         };
                         made.push(r);
@@ -2082,8 +2285,7 @@ impl Editor {
                         }
                         let mut color_tex_id: Option<String> = None;
                         if let Some(tex) = &m.texture {
-                            let tex_id = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.tex");
-                            rustudio_core::assets::register_generated(&tex_id, tex.clone());
+                            let tex_id = register_tex_dedup("gltf", tex);
                             color_tex_id = Some(tex_id.clone());
                             builder = builder
                                 .with_property("TextureID", Variant::ContentId(tex_id.clone().into()))
@@ -2157,32 +2359,63 @@ impl Editor {
                                 remaining = next_rem;
                             }
                         }
-                        if import_pbr && (m.normal_texture.is_some() || m.metallic_roughness_texture.is_some()) {
+                        let has_alpha_mode = !matches!(m.alpha_mode, crate::export_3d::GltfAlphaMode::Opaque);
+                        if import_pbr
+                            && (m.normal_texture.is_some()
+                                || m.metallic_roughness_texture.is_some()
+                                || m.emissive_texture.is_some()
+                                || (has_alpha_mode && color_tex_id.is_some()))
+                        {
                             let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
                             if let Some(cid) = &color_tex_id {
                                 sa = sa
                                     .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
                                     .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
                             }
+                            let alpha_mode_val = if has_alpha_mode { 1u32 } else { 0u32 };
+                            sa = sa.with_property("AlphaMode", Variant::Enum(rbx_types::Enum::from_u32(alpha_mode_val)));
+                            if let Some(c) = m.color { sa = sa.with_property("Color", Color3::new(c[0], c[1], c[2])); }
                             if let Some(norm) = &m.normal_texture {
-                                let nid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.normal");
-                                rustudio_core::assets::register_generated(&nid, norm.clone());
+                                let nid = register_tex_dedup("gltf_n", norm);
                                 sa = sa
                                     .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
                                     .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
                             }
                             if let Some(mr) = &m.metallic_roughness_texture {
-                                if let Some((rough_png, metal_png)) = crate::import_studio::split_gltf_metallic_roughness(mr) {
-                                    let rid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.rough");
-                                    let mid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.metal");
-                                    rustudio_core::assets::register_generated(&rid, rough_png);
-                                    rustudio_core::assets::register_generated(&mid, metal_png);
+                                let mr_key = (
+                                    *blake3::hash(mr).as_bytes(),
+                                    m.metallic_factor.to_bits(),
+                                    m.roughness_factor.to_bits(),
+                                );
+                                let split = split_mr_cache.entry(mr_key).or_insert_with(|| {
+                                    crate::import_studio::split_gltf_metallic_roughness_with_factors(
+                                        mr,
+                                        m.metallic_factor,
+                                        m.roughness_factor,
+                                    )
+                                    .map(|(rough_png, metal_png)| {
+                                        let rid = register_tex_dedup("gltf_r", &rough_png);
+                                        let mid = register_tex_dedup("gltf_m", &metal_png);
+                                        (rid, mid)
+                                    })
+                                });
+                                if let Some((rid, mid)) = split.clone() {
                                     sa = sa
                                         .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
                                         .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)))
                                         .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
                                         .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
                                 }
+                            }
+                            if let Some(em) = &m.emissive_texture {
+                                let eid = register_tex_dedup("gltf_e", em);
+                                sa = sa
+                                    .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)))
+                                    .with_property(
+                                        "EmissiveTint",
+                                        Color3::new(m.emissive_factor[0], m.emissive_factor[1], m.emissive_factor[2]),
+                                    )
+                                    .with_property("EmissiveStrength", m.emissive_strength.max(0.0));
                             }
                             let _ = self.game.doc.insert(part_ref, sa);
                         }
@@ -2252,6 +2485,7 @@ impl Editor {
         let mut open = true;
         let mut close_clicked = false;
         egui::Window::new("Config Files")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -2378,6 +2612,7 @@ impl Editor {
         let mut close_clicked = false;
         let mut do_restart = false;
         egui::Window::new("Beta Features")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -3617,6 +3852,7 @@ impl Editor {
         };
         let mut cancel = false;
         egui::Window::new(title)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -3636,22 +3872,71 @@ impl Editor {
         }
     }
 
+    pub(crate) fn studio_content_offline_modal_open(&self) -> bool {
+        use rustudio_core::studio_content::{self, DownloadUiStatus};
+        matches!(studio_content::download_ui_status(), DownloadUiStatus::OfflineError(_))
+            && !STUDIO_CONTENT_OFFLINE_DISMISSED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Single source of truth for whether any blocking modal, dialog, picker,
+    /// popover, or egui popup is currently open in the editor.
+    pub(crate) fn is_modal_open(&self, ctx: &egui::Context) -> bool {
+        self.ui.studio_settings.open
+            || self.ui.graphics_settings
+            || self.ui.about
+            || self.beta_features_open
+            || self.configs_window_open
+            || self.project_choice.is_some()
+            || self.project_export.is_some()
+            || self.project_settings.is_some()
+            || self.confirm_discard.is_some()
+            || self.autosave.pending_recovery.is_some()
+            || self.cloud.has_modal_open()
+            || self.asset_picker.open
+            || self.game.account.open
+            || self.account_destination.is_some()
+            || self.dialogs.busy()
+            || self.import_3d_settings.pending_path.is_some()
+            || self.game.starting_play_mode().is_some()
+            || self.mcp.panel_open
+            || !self.mcp.confirm.is_empty()
+            || self.file_sync.popover
+            || self.file_sync.never_confirm.is_some()
+            || crate::plugin_store::ui::any_modal_open(&self.plugin_store)
+            || self.plugin_bar.shortcuts.open
+            || crate::plugin_host::prompts::any_open()
+            || self.asset_manager.has_modal_open()
+            || self.toolbox.ask.is_some()
+            || self.toolbox.ui.filters_open
+            || self.toolbox.ui.hamburger
+            || self.ui.anim.has_modal_open()
+            || self.chars.open
+            || self.props.color_dialog.is_some()
+            || self.props.brick_popup.is_some()
+            || self.props.ribbon_brick.is_some()
+            || self.props.color_seq_dialog.is_some()
+            || self.props.number_seq_dialog.is_some()
+            || self.props.ref_picker.is_some()
+            || self.ui.insert_popup.is_some()
+            || egui::Popup::is_any_open(ctx)
+    }
+
     fn studio_content_offline_modal(&mut self, ctx: &egui::Context) {
         use rustudio_core::studio_content::{self, DownloadUiStatus};
-        static DISMISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let status = studio_content::download_ui_status();
         match status {
             DownloadUiStatus::Ready | DownloadUiStatus::Idle => {
-                DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                STUDIO_CONTENT_OFFLINE_DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             DownloadUiStatus::Downloading(_) => {}
             DownloadUiStatus::OfflineError(ref err) => {
-                if DISMISSED.load(std::sync::atomic::Ordering::Relaxed) {
+                if STUDIO_CONTENT_OFFLINE_DISMISSED.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 let mut retry = false;
                 let mut dismiss = false;
                 egui::Window::new("Roblox Studio Assets Unavailable")
+                    .order(egui::Order::Foreground)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -3671,11 +3956,11 @@ impl Editor {
                         });
                     });
                 if retry {
-                    DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    STUDIO_CONTENT_OFFLINE_DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
                     self.game.assets.retry_failed();
                     studio_content::retry_background_install();
                 } else if dismiss {
-                    DISMISSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    STUDIO_CONTENT_OFFLINE_DISMISSED.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -4337,7 +4622,7 @@ impl eframe::App for RustudioApp {
             return;
         }
         // eframe can run logic without a UI pass when the root is hidden.
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) && !self.ed.on_start_page() {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }
@@ -4451,7 +4736,7 @@ impl RustudioApp {
 
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {
         let active_audio = self.ed.game.play.is_none() && self.ed.game.edit_audio.has_active();
-        if self.ed.place_loading() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
+        if self.ed.place_loading() || self.ed.on_start_page() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
             return None;
         }
         let interval = if active_audio {
@@ -4484,13 +4769,16 @@ impl RustudioApp {
     }
 
     fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context) {
-        if !ed.place_loading() && ed.plugins.needs_idle_tick() {
+        if !ed.place_loading() && !ed.on_start_page() && ed.plugins.needs_idle_tick() {
             // When an interactive plugin widget like Roblox's AnimationClipEditor
             // is open, keep RunService.Heartbeat ticking smoothly at display refresh
             // rate so animation playback and timeline scrubbing never freeze or stutter.
             let anim_plugin_open = ed.plugin_ui.has_open_animation_widget();
             if anim_plugin_open {
-                ctx.request_repaint();
+                // Cap idle animation-plugin repaints to ~30 Hz (33 ms) so Mali-G52
+                // does not burn full 60 Hz frame budgets while idle; user input and
+                // DOM mutations still trigger immediate repaints.
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             } else {
                 ctx.request_repaint_after(PLUGIN_IDLE_INTERVAL);
             }
@@ -4513,6 +4801,193 @@ impl RustudioApp {
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
+        {
+            let ctx = ui.ctx().clone();
+            let place_name = if self.ed.start.visible {
+                None
+            } else if let Some(c) = self.ed.game.doc.cloud.as_ref() {
+                let n = if !c.name.trim().is_empty() {
+                    c.name.as_str()
+                } else {
+                    c.experience.as_str()
+                };
+                (!n.trim().is_empty()).then_some(n)
+            } else {
+                self.ed
+                    .game
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+            };
+            let mut started_auth = false;
+            let mut disconnected_msg = false;
+            if let Some(action) = crate::studio_settings::take_discord_ui_action() {
+                match action {
+                    crate::studio_settings::DiscordUiAction::Connect => {
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(true);
+                        rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                        self.prev_discord_rpc_enabled = true;
+                        self.discord_prompt_open = false;
+                        self.discord_rpc.begin_authorize();
+                        started_auth = true;
+                    }
+                    crate::studio_settings::DiscordUiAction::Disconnect => {
+                        self.discord_rpc.disconnect();
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(false);
+                        self.prev_discord_rpc_enabled = false;
+                        disconnected_msg = true;
+                    }
+                }
+            }
+            let rpc_enabled = rustudio_core::rustudio_settings::discord_rpc_enabled();
+            if rpc_enabled && !self.prev_discord_rpc_enabled {
+                let toks = rustudio_core::rustudio_settings::discord_tokens();
+                if toks.discord_access_token.is_empty() && toks.discord_refresh_token.is_empty() {
+                    self.discord_rpc.begin_authorize();
+                    started_auth = true;
+                }
+            }
+            self.prev_discord_rpc_enabled = rpc_enabled;
+            self.discord_rpc.tick(rpc_enabled, place_name);
+            if started_auth {
+                self.ed.info("Connecting to Discord...");
+            }
+            if disconnected_msg {
+                self.ed.info("Disconnected from Discord");
+            }
+            if let Some((is_err, msg)) = self.discord_rpc.take_notice() {
+                if is_err {
+                    self.ed.warn(msg);
+                    if self.discord_rpc.auth_failed_without_tokens() {
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(false);
+                        self.prev_discord_rpc_enabled = false;
+                    }
+                } else {
+                    self.ed.info(msg);
+                }
+            }
+            {
+                let toks = rustudio_core::rustudio_settings::discord_tokens();
+                let auth_st = self.discord_rpc.auth_state();
+                let busy = matches!(
+                    auth_st,
+                    crate::discord_rpc::AuthState::Authorizing
+                        | crate::discord_rpc::AuthState::ExchangingToken
+                        | crate::discord_rpc::AuthState::RefreshingToken
+                        | crate::discord_rpc::AuthState::UpdatingToken
+                        | crate::discord_rpc::AuthState::Connecting
+                );
+                let is_error = matches!(auth_st, crate::discord_rpc::AuthState::Error(_));
+                let has_tokens = !toks.discord_access_token.is_empty()
+                    || !toks.discord_refresh_token.is_empty();
+                let username = self
+                    .discord_rpc
+                    .connected_username()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if !toks.discord_username.is_empty() {
+                            Some(toks.discord_username.clone())
+                        } else {
+                            None
+                        }
+                    });
+                crate::studio_settings::set_discord_ui_state(
+                    crate::studio_settings::DiscordUiState {
+                        status: self.discord_rpc.status_label(),
+                        connected: self.discord_rpc.is_connected(),
+                        busy,
+                        has_tokens,
+                        username,
+                        is_error,
+                    },
+                );
+            }
+            if matches!(
+                self.discord_rpc.auth_state(),
+                crate::discord_rpc::AuthState::Authorizing
+                    | crate::discord_rpc::AuthState::ExchangingToken
+                    | crate::discord_rpc::AuthState::RefreshingToken
+                    | crate::discord_rpc::AuthState::UpdatingToken
+                    | crate::discord_rpc::AuthState::Connecting
+            ) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            #[cfg(target_os = "android")]
+            let ready_for_discord_prompt = !self.bootstrapper.is_active()
+                && self.ed.game.frame_no >= 12
+                && !self.ed.place_loading();
+            #[cfg(not(target_os = "android"))]
+            let ready_for_discord_prompt =
+                self.ed.game.frame_no >= 12 && !self.ed.place_loading();
+            if self.discord_prompt_open && ready_for_discord_prompt && !self.ed.harness.run.no_ui {
+                let mut connect = false;
+                let mut skip = false;
+                egui::Modal::new(egui::Id::new("discord_connect_first_run"))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::PANEL_DARK)
+                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .corner_radius(10.0)
+                            .inner_margin(20.0),
+                    )
+                    .show(&ctx, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(
+                            egui::RichText::new("Connect Discord Rich Presence?")
+                                .size(16.0)
+                                .strong()
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Show your friends what you're building in RustudioAndroid on your Discord profile (e.g. \"Editing Baseplate\"). You can change this anytime in Studio Settings → Interface.",
+                            )
+                            .size(12.5)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Connect Discord")
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(88, 101, 242))
+                                        .min_size(egui::vec2(132.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    connect = true;
+                                }
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(egui::Button::new("Not Now").min_size(egui::vec2(84.0, 30.0)))
+                                    .clicked()
+                                {
+                                    skip = true;
+                                }
+                            });
+                        });
+                    });
+                if connect {
+                    rustudio_core::rustudio_settings::set_discord_rpc_enabled(true);
+                    rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                    self.prev_discord_rpc_enabled = true;
+                    self.discord_prompt_open = false;
+                    self.discord_rpc.begin_authorize();
+                    self.ed.info("Connecting to Discord...");
+                } else if skip {
+                    rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                    self.discord_prompt_open = false;
+                }
+            }
+        }
         let ctx = ui.ctx().clone();
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         // The panels end above the soft keyboard while a field is typed in
@@ -4705,7 +5180,7 @@ impl RustudioApp {
         self.watchdog.stage("Play tick", "plugins");
         if !self.play_fills_screen() {
             let ed = &mut self.ed;
-            if ctx.input(|i| i.viewport().visible() != Some(false)) {
+            if ctx.input(|i| i.viewport().visible() != Some(false)) && !ed.on_start_page() {
                 if !std::mem::take(&mut self.plugins_ticked_between_frames) || ed.plugin_ui.has_queued_input() {
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
@@ -4743,6 +5218,7 @@ impl RustudioApp {
             let mut open = true;
             let mut close_clicked = false;
             egui::Window::new("Open project")
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -4859,6 +5335,7 @@ impl RustudioApp {
         }
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(ed.ui.zoom);
+            ctx.request_repaint();
         }
         #[cfg(target_os = "android")]
         if self.bootstrapper.is_active() {
@@ -4962,7 +5439,7 @@ impl RustudioApp {
                 .memory(|m| m.focused())
                 .is_some_and(|fid| self.ribbon_focused_id == Some(fid));
             let screen = ctx.viewport_rect();
-            screen.width() > screen.height() && self.keyboard.height(&ctx) > 0.0 && !focused_in_ribbon
+            screen.width() > screen.height() && self.keyboard.is_docked(&ctx) && !focused_in_ribbon
         };
         #[cfg(not(target_os = "android"))]
         let hide_ribbon_for_kb = false;
@@ -5004,9 +5481,19 @@ impl RustudioApp {
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
+                    let pointer_in_ribbon = ctx.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .or_else(|| i.pointer.press_origin())
+                            .is_some_and(|p| tb_rect.contains(p))
+                    });
                     self.ribbon_focused_id = ctx.memory(|m| m.focused()).filter(|fid| {
-                        ctx.read_response(*fid)
-                            .is_some_and(|r| tb_rect.intersects(r.rect))
+                        match ctx.read_response(*fid) {
+                            Some(r) => tb_rect.intersects(r.rect),
+                            // Preserve focus across DragValue's 1-frame Button -> TextEdit
+                            // handoff when the newly focused TextEdit has not rendered yet.
+                            None => pointer_in_ribbon || self.ribbon_focused_id == Some(*fid),
+                        }
                     });
                 }
                 #[cfg(not(target_os = "android"))]
@@ -5153,25 +5640,7 @@ impl RustudioApp {
         } else {
             self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect()
         };
-        let dock_modal_open = self.ed.ui.studio_settings.open
-            || self.ed.ui.graphics_settings
-            || self.ed.ui.about
-            || self.ed.beta_features_open
-            || self.ed.configs_window_open
-            || self.ed.project_choice.is_some()
-            || self.ed.confirm_discard.is_some()
-            || self.ed.autosave.pending_recovery.is_some()
-            || self.ed.cloud.published_banner.is_some()
-            || self.ed.asset_picker.open
-            || self.ed.game.account.open
-            || self.ed.props.color_dialog.is_some()
-            || self.ed.props.brick_popup.is_some()
-            || self.ed.props.ribbon_brick.is_some()
-            || self.ed.props.color_seq_dialog.is_some()
-            || self.ed.props.number_seq_dialog.is_some()
-            || self.ed.props.ref_picker.is_some()
-            || self.ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let dock_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), dock_modal_open));
         rustudio_engine::touch_input::set_modal_open(dock_modal_open);
         let mut dock_rect = egui::Rect::NOTHING;
@@ -5233,25 +5702,7 @@ impl RustudioApp {
                 crate::panels::place(&mut self.dock, tab, &homes);
             }
         }
-        let modal_open = self.ed.ui.studio_settings.open
-            || self.ed.ui.graphics_settings
-            || self.ed.ui.about
-            || self.ed.beta_features_open
-            || self.ed.configs_window_open
-            || self.ed.project_choice.is_some()
-            || self.ed.confirm_discard.is_some()
-            || self.ed.autosave.pending_recovery.is_some()
-            || self.ed.cloud.published_banner.is_some()
-            || self.ed.asset_picker.open
-            || self.ed.game.account.open
-            || self.ed.props.color_dialog.is_some()
-            || self.ed.props.brick_popup.is_some()
-            || self.ed.props.ribbon_brick.is_some()
-            || self.ed.props.color_seq_dialog.is_some()
-            || self.ed.props.number_seq_dialog.is_some()
-            || self.ed.props.ref_picker.is_some()
-            || self.ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
         let mobile_actions = {
@@ -5500,25 +5951,8 @@ impl RustudioApp {
         ed.import_3d_settings_modal(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
-        let end_modal_open = ed.ui.studio_settings.open
-            || ed.ui.graphics_settings
-            || ed.ui.about
-            || ed.beta_features_open
-            || ed.configs_window_open
-            || ed.project_choice.is_some()
-            || ed.confirm_discard.is_some()
-            || ed.autosave.pending_recovery.is_some()
-            || ed.cloud.published_banner.is_some()
-            || ed.asset_picker.open
-            || ed.game.account.open
-            || ed.props.color_dialog.is_some()
-            || ed.props.brick_popup.is_some()
-            || ed.props.ribbon_brick.is_some()
-            || ed.props.color_seq_dialog.is_some()
-            || ed.props.number_seq_dialog.is_some()
-            || ed.props.ref_picker.is_some()
-            || ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let _ = ed;
+        let end_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
         rustudio_engine::touch_input::set_modal_open(end_modal_open);
         #[cfg(target_os = "android")]
@@ -5563,7 +5997,35 @@ impl RustudioApp {
     }
 }
 
+static STUDIO_CONTENT_OFFLINE_DISMISSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl RustudioApp {
+    fn discord_prompt_visible(&self) -> bool {
+        #[cfg(target_os = "android")]
+        let ready = !self.bootstrapper.is_active()
+            && self.ed.game.frame_no >= 12
+            && !self.ed.place_loading();
+        #[cfg(not(target_os = "android"))]
+        let ready = self.ed.game.frame_no >= 12 && !self.ed.place_loading();
+        self.discord_prompt_open && ready && !self.ed.harness.run.no_ui
+    }
+
+    fn studio_content_offline_visible(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if self.bootstrapper.continued_offline() {
+            return false;
+        }
+        self.ed.studio_content_offline_modal_open()
+    }
+
+    fn is_modal_open(&self, ctx: &egui::Context) -> bool {
+        self.ed.is_modal_open(ctx)
+            || self.crash_dialog.is_open()
+            || self.discord_prompt_visible()
+            || self.studio_content_offline_visible()
+    }
+
     /// The end of every frame, the editor's and the no-UI mode's: the
     /// harness (shots, input, --luau), control, --bench, and repaints.
     fn finish_frame(&mut self, ctx: &egui::Context, frame_start: Instant, dt: f32) {
@@ -5670,6 +6132,7 @@ impl RustudioApp {
         // chrome: `frame` sets it back every frame).
         if (ctx.zoom_factor() - 1.0).abs() > 1e-3 {
             ctx.set_zoom_factor(1.0);
+            ctx.request_repaint();
         }
         self.watchdog.stage("scene synchronization", "3D view");
         // (Shift+F5 stops, and the game's keys)

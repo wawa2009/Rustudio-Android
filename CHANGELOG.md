@@ -1,30 +1,32 @@
 # Changelog
 
-## v1.0.9-r2 (2026-11-30)
+## v1.0.9-r2 (2026-12-01)
 
-A major stability, input, Animation Editor, and display-ergonomics update over `v1.0.9r1`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842767`) for seamless in-place upgrades.
+A major stability, 3D import, memory, UI editor, input, and Roblox Studio parity update over `v1.0.9r1`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842767`) for seamless in-place upgrades.
 
 ### Highlights & Fixes
-- **Resilient Asset Downloader (`setup.rbxcdn.com`)**:
-  - Removed the 120-second global timeout that aborted large packages (such as `BuiltInPlugins.zip`, Package 13/14) on mobile networks.
-  - Added streaming `.part-{pkg}` downloads with HTTP `Range` resume (`206`/`416`/`200`), file-backed ZIP unpacking (eliminating full-ZIP heap buffering), 6-attempt exponential-backoff retries with fresh sockets, and `.studio-partial/.version` pinning so completed packages 1–13/14 are preserved across retries.
-- **Roblox Cloud / XML Place Loader (`StartElement(Y)`)**:
-  - Replaced `normalize_cframe_xml` with an XML-aware `normalize_roblox_xml` pass normalizing 14 composite Roblox XML types (`CoordinateFrame`, `CFrame`, `OptionalCoordinateFrame`, `Vector3`, `Vector3int16`, `Vector2`, `Vector2int16`, `UDim`, `UDim2`, `Rect2D`, `Ray`, `Color3`, `PhysicalProperties`, `Font`) into canonical child order while preserving `<![CDATA[...]]>`, scripts, and comments untouched.
-- **Android Soft Keyboard (IME) Auto-Dismiss Fix**:
-  - Fixed the `RustudioActivity.setNativeImeOpen` focus race against `captureView`, eliminated the API 30+ push-vs-poll inset race, added `OPEN_GRACE` (1500 ms), `UNFOCUS_DEBOUNCE` (500 ms), and `RESIZE_GRACE` (350 ms) guards so tapping toolbar/inspector/dialog text inputs keeps the Android keyboard stably open.
-- **Color Picker & Modal Touch Isolation**:
-  - Unified `rustudio_modal_open` across all pickers and popups (`ColorDialog`, `BrickPopup`, `ColorSequenceDialog`, `NumberSequenceDialog`, `RefPicker`, `InsertPopup`), upgraded backdrops to `Sense::click_and_drag()`, registered draggable picker surfaces in `direct_drag`, and gated 3D viewport gestures/picking on `press_origin()` + `!modal_open`.
-- **Viewport Overlay Controls (10-Second Hold-to-Hide & Touch-Origin Filtering)**:
-  - Enforced strict `DOWN`-origin filtering on `EditorJoystick` and `ViewSelector` so viewport drags sweeping across controls are completely ignored.
-  - Added a reliable 10-second stationary hold-to-hide gesture with a circular progress indicator, persisted visibility in Studio Settings, and 1-tap re-enable in the `View` menu.
-- **Animation Editor & Rig Interaction**:
-  - Added `AnimationController`, `Animator`, and `Bone` rig detection with priority root resolution and rigid `Weld` filtering.
-  - Upgraded 3D viewport rig posing to joint-space gizmos (`Part0.CFrame * C0`) with real-time FK propagation, atomic undo steps, blocked surface-drag detachment, and 3D joint pivot/skeleton overlays.
-  - Fixed `Constant` easing + added `CubicV2`, added draggable timeline keyframe retiming, cached Euler slider drag angles to prevent gimbal flips, removed the `1.0s` minimum clip duration floor, and guarded `PublishStatus` against non-Animation uploads.
-- **Virtual Mouse Pointer Mode (Unified KBM Pipeline)**:
-  - Added a KBM-unified Virtual Mouse Mode with an on-screen pointer, draggable padded touchpad widget (1-finger move, tap LMB, 2-finger scroll, LMB/Drag-Lock/RMB/MMB buttons, quick collapse pill, auto-hide on IME or physical mouse), and full Studio Settings persistence without interfering with direct touch or hardware KBM.
-- **Android Display Camera Cutout Support**:
-  - Added persistent `Display Cutout` mode in Studio Settings (`Extend & pad UI (Recommended)`, `Avoid cutout (letterbox)`, `Full bleed (ignore cutout)`) backed by Android `WindowInsets` / `DisplayCutout` APIs and instant safe-area inset propagation across landscape rotations.
+- **2D UI Viewport Editor Parity & Realistic Device Emulator**:
+  - Removed the permanent vertical black line from the edit viewport and replaced it with an opt-in **Device Simulator** (accessible from the top toolbar and `Test > Device Simulator`).
+  - Added realistic vector device frames and cutouts in both Portrait and Landscape orientations for **iPhone 15** (Dynamic Island), **Pixel 7** (punch-hole camera), **iPad Pro**, and **Desktop 1080p** (monitor bezel + stand).
+  - Upgraded the 2D UI Editor with oriented bounding boxes, 8 rotated handles, lollipop and corner-outside rotation, multi-select group drag, cross-input rotated `AnchorPoint` drag, smart move/resize alignment snap guides, and live `{Scale, Offset}` / rotation / anchor HUD readouts.
+- **Complete 3D Model & Studio Asset Importer**:
+  - **glTF / GLB**: Fixed Draco primitive decoding with external attribute fallback, normalized integer scaling, per-primitive error resilience, active-scene traversal, `EXT_mesh_gpu_instancing`, `KHR_texture_transform`, `AlphaMode`, emissive/metallic/roughness PBR maps, `blake3` texture deduplication, and 1-channel `GrayImage` MR splits.
+  - **FBX**: Separated local vs. geometric transforms, added negative-determinant winding flips, `UpAxis` orientation, `"OP"` PBR map routing, `LayeredTexture` resolution, multi-material splitting, and full skinned Bone rig import (v4 meshes).
+  - **OBJ / ZIP / Image / Audio**: Added multi-group OBJ+MTL scene parsing, `.zip` 3D archive extraction, WebP/BMP/TGA texture decoding, magic-byte image normalization, and audio validation.
+- **RAM Leak Audit & Playtest Performance**:
+  - Fixed retained memory across place switches and Playtest cycles by clearing `GENERATED`, `CONTENT_STATUS`, `PUBLIC_PREFETCH_STATES`, `MeshCache`, `MeshBvh`, `UNION_OFFSET_CACHE`, terrain, sky buffers, and stale pinned textures, plus cleaning Luau `Runtime::drop` thread-locals, `stop_play()` state, and Android JNI local refs/streams.
+  - Reused per-frame Playtest scratch buffers, patched restyled parts in-place in `Scene::apply()`, and skipped redundant second `physics.sync` passes.
+- **100% Hardened Roblox XML (`.rbxlx` / `.rbxmx`) Loader**:
+  - Audited all 28 `rbx_xml 3.0.1` deserializers and hardened `normalize_roblox_xml` to fix `StartElement(Friction)` / `PhysicalProperties` failures, `Content`/`ContentId`, `Font`, `OptionalCoordinateFrame`, all composite/bitflag/sequence/scalar edge cases, unpadded base64, malformed entities, control characters, and strict document structure.
+- **Team Create Sync Fixes & Failure Dialog**:
+  - Fixed Team Create cold-start stalls, skipped non-replicated twins (`ScreenGui.IgnoreGuiInset`, `Lighting.ClockTime`, `MaterialService.Use2022Materials`), deduplicated benign notices, and added an interactive **Sync Warning** modal (**Continue Anyway** / **Retry** / **Cancel**) with a clickable status bar badge.
+- **Toolbox Group Inventory Fix**:
+  - Fixed HTTP 404 (*"This asset doesn't exist or was removed."*) on Group Inventory categories (`Group Audio`, `Group Models`, etc.) by routing through `/toolbox-service/v1/creations/group/{g}/{type}`.
+- **Modal & Floating Window Touch Isolation**:
+  - Unified `is_modal_open` across 25+ previously unguarded modals, moved blocking modal windows onto `Order::Foreground` with `Sense::click_and_drag()` backdrops, and unified viewport overlay/multi-touch/Playtest hit-testing so touches on pickers or floating windows never bleed through to the 3D viewport.
+- **Discord Social SDK, Subplace Tabs & Mobile Controls**:
+  - Integrated Discord Social SDK OAuth2 PKCE login (`GetCurrentUserV2` username/Account card + Rich Presence) under GPL-3.0-or-later with Discord SDK exception.
+  - Added lightweight auto-saving Subplace Tabs, Asset Manager subplace create/edit/dedup, Godot-style mobile Rotate gizmo, Animation Editor joint-space gizmos & live FK, Virtual Mouse Mode, Android Display Camera Cutout support, resilient `.part`/HTTP `Range` asset downloader, IME auto-dismiss fixes, 10-second hold-to-hide viewport controls, Start Page dirty-check fixes, and a 1.5% rare launch splash logo easter egg.
 
 ## v1.0.9r1 (2026-11-29)
 

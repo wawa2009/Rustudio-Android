@@ -527,48 +527,91 @@ fn parse_gltf_animation(
 // ---------------------------------------------------------------------------
 
 /// Splits a glTF `metallicRoughnessTexture` (G = roughness, B = metalness) into
-/// separate grayscale PNG buffers for Roblox `SurfaceAppearance.RoughnessMap`
+/// separate 1-channel grayscale PNG buffers for Roblox `SurfaceAppearance.RoughnessMap`
 /// and `SurfaceAppearance.MetalnessMap`.
 pub fn split_gltf_metallic_roughness(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    split_gltf_metallic_roughness_with_factors(bytes, 1.0, 1.0)
+}
+
+/// Splits a glTF `metallicRoughnessTexture` (G = roughness, B = metalness) into
+/// separate 1-channel `GrayImage` PNG buffers, scaling by `metallic_factor` and
+/// `roughness_factor` per the glTF 2.0 PBR specification.
+pub fn split_gltf_metallic_roughness_with_factors(
+    bytes: &[u8],
+    metallic_factor: f32,
+    roughness_factor: f32,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    let mut rough = image::RgbaImage::new(w, h);
-    let mut metal = image::RgbaImage::new(w, h);
+    let mf = if metallic_factor.is_finite() {
+        metallic_factor.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let rf = if roughness_factor.is_finite() {
+        roughness_factor.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut rough = image::GrayImage::new(w, h);
+    let mut metal = image::GrayImage::new(w, h);
     for (x, y, px) in img.enumerate_pixels() {
-        let g = px[1];
-        let b = px[2];
-        rough.put_pixel(x, y, image::Rgba([g, g, g, 255]));
-        metal.put_pixel(x, y, image::Rgba([b, b, b, 255]));
+        let g = ((px[1] as f32) * rf).round().clamp(0.0, 255.0) as u8;
+        let b = ((px[2] as f32) * mf).round().clamp(0.0, 255.0) as u8;
+        rough.put_pixel(x, y, image::Luma([g]));
+        metal.put_pixel(x, y, image::Luma([b]));
     }
     let mut rough_png = Vec::new();
     let mut metal_png = Vec::new();
-    image::DynamicImage::ImageRgba8(rough)
+    image::DynamicImage::ImageLuma8(rough)
         .write_to(&mut std::io::Cursor::new(&mut rough_png), image::ImageFormat::Png)
         .ok()?;
-    image::DynamicImage::ImageRgba8(metal)
+    image::DynamicImage::ImageLuma8(metal)
         .write_to(&mut std::io::Cursor::new(&mut metal_png), image::ImageFormat::Png)
         .ok()?;
     Some((rough_png, metal_png))
 }
 
 /// Ensures image bytes (including WebP / BMP / TGA) are stored as PNG if needed
-/// so Roblox's texture pipeline decodes every format reliably.
+/// so Roblox's texture pipeline decodes every format reliably. Inspects actual
+/// PNG/JPEG magic bytes rather than trusting the file extension.
 pub fn normalize_image_bytes(path: &Path, bytes: Vec<u8>) -> Result<((u32, u32), Vec<u8>), String> {
     let img = image::load_from_memory(&bytes)
         .map_err(|e| format!("Could not decode image {}: {e}", path.display()))?;
     let dims = (img.width(), img.height());
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    if is_png || is_jpeg {
         return Ok((dims, bytes));
     }
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("PNG conversion failed: {e}"))?;
     Ok((dims, png))
+}
+
+/// Validates that `bytes` has a supported audio container header (WAV/OGG/FLAC/MP3)
+/// and can be decoded by `rodio`.
+pub fn validate_audio_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Audio file is empty".into());
+    }
+    let known_header = (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE")
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0);
+    let dec = rodio::Decoder::builder()
+        .with_data(std::io::Cursor::new(bytes.to_vec()))
+        .with_byte_len(bytes.len() as u64)
+        .build();
+    match dec {
+        Ok(_) => Ok(()),
+        Err(e) if !known_header => Err(format!(
+            "Unrecognised or unsupported audio format (expected MP3, OGG, WAV, or FLAC): {e}"
+        )),
+        Err(e) => Err(format!("Could not decode audio data: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -889,8 +932,8 @@ impl Editor {
                 return;
             }
         };
-        if bytes.is_empty() {
-            self.error(format!("Audio file {} is empty", path.display()));
+        if let Err(e) = validate_audio_bytes(&bytes) {
+            self.error(format!("Invalid audio file {}: {e}", path.display()));
             return;
         }
         let seq = next_seq();
@@ -1067,5 +1110,67 @@ mod tests {
         assert_eq!(remap_bone_name("DEF-thigh.L", RigKind::R15), Some("LeftUpperLeg"));
         assert_eq!(remap_bone_name("upper_arm.R", RigKind::R6), Some("Right Arm"));
         assert_eq!(remap_bone_name("mixamorig:Hips", RigKind::R6), Some("Torso"));
+    }
+
+    #[test]
+    fn normalize_image_bytes_checks_magic_not_extension() {
+        let mut img = image::RgbaImage::new(2, 2);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([10, 20, 30, 255]);
+        }
+        let mut webp = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut webp), image::ImageFormat::WebP)
+            .unwrap();
+        // WebP bytes misnamed as .png must be converted to real PNG.
+        let ((w, h), out) = normalize_image_bytes(Path::new("fake.png"), webp).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert!(out.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Real PNG bytes with an unknown extension pass through untouched.
+        let (_, passthrough) = normalize_image_bytes(Path::new("blob.bin"), out.clone()).unwrap();
+        assert_eq!(passthrough, out);
+    }
+
+    #[test]
+    fn split_metallic_roughness_emits_luma8_with_factors() {
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([0, 200, 100, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 100, 200, 255]));
+        let mut mr_png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut mr_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let (rough_png, metal_png) =
+            split_gltf_metallic_roughness_with_factors(&mr_png, 0.5, 0.25).unwrap();
+        let rough = image::load_from_memory(&rough_png).unwrap();
+        let metal = image::load_from_memory(&metal_png).unwrap();
+        assert_eq!(rough.color(), image::ColorType::L8);
+        assert_eq!(metal.color(), image::ColorType::L8);
+        assert_eq!(rough.to_luma8().get_pixel(0, 0)[0], 50);
+        assert_eq!(metal.to_luma8().get_pixel(1, 0)[0], 100);
+    }
+
+    #[test]
+    fn validate_audio_bytes_rejects_garbage_and_accepts_wav() {
+        assert!(validate_audio_bytes(b"").is_err());
+        assert!(validate_audio_bytes(b"not valid audio data at all").is_err());
+        // Minimal 1-channel 16-bit PCM WAV with 4 samples.
+        let mut wav = Vec::new();
+        let data_len = 8u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&88200u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 8]);
+        assert!(validate_audio_bytes(&wav).is_ok());
     }
 }

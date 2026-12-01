@@ -212,13 +212,22 @@ fn ray_tri(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3)> {
 }
 
 static CACHE: Mutex<Option<HashMap<String, Option<Arc<MeshBvh>>>>> = Mutex::new(None);
+static UNION_OFFSET_CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
 
-/// Clears the process-wide mesh BVH cache to reclaim memory.
+/// Clears the process-wide mesh BVH and union offset caches to reclaim memory.
 pub fn clear_cache() {
-    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = g.as_mut() {
-        m.clear();
-        m.shrink_to_fit();
+    {
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.as_mut() {
+            m.clear();
+            m.shrink_to_fit();
+        }
+    }
+    if let Ok(mut g) = UNION_OFFSET_CACHE.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+            m.shrink_to_fit();
+        }
     }
 }
 
@@ -303,8 +312,7 @@ pub fn union_offset(id: &str) -> Vec3 {
     if !id.starts_with("rbxtemp://rustudio/union/") && !id.starts_with("rbxtemp://rustudio/geometry/") {
         return Vec3::ZERO;
     }
-    static CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
-    if let Some(v) = CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
+    if let Some(v) = UNION_OFFSET_CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
         return v;
     }
     let Some(bytes) = crate::assets::generated(id) else { return Vec3::ZERO };
@@ -319,7 +327,7 @@ pub fn union_offset(id: &str) -> Vec3 {
         }
         None => Vec3::ZERO,
     };
-    if let Ok(mut g) = CACHE.lock() {
+    if let Ok(mut g) = UNION_OFFSET_CACHE.lock() {
         g.get_or_insert_with(HashMap::new).insert(id.to_string(), v);
     }
     v

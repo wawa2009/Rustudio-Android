@@ -8494,6 +8494,8 @@ impl Renderer {
         }
         self.clear_layered_items();
         self.clear_items();
+        self.clear_terrain();
+        self.sky_base_raw = None;
         self.textures.truncate(1);
         self.meshes.truncate(BUILTIN_MESHES);
         self.pool.slabs.clear();

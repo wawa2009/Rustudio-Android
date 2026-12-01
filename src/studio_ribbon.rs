@@ -134,7 +134,28 @@ impl Editor {
             if mode.is_some() && resp.clicked() {
                 self.stop_play();
             }
-            top_icon(ui, "device-mobile", theme::TEXT, false).on_hover_text("Device Simulator: not in rustudio yet");
+            let dev_emul = rustudio_engine::gui::Gui::device_emulator_enabled();
+            let dev_enabled = mode.is_none();
+            let dev_color = if dev_emul && dev_enabled { theme::ACCENT } else { theme::TEXT };
+            let dev_resp = top_icon(ui, "device-mobile", dev_color, dev_enabled).on_hover_text(
+                if dev_emul {
+                    "Device Emulator: On (click to disable)"
+                } else {
+                    "Device Emulator: Preview mobile & desktop screen sizes"
+                },
+            );
+            if dev_emul && dev_enabled {
+                ui.painter().rect_stroke(
+                    dev_resp.rect,
+                    3.0,
+                    egui::Stroke::new(1.5, theme::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            self.ui_rects.insert("test.device_simulator", dev_resp.rect);
+            if dev_enabled && dev_resp.clicked() {
+                rustudio_engine::gui::Gui::toggle_device_emulator();
+            }
 
             // The tabs, centred like Studio's.
             let tab_w = if full.width() < 1150.0 { 60.0 } else { 80.0 };

@@ -629,3 +629,7 @@ fn slot_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
         }
     }
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    SLOTS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+}

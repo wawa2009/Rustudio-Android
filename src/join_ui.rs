@@ -27,6 +27,7 @@ pub struct JoinProgress {
     stage_started: Instant,
     done: Vec<(JoinStage, Duration)>,
     waiting: Option<(u32, String)>,
+    last_waiting_msg: Option<String>,
     pub instances: usize,
     batches: usize,
     last_data: Option<Instant>,
@@ -48,6 +49,7 @@ impl JoinProgress {
             stage_started: now,
             done: Vec::new(),
             waiting: None,
+            last_waiting_msg: None,
             instances: 0,
             batches: 0,
             last_data: None,
@@ -80,11 +82,18 @@ impl JoinProgress {
         self.stage = Some(s);
         self.stage_started = Instant::now();
         self.waiting = None;
+        self.last_waiting_msg = None;
     }
 
     pub fn waiting(&mut self, attempt: u32, message: String) {
+        // Only treat a waiting poll as fresh progress when Roblox's status text
+        // actually changes; identical repeated "Waiting for Roblox to start the
+        // server" polls must not suppress the 20 s stall warning.
+        if self.last_waiting_msg.as_deref() != Some(message.as_str()) {
+            self.last_waiting_msg = Some(message.clone());
+            self.last_data = Some(Instant::now());
+        }
         self.waiting = Some((attempt, message));
-        self.last_data = Some(Instant::now());
     }
 
     pub fn data(&mut self, instances: usize) {
@@ -177,7 +186,13 @@ impl Editor {
     pub fn join_modal(&mut self, ctx: &egui::Context) {
         let Some(j) = &self.cloud.join else { return };
         let icon = self.cloud.icon(j.universe);
+        let place_id = j.place;
+        let show_local_copy = j.joining()
+            && (j.error.is_some()
+                || (j.stage == Some(JoinStage::Matchmaking)
+                    && j.stage_started.elapsed() >= Duration::from_secs(15)));
         let mut cancel = false;
+        let mut open_local_copy = false;
         egui::Modal::new(egui::Id::new("join_modal"))
             .frame(
                 egui::Frame::new()
@@ -291,11 +306,24 @@ impl Editor {
                         if ui.add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0))).clicked() {
                             cancel = true;
                         }
+                        if show_local_copy {
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new("Open Local Copy").min_size(egui::vec2(118.0, 26.0)))
+                                .on_hover_text("Download and open a local copy without waiting for Team Create")
+                                .clicked()
+                            {
+                                open_local_copy = true;
+                            }
+                        }
                     });
                 });
             });
         ctx.request_repaint_after(Duration::from_millis(100));
-        if cancel {
+        if open_local_copy {
+            self.cancel_join();
+            self.open_cloud(place_id, None, true);
+        } else if cancel {
             self.cancel_join();
         }
     }

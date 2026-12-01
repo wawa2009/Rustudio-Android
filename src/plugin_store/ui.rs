@@ -85,6 +85,20 @@ impl ManageUi {
     }
 }
 
+/// Whether any Plugin Management, details, confirmation, import, publish,
+/// or permission prompt modal is currently open.
+pub fn any_modal_open(m: &PluginManager) -> bool {
+    m.ui.open
+        || m.ui.details.is_some()
+        || m.ui.confirm_remove.is_some()
+        || m.ui.import_open
+        || m.ui.publish.is_some()
+        || permissions::global()
+            .lock()
+            .map(|g| !g.prompts.is_empty())
+            .unwrap_or(false)
+}
+
 /// Draws Manage Plugins (when open), the permission prompts and the
 /// publish dialog.
 pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedClient>) {
@@ -101,6 +115,7 @@ pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedCli
     // Studio's window is titled "Plugin Management" (602x554, floating).
     egui::Window::new("Plugin Management")
         .id(egui::Id::new("manage_plugins"))
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .default_size([602.0, 554.0])
         .min_width(480.0)
@@ -450,7 +465,7 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
     };
     let desc = m.store.meta.plugin_metadata.iter().find(|x| Some(x.plugin_asset_id) == p.asset_id).map(|x| x.description.clone()).unwrap_or_default();
     let mut open = true;
-    egui::Window::new(format!("{} - Details", p.name)).open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
+    egui::Window::new(format!("{} - Details", p.name)).order(egui::Order::Foreground).open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
         egui::Grid::new("plugin-details").num_columns(2).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(RichText::new(k).color(theme::TEXT_DIM));
@@ -498,7 +513,7 @@ fn remove_confirm(ctx: &egui::Context, m: &mut PluginManager) {
     } else {
         "Your Roblox account keeps it; install it again from Find Plugins.".to_string()
     };
-    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    egui::Window::new(title).order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.label(format!("{verb} {}?", p.name));
         ui.label(RichText::new(hint).small().color(theme::TEXT_DIM));
         ui.horizontal(|ui| {
@@ -518,7 +533,7 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Import Plugins from Studio").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+    egui::Window::new("Import Plugins from Studio").order(egui::Order::Foreground).open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
         ui.label("Copies the local and installed plugins (and their settings) of a Roblox Studio install into rustudio. Studio's files are only read.");
         ui.separator();
         let found = super::import::detect();
@@ -569,7 +584,7 @@ fn prompts(ctx: &egui::Context) {
         Ask::Http(d) => format!("\"{}\" is requesting permission to make HTTP requests to {d}.", p.plugin_name),
         Ask::ScriptInjection => format!("\"{}\" is requesting permission to inject scripts (create or change scripts).", p.plugin_name),
     };
-    egui::Window::new("Plugin Permission").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    egui::Window::new("Plugin Permission").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.label(text);
         ui.label(RichText::new("You can change this later in Plugins > Manage Plugins.").small().color(theme::TEXT_DIM));
         ui.horizontal(|ui| {
@@ -591,7 +606,7 @@ fn publish_dialog(ctx: &egui::Context, m: &mut PluginManager, client: Option<Sha
     let Some(d) = m.ui.publish.as_mut() else { return };
     let mut close = false;
     let mut send = None;
-    egui::Window::new("Publish as Plugin").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    egui::Window::new("Publish as Plugin").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         egui::Grid::new("publish-plugin").num_columns(2).show(ui, |ui| {
             ui.label("Name");
             ui.text_edit_singleline(&mut d.name);

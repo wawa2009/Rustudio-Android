@@ -201,19 +201,27 @@ fn path_map(
 
 /// Content made while the program runs (meshes and textures from imported
 /// FBX models), under `rbxtemp://rustudio/...` ids.
-const GENERATED_MAX_BYTES: usize = 64 << 20;
+#[cfg(target_os = "android")]
+const GENERATED_MAX_BYTES: usize = 128 << 20;
+#[cfg(not(target_os = "android"))]
+const GENERATED_MAX_BYTES: usize = 192 << 20;
 static GENERATED: Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
 
 pub fn register_generated(id: &str, bytes: Vec<u8>) {
     let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    // Evict only unreferenced entries (strong_count == 1) when above the soft budget
-    // so live imported scene meshes/textures/sounds are never wiped out from under the user.
+    // Evict only unreferenced entries (strong_count == 1) when above the soft budget,
+    // protecting `rbxtemp://rustudio/import/` entries from mid-import eviction so live
+    // imported scene meshes/textures/sounds are never wiped out from under the user.
     let mut total: usize = map.values().map(|v| v.len()).sum();
     if total.saturating_add(bytes.len()) > GENERATED_MAX_BYTES {
         let mut evictable: Vec<(String, usize)> = map
             .iter()
-            .filter(|(k, v)| k.as_str() != id && Arc::strong_count(v) == 1)
+            .filter(|(k, v)| {
+                k.as_str() != id
+                    && !k.starts_with("rbxtemp://rustudio/import/")
+                    && Arc::strong_count(v) == 1
+            })
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
         evictable.sort_by(|a, b| b.1.cmp(&a.1));
@@ -232,6 +240,16 @@ pub fn register_generated(id: &str, bytes: Vec<u8>) {
 /// Release content whose owning Play DataModel has ended.
 pub fn unregister_generated(id:&str){
     if let Ok(mut generated)=GENERATED.lock(){if let Some(generated)=generated.as_mut(){generated.remove(id);}}
+}
+
+/// Unconditionally evicts all unreferenced (`Arc::strong_count == 1`) generated
+/// content entries when switching or resetting a place.
+pub fn clear_place_generated() {
+    let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = g.as_mut() {
+        m.retain(|_, v| Arc::strong_count(v) > 1);
+        m.shrink_to_fit();
+    }
 }
 
 pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
@@ -1844,7 +1862,7 @@ impl AssetStore {
                         .then(|| local_store_path(a.id).and_then(|p| std::fs::read(p).ok()))
                         .flatten()
                     {
-                        self.memory.insert(a, Arc::new(b));
+                        self.cache_in_memory(a, Arc::new(b));
                         done.push(a);
                         continue;
                     }
@@ -2014,6 +2032,22 @@ pub struct MeshCache {
 }
 
 impl MeshCache {
+    /// Clears all cached mesh entries and metadata (used when resetting a place).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.roblox_format.clear();
+        self.roblox_format.shrink_to_fit();
+        self.reasons.clear();
+        self.reasons.shrink_to_fit();
+        self.uvless.clear();
+        self.uvless.shrink_to_fit();
+        self.skinned.clear();
+        self.skinned.shrink_to_fit();
+        self.messages.clear();
+        bump_mesh_generation();
+    }
+
     /// `id`'s mesh; `colors` false: without its vertex colours when the
     /// mesh is in a Roblox format (a SpecialMesh's, scene.rs
     /// MeshAsset::vertex_colors: Studio drops them), cached apart. Decided
@@ -2343,8 +2377,15 @@ pub fn unwrap_decal_uri(bytes: &[u8]) -> Option<String> {
 }
 
 impl TextureCache {
-    /// Releases non-pinned loose pixel buffers and decoded staging buffers on trim/background.
+    /// Releases non-pinned loose pixel buffers, stale pinned entries (>60 frames old),
+    /// and decoded staging buffers on trim/background.
     pub fn trim(&mut self) {
+        let frame = self.decode_frame;
+        self.pinned.retain(|id| {
+            self.last_wanted
+                .get(id)
+                .is_some_and(|f| frame.saturating_sub(*f) <= 60)
+        });
         self.loose.retain(|id| self.pinned.contains(id));
         self.loose_set.retain(|id| self.pinned.contains(id));
         self.pixels.retain(|id, _| self.pinned.contains(id));
@@ -4004,14 +4045,18 @@ pub fn clear_static_caches() {
             m.shrink_to_fit();
         }
     }
-    {
-        let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+    clear_place_generated();
+    if let Ok(mut s) = CONTENT_STATUS.lock() {
+        if !s.is_empty() {
+            s.clear();
+            s.shrink_to_fit();
+            CONTENT_STATUS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
         if let Some(m) = g.as_mut() {
-            let total: usize = m.values().map(|v| v.len()).sum();
-            if total > GENERATED_MAX_BYTES {
-                m.retain(|_, v| Arc::strong_count(v) > 1);
-                m.shrink_to_fit();
-            }
+            m.retain(|_, v| v.is_none());
+            m.shrink_to_fit();
         }
     }
     crate::mesh_bvh::clear_cache();

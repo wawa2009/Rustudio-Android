@@ -110,6 +110,43 @@ pub(crate) enum Target {
     Billboard(Pos2, Vec3),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DevicePresetSpec {
+    label: &'static str,
+    width: u32,
+    height: u32,
+}
+
+const DEVICE_PRESETS: &[DevicePresetSpec] = &[
+    DevicePresetSpec { label: "Desktop 1080p (16:9)", width: 1920, height: 1080 },
+    DevicePresetSpec { label: "iPhone 15 (19.5:9)", width: 2556, height: 1179 },
+    DevicePresetSpec { label: "Pixel 7 (20:9)", width: 2400, height: 1080 },
+    DevicePresetSpec { label: "iPad Pro (4:3)", width: 2732, height: 2048 },
+];
+
+#[derive(Clone, Copy, Debug)]
+struct DeviceEmulatorConfig {
+    enabled: bool,
+    preset: usize,
+    landscape: bool,
+}
+
+impl Default for DeviceEmulatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            landscape: true,
+        }
+    }
+}
+
+fn device_emulator_state() -> &'static std::sync::RwLock<DeviceEmulatorConfig> {
+    static STATE: std::sync::OnceLock<std::sync::RwLock<DeviceEmulatorConfig>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::RwLock::new(DeviceEmulatorConfig::default()))
+}
+
 struct Root {
     /// Drawn over the world (AlwaysOnTop, ScreenGuis), not depth-tested.
     on_top: bool,
@@ -884,6 +921,237 @@ impl Gui {
         ]
     }
 
+    /// Returns whether the Edit-mode Device Emulator is currently enabled.
+    pub fn device_emulator_enabled() -> bool {
+        device_emulator_state()
+            .read()
+            .map(|c| c.enabled)
+            .unwrap_or(false)
+    }
+
+    /// Enables or disables the Edit-mode Device Emulator.
+    pub fn set_device_emulator_enabled(enabled: bool) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.enabled = enabled;
+        }
+    }
+
+    /// Toggles the Edit-mode Device Emulator and returns the new state.
+    pub fn toggle_device_emulator() -> bool {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.enabled = !c.enabled;
+            c.enabled
+        } else {
+            false
+        }
+    }
+
+    /// Returns the active Device Emulator preset index.
+    pub fn device_emulator_preset() -> usize {
+        device_emulator_state()
+            .read()
+            .map(|c| c.preset.min(DEVICE_PRESETS.len().saturating_sub(1)))
+            .unwrap_or(0)
+    }
+
+    /// Sets the active Device Emulator preset index.
+    pub fn set_device_emulator_preset(idx: usize) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.preset = idx.min(DEVICE_PRESETS.len().saturating_sub(1));
+        }
+    }
+
+    /// Returns the number of built-in Device Emulator presets.
+    pub fn device_emulator_preset_count() -> usize {
+        DEVICE_PRESETS.len()
+    }
+
+    /// Returns the display label of a Device Emulator preset.
+    pub fn device_emulator_preset_label(idx: usize) -> &'static str {
+        DEVICE_PRESETS
+            .get(idx)
+            .unwrap_or(&DEVICE_PRESETS[0])
+            .label
+    }
+
+    /// Returns whether the Device Emulator is in landscape orientation.
+    pub fn device_emulator_landscape() -> bool {
+        device_emulator_state()
+            .read()
+            .map(|c| c.landscape)
+            .unwrap_or(true)
+    }
+
+    /// Sets the Device Emulator orientation (`true` = landscape, `false` = portrait).
+    pub fn set_device_emulator_landscape(landscape: bool) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.landscape = landscape;
+        }
+    }
+
+    /// Flips Device Emulator orientation between landscape and portrait and returns the new `landscape` state.
+    pub fn toggle_device_emulator_orientation() -> bool {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.landscape = !c.landscape;
+            c.landscape
+        } else {
+            true
+        }
+    }
+
+    /// Returns the active Device Emulator logical resolution `(width, height)` in the current orientation.
+    pub fn device_emulator_resolution() -> (u32, u32) {
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        let spec = DEVICE_PRESETS
+            .get(cfg.preset)
+            .unwrap_or(&DEVICE_PRESETS[0]);
+        if cfg.landscape {
+            (spec.width, spec.height)
+        } else {
+            (spec.height, spec.width)
+        }
+    }
+
+    /// Computes `(screen_rect, chassis_rect)` for the active Device Emulator preset
+    /// inside `rect`, reserving clean clearance for the top emulator control bar,
+    /// outer chassis padding (including side hardware buttons), device bezel, and
+    /// monitor stand (for Desktop 1080p when vertical space permits).
+    fn compute_device_emulator_rects(rect: Rect, cfg: DeviceEmulatorConfig) -> (Rect, Rect) {
+        let preset_idx = cfg.preset.min(DEVICE_PRESETS.len().saturating_sub(1));
+        let spec = DEVICE_PRESETS
+            .get(preset_idx)
+            .unwrap_or(&DEVICE_PRESETS[0]);
+        let (w, h) = if cfg.landscape {
+            (spec.width as f32, spec.height as f32)
+        } else {
+            (spec.height as f32, spec.width as f32)
+        };
+        let target_aspect = (w / h.max(1.0)).max(0.1);
+
+        // Keep clear of the floating top control bar without clipping.
+        let top_bar = if rect.height() > 96.0 {
+            36.0
+        } else if rect.height() > 60.0 {
+            28.0
+        } else {
+            0.0
+        };
+        let avail = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + top_bar),
+            rect.max,
+        );
+        let avail_w = avail.width().max(1.0);
+        let avail_h = avail.height().max(1.0);
+
+        // On tiny viewports, fall back to a tight aspect fit so geometry never inverts.
+        if avail_w < 72.0 || avail_h < 72.0 {
+            let (fit_w, fit_h) = if avail_w / avail_h > target_aspect {
+                (avail_h * target_aspect, avail_h)
+            } else {
+                (avail_w, avail_w / target_aspect)
+            };
+            let screen = Rect::from_center_size(
+                avail.center(),
+                egui::vec2(fit_w.round().max(1.0), fit_h.round().max(1.0)),
+            );
+            return (screen, screen);
+        }
+
+        let min_avail = avail_w.min(avail_h);
+        let outer_pad_x = (avail_w * 0.025).clamp(8.0, 20.0);
+        let outer_pad_top = (avail_h * 0.022).clamp(6.0, 16.0);
+        let outer_pad_bot = (avail_h * 0.022).clamp(6.0, 16.0);
+
+        // Preset-specific bezel thickness `(left, top, right, bottom)` and extra bottom stand room.
+        let (bezel_l, bezel_t, bezel_r, bezel_b, extra_stand) = match preset_idx {
+            // Desktop 1080p: slim monitor bezel, slightly taller chin, minimalist stand below.
+            0 => {
+                let slim = (min_avail * 0.022).clamp(5.0, 10.0).round();
+                let chin = (min_avail * 0.044).clamp(11.0, 18.0).round();
+                let stand = if avail_h >= 180.0 {
+                    (avail_h * 0.075).clamp(18.0, 32.0).round()
+                } else {
+                    0.0
+                };
+                (slim, slim, slim, chin, stand)
+            }
+            // iPhone 15: uniform sleek bezel + metallic titanium outer chassis.
+            1 => {
+                let b = (min_avail * 0.036).clamp(7.0, 14.0).round();
+                (b, b, b, b, 0.0)
+            }
+            // Pixel 7: sleek matte bezel.
+            2 => {
+                let b = (min_avail * 0.032).clamp(6.0, 13.0).round();
+                (b, b, b, b, 0.0)
+            }
+            // iPad Pro: uniform symmetrical tablet bezel.
+            _ => {
+                let b = (min_avail * 0.042).clamp(9.0, 18.0).round();
+                (b, b, b, b, 0.0)
+            }
+        };
+
+        let max_screen_w = (avail_w - 2.0 * outer_pad_x - bezel_l - bezel_r).max(16.0);
+        let max_screen_h =
+            (avail_h - outer_pad_top - outer_pad_bot - extra_stand - bezel_t - bezel_b).max(16.0);
+
+        let (fit_w, fit_h) = if max_screen_w / max_screen_h > target_aspect {
+            (max_screen_h * target_aspect, max_screen_h)
+        } else {
+            (max_screen_w, max_screen_w / target_aspect)
+        };
+        let fit_w = fit_w.round().max(1.0);
+        let fit_h = fit_h.round().max(1.0);
+
+        let chassis_w = fit_w + bezel_l + bezel_r;
+        let chassis_h = fit_h + bezel_t + bezel_b;
+        let center_x = avail.center().x;
+        let center_y = (avail.center().y - extra_stand * 0.5).round();
+        let chassis_rect = Rect::from_center_size(
+            Pos2::new(center_x.round(), center_y),
+            egui::vec2(chassis_w, chassis_h),
+        );
+        let screen_rect = Rect::from_min_max(
+            Pos2::new(chassis_rect.left() + bezel_l, chassis_rect.top() + bezel_t),
+            Pos2::new(chassis_rect.right() - bezel_r, chassis_rect.bottom() - bezel_b),
+        );
+        (screen_rect, chassis_rect)
+    }
+
+    /// Returns `Some((screen_rect, chassis_rect))` when the Edit-mode Device Emulator is enabled,
+    /// or `None` when disabled or the viewport is degenerate.
+    pub fn device_emulator_frame_rects(rect: Rect) -> Option<(Rect, Rect)> {
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return None;
+        }
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        if !cfg.enabled {
+            return None;
+        }
+        Some(Self::compute_device_emulator_rects(rect, cfg))
+    }
+
+    /// Active screen rect for `StarterGui` / `PlayerGui`.
+    /// Returns `rect` verbatim in Play mode and normal Edit mode (no permanent letterbox
+    /// or vertical line). When the user explicitly enables the Device Emulator in Edit mode,
+    /// returns the aspect-fitted simulated screen rect inset inside the physical device bezel
+    /// below the compact emulator top bar.
+    pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
+        if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return rect;
+        }
+        Self::device_emulator_frame_rects(rect)
+            .map(|(screen, _)| screen)
+            .unwrap_or(rect)
+    }
+
     pub(crate) fn screen_root(
         &self,
         rect: Rect,
@@ -892,6 +1160,7 @@ impl Gui {
         safe_insets: [f32; 4],
         playing: bool,
     ) -> (Target, [f32; 2], [f32; 2]) {
+        let rect = Self::active_screen_rect(rect, playing);
         let [sl, st, sr, sb] = safe_insets;
         let top_ref = if playing { mech::GUI_TOP_INSET } else { 0.0 };
         match insets {
@@ -1355,7 +1624,15 @@ impl Gui {
                 // TopbarPlus's dropdowns hang below its TopbarSafeInsets gui).
                 match root.target {
                     Target::Screen(o) => {
-                        let base = Rect::from_min_max(rect.min - o.to_vec2(), rect.max - o.to_vec2());
+                        let screen_clip_rect = if inp.roots == Roots::View {
+                            Self::active_screen_rect(rect, inp.playing)
+                        } else {
+                            rect
+                        };
+                        let base = Rect::from_min_max(
+                            screen_clip_rect.min - o.to_vec2(),
+                            screen_clip_rect.max - o.to_vec2(),
+                        );
                         if root.clip_safe {
                             let [sl, st, sr, sb] = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
                             if sl > 0.0 || st > 0.0 || sr > 0.0 || sb > 0.0 {
@@ -2398,7 +2675,22 @@ impl Gui {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
-        let pointer = self.pointer_override.or(resp.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer_active = self.dragging.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.pressed[0].is_some()
+            || self.pressed[1].is_some()
+            || ctx.input(|i| {
+                i.pointer.primary_down()
+                    || i.pointer.secondary_down()
+                    || i.pointer.any_pressed()
+                    || i.pointer.any_released()
+            });
+        let raw_pointer = self.pointer_override.or(resp.hover_pos()).or_else(|| {
+            pointer_active
+                .then(|| ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                .flatten()
+        });
+        let pointer = raw_pointer.filter(|p| rect.contains(*p));
         let under: Vec<Hit> = match pointer {
             Some(p) => self
                 .hits
@@ -2458,11 +2750,11 @@ impl Gui {
         }
         let (lx, ly) = pointer.map(gui_xy).unwrap_or((0.0, 0.0));
         if moved {
-            if let (Some(d), Some(p)) = (self.dragging, pointer) {
+            if let (Some(d), Some(p)) = (self.dragging, pointer.or(raw_pointer)) {
                 let (x, y) = gui_xy(p);
                 super::share().drags.push((d, 1, x, y));
             }
-            if let (Some(tb), Some(p)) = (self.tb_selecting, pointer) {
+            if let (Some(tb), Some(p)) = (self.tb_selecting, pointer.or(raw_pointer)) {
                 if self.focus == Some(tb) && ctx.input(|i| i.pointer.primary_down()) {
                     if let Some(pos) = self.textbox_pos_from_screen(tb, p) {
                         if let Some(layout) = self.tb_layouts.get(&tb) {
@@ -2509,10 +2801,12 @@ impl Gui {
             ));
             self.events.push(GuiEvent::GuiStateChanged(*r));
         }
-        self.hovered = now;
         {
             let mut sh = super::share();
-            sh.hovered = self.hovered.clone();
+            for r in self.hovered.difference(&now) {
+                sh.hovered.remove(r);
+            }
+            sh.hovered.extend(now.iter().copied());
             sh.buttons = ctx.input(|i| {
                 [
                     i.pointer.primary_down(),
@@ -2521,6 +2815,7 @@ impl Gui {
                 ]
             });
         }
+        self.hovered = now;
 
         let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
         if let Some(mut drag) = self.scrollbar_drag {
@@ -2555,7 +2850,26 @@ impl Gui {
                 egui::PointerButton::Secondary => 2,
                 _ => continue,
             };
-            let Some(p) = pointer else { continue };
+            let p = if pressed {
+                let Some(p) = pointer else { continue };
+                p
+            } else {
+                match pointer {
+                    Some(p) => p,
+                    None => {
+                        let idx = if b == 1 { 0 } else { 1 };
+                        let had_active = self.pressed[idx].is_some()
+                            || (b == 1
+                                && (self.dragging.is_some()
+                                    || self.scrollbar_drag.is_some()
+                                    || self.tb_selecting.is_some()));
+                        if !had_active {
+                            continue;
+                        }
+                        raw_pointer.unwrap_or(rect.center())
+                    }
+                }
+            };
             {
                 let mut sh = super::share();
                 sh.mouse_edges.push((b, pressed, top.is_some()));
@@ -2911,12 +3225,40 @@ impl Gui {
             }
         });
         // Scripts' TextBox:CaptureFocus / ReleaseFocus (they fired the events).
+        // Only consume focus/selection requests for TextBoxes owned by this Gui
+        // (plus `None` clear requests), so `plugin_ui.core.keyboard` cannot steal
+        // `CaptureFocus()` meant for a `DockWidgetPluginGui` TextBox.
         let (focus_reqs, script_sels) = {
             let mut sh = super::share();
-            (
-                std::mem::take(&mut sh.focus_req),
-                std::mem::take(&mut sh.tb_script_sel),
-            )
+            let mut mine_req = Vec::new();
+            let mut keep_req = Vec::new();
+            for req in sh.focus_req.drain(..) {
+                let take = match req {
+                    None => true,
+                    Some(r) => self.layout.contains_key(&r) || self.hits.iter().any(|h| h.r == r),
+                };
+                if take {
+                    mine_req.push(req);
+                } else {
+                    keep_req.push(req);
+                }
+            }
+            sh.focus_req = keep_req;
+            let mut mine_sel = Vec::new();
+            let mut keep_sel = Vec::new();
+            for sel in sh.tb_script_sel.drain(..) {
+                let r = sel.0;
+                if self.focus == Some(r)
+                    || self.layout.contains_key(&r)
+                    || self.hits.iter().any(|h| h.r == r)
+                {
+                    mine_sel.push(sel);
+                } else {
+                    keep_sel.push(sel);
+                }
+            }
+            sh.tb_script_sel = keep_sel;
+            (mine_req, mine_sel)
         };
         for req in focus_reqs {
             if req.is_some() && req != self.focus {
@@ -3339,7 +3681,7 @@ impl Gui {
     /// can route drags on them directly into `Mode::Press` instead of `Mode::Scroll`.
     pub fn direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
         let mut out = Vec::new();
-        let has_scrolling = self.hits.iter().any(|h| h.scrolling);
+        let scrolling_hits: Vec<&Hit> = self.hits.iter().filter(|h| h.scrolling).collect();
         for h in &self.hits {
             if h.scrolling || h.textbox {
                 continue;
@@ -3364,17 +3706,13 @@ impl Gui {
             if !r.is_positive() {
                 continue;
             }
-            if !is_slider_or_drag && has_scrolling {
-                let inside_scroll = self.hits.iter().any(|sf| {
-                    sf.scrolling
-                        && point_in_quad(&sf.quad, r.center())
+            if !is_slider_or_drag && !scrolling_hits.is_empty() {
+                let inside_scroll = scrolling_hits.iter().any(|sf| {
+                    point_in_quad(&sf.quad, r.center())
                         && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
                 });
                 if inside_scroll {
-                    let compact = r.height() <= 32.0 || r.width() <= 32.0;
-                    if !compact {
-                        continue;
-                    }
+                    continue;
                 }
             }
             out.push(r);
@@ -4314,5 +4652,50 @@ mod touch_scroll_tests {
         gui.touch_input(&[touch(TouchState::Change, 100.0, 200.0)], rect);
         gui.touch_input(&[touch(TouchState::End, 100.0, 200.0)], rect);
         assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..) | GuiEvent::Fling(..))), "{:?}", gui.events);
+    }
+}
+
+#[cfg(test)]
+mod device_emulator_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_by_default_returns_full_viewport_and_no_frame() {
+        let vp = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(800.0, 480.0));
+        Gui::set_device_emulator_enabled(false);
+        assert_eq!(Gui::active_screen_rect(vp, false), vp);
+        assert!(Gui::device_emulator_frame_rects(vp).is_none());
+    }
+
+    #[test]
+    fn all_presets_fit_inside_viewport_with_bezel_and_top_bar_clearance() {
+        let vp = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(960.0, 540.0));
+        for preset in 0..DEVICE_PRESETS.len() {
+            for landscape in [true, false] {
+                let cfg = DeviceEmulatorConfig {
+                    enabled: true,
+                    preset,
+                    landscape,
+                };
+                let (screen, chassis) = Gui::compute_device_emulator_rects(vp, cfg);
+                assert!(chassis.left() >= vp.left(), "preset {preset} landscape={landscape} left clip");
+                assert!(chassis.right() <= vp.right(), "preset {preset} landscape={landscape} right clip");
+                assert!(chassis.top() >= vp.top() + 36.0, "preset {preset} landscape={landscape} overlaps top bar");
+                assert!(chassis.bottom() <= vp.bottom(), "preset {preset} landscape={landscape} bottom clip");
+                assert!(screen.left() > chassis.left() && screen.right() < chassis.right());
+                assert!(screen.top() > chassis.top() && screen.bottom() < chassis.bottom());
+                let spec = DEVICE_PRESETS[preset];
+                let expected = if landscape {
+                    spec.width as f32 / spec.height as f32
+                } else {
+                    spec.height as f32 / spec.width as f32
+                };
+                let actual = screen.width() / screen.height();
+                assert!(
+                    (actual - expected).abs() < 0.03,
+                    "preset {preset} landscape={landscape}: expected aspect {expected:.3}, got {actual:.3}"
+                );
+            }
+        }
     }
 }

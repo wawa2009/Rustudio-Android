@@ -82,6 +82,23 @@ impl<T, const N: usize> TextMemo<T, N> {
         }
         self.0[key as usize % N] = Some((key, value));
     }
+
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
+}
+
+impl TextFitCache {
+    pub(super) fn clear(&mut self) {
+        self.unwrapped.clear();
+        self.unwrapped.shrink_to_fit();
+        self.galleys.clear();
+        self.sizes.clear();
+        self.wrapped.clear();
+        self.drawn.clear();
+        self.drawn.shrink_to_fit();
+    }
 }
 
 fn text_job_hash(job: &LayoutJob, extra: impl std::hash::Hash) -> u64 {
@@ -423,20 +440,26 @@ fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scal
         }
     }
     if let Some(c) = child_of_class(d, lay, "UIAspectRatioConstraint") {
-        let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
-        if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-            if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
-                cw = ch * ratio;
-            } else {
-                ch = cw / ratio;
-            }
-        } else if cw / ch.max(1e-3) > ratio {
-            cw = ch * ratio;
-        } else {
-            ch = cw / ratio;
-        }
+        (cw, ch) = apply_aspect_ratio(d, c, cw, ch);
     }
     (cw, ch)
+}
+
+/// Applies a `UIAspectRatioConstraint` instance `c` to `(w, h)`.
+fn apply_aspect_ratio(d: &Document, c: Ref, mut w: f32, mut h: f32) -> (f32, f32) {
+    let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
+    if enum_u32(d.prop(c, "AspectType")) == Some(1) {
+        if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+            w = h * ratio;
+        } else {
+            h = w / ratio;
+        }
+    } else if w / h.max(1e-3) > ratio {
+        w = h * ratio;
+    } else {
+        h = w / ratio;
+    }
+    (w, h)
 }
 
 /// Signed slot offset of page `i` relative to `cur` in a `Circular` `UIPageLayout`
@@ -1286,6 +1309,12 @@ impl Walk<'_, '_> {
                         } else {
                             sizes[i].x = main_sizes[j];
                         }
+                        if let Some(c) = child_of_class(d, order[i], "UIAspectRatioConstraint") {
+                            self.gui.walk_reads.push((c, self.cur));
+                            let (w, h) = apply_aspect_ratio(d, c, sizes[i].x, sizes[i].y);
+                            sizes[i] = egui::vec2(w, h);
+                            main_sizes[j] = if vertical { h } else { w };
+                        }
                     }
                     let final_items_sum: f32 = main_sizes.iter().sum();
                     let final_along = final_items_sum + line_gaps;
@@ -1318,17 +1347,34 @@ impl Walk<'_, '_> {
                     let mut at = main_at;
                     for i in idx {
                         let s = sizes[i];
-                        let (along, across) = if vertical { (s.y, s.x) } else { (s.x, s.y) };
+                        let (mut along, across) = if vertical { (s.y, s.x) } else { (s.x, s.y) };
                         let item_la = match flex_items[i].2 {
                             0 => line_align,
                             a => a,
                         };
-                        let (off, size) = match item_la {
+                        let (off, mut size) = match item_la {
                             4 => (0.0, line_across),
                             2 => ((line_across - across) * 0.5, across),
                             3 => (line_across - across, across),
                             _ => (0.0, across),
                         };
+                        if item_la == 4 {
+                            if let Some(c) = child_of_class(d, order[i], "UIAspectRatioConstraint") {
+                                self.gui.walk_reads.push((c, self.cur));
+                                let (w, h) = if vertical {
+                                    apply_aspect_ratio(d, c, size, along)
+                                } else {
+                                    apply_aspect_ratio(d, c, along, size)
+                                };
+                                if vertical {
+                                    size = w;
+                                    along = h;
+                                } else {
+                                    along = w;
+                                    size = h;
+                                }
+                            }
+                        }
                         let r = if vertical {
                             Rect::from_min_size(
                                 Pos2::new(content.left() + cross_at + off, content.top() + at),
@@ -1372,17 +1418,16 @@ impl Walk<'_, '_> {
     /// egui font size per Roblox TextSize for a family: Roblox sizes a font so
     /// a line (ascent + descent) is TextSize tall; egui sizes by the em.
     fn em_per_size(&mut self, family: &FontFamily) -> f32 {
-        let key = format!("{family:?}");
-        if let Some(k) = self.gui.em_ratio.get(&key) {
+        if let Some(k) = self.gui.em_ratio.get(family) {
             return *k;
         }
         let fam = family.clone();
         let line = self
             .ctx
-            .fonts_mut(|f| f.row_height(&FontId::new(100.0, fam)))
+            .fonts_mut(|f| f.row_height(&FontId::new(100.0, fam.clone())))
             / 100.0;
         let k = mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
-        self.gui.em_ratio.insert(key, k);
+        self.gui.em_ratio.insert(fam, k);
         k
     }
 
@@ -2198,6 +2243,52 @@ impl Walk<'_, '_> {
             ..Default::default()
         };
 
+        // Cull off-screen GuiObjects inside an axis-aligned ancestor clip rect:
+        // still record layout so scripts read accurate AbsolutePosition/AbsoluteSize,
+        // and preserve invalidation reads (already recorded above).
+        if dn.clip != Rect::EVERYTHING && me.aff.is_id() {
+            let mut max_stroke_pad = num(d, r, "BorderSizePixel", 0.0).max(0.0) * me.scale;
+            for s in children(d, r) {
+                match d.class_of(s).as_deref() {
+                    Some("UIStroke") if boolp(d, s, "Enabled", true) => {
+                        let sizing = enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0);
+                        let raw_th = num(d, s, "Thickness", 1.0).max(0.0);
+                        let th = if sizing == 1 {
+                            raw_th * rect.width().min(rect.height())
+                        } else {
+                            raw_th * me.scale
+                        };
+                        let bo = udim(d, s, "BorderOffset");
+                        let bo_px = (bo[0] * rect.width().min(rect.height()) + bo[1] * me.scale).abs();
+                        max_stroke_pad = max_stroke_pad.max(th + bo_px);
+                    }
+                    Some("UIShadow") if boolp(d, s, "Enabled", true) => {
+                        let blur = num(d, s, "BlurRadius", 8.0).max(0.0) * me.scale;
+                        let spread = num(d, s, "Spread", 0.0).max(0.0) * me.scale;
+                        let off = vec2(d, s, "Offset", [0.0, 4.0]);
+                        let off_max = off[0].abs().max(off[1].abs()) * me.scale;
+                        max_stroke_pad = max_stroke_pad.max(blur + spread + off_max);
+                    }
+                    _ => {}
+                }
+            }
+            if !rect.expand(max_stroke_pad + 2.0).intersects(dn.clip) {
+                self.gui.layout.insert(r, gb);
+                self.boxes.push((r, gb));
+                let scrolling = class == "ScrollingFrame";
+                let clips_desc = boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup";
+                if clips_desc {
+                    return;
+                }
+                let mut content = padded(d, r, rect, me.scale);
+                if class == "Frame" && matches!(enum_u32(d.prop(r, "Style")).unwrap_or(0), 1 | 4 | 5) {
+                    content = content.shrink(17.0 * me.scale);
+                }
+                self.children(r, content, me);
+                return;
+            }
+        }
+
         let items_before = self.items.len();
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
         let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
@@ -2634,7 +2725,6 @@ impl Walk<'_, '_> {
                 }
             }
         } else if class == "CanvasGroup" && (has_corner || gradient.is_some()) {
-            self.gui.no_cache = Some("CanvasGroupFx");
             let desc_start = self.items.len();
             self.replaying += 1;
             self.children(r, content, me);
@@ -4849,6 +4939,63 @@ mod layout_tests {
             assert_eq!(b(auto_sc).size, [150.0, 80.0]);
             assert_eq!(b(inside).pos, [30.0, 20.0]);
             assert_eq!(b(inside).size, [40.0, 20.0]);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn list_layout_flex_and_stretch_respect_aspect_ratio() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        // Case 1: HorizontalFlex = Fill (1) must not stretch a 1:1 constrained child horizontally.
+        let flex_box = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        doc.dom.insert(flex_box, InstanceBuilder::new("UIListLayout")
+            .with_property("FillDirection", Enum::from_u32(0)) // Horizontal
+            .with_property("HorizontalFlex", Enum::from_u32(1)) // Fill
+            .with_property("SortOrder", Enum::from_u32(2)));
+        let flex_child = doc.dom.insert(flex_box, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 50))));
+        doc.dom.insert(flex_child, InstanceBuilder::new("UIAspectRatioConstraint")
+            .with_property("AspectRatio", 1.0f32)
+            .with_property("AspectType", Enum::from_u32(0))); // FitWithinMaxSize
+
+        // Case 2: ItemLineAlignment = Stretch (4) must not distort a 2:1 constrained child vertically.
+        let stretch_box = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        doc.dom.insert(stretch_box, InstanceBuilder::new("UIListLayout")
+            .with_property("FillDirection", Enum::from_u32(0)) // Horizontal
+            .with_property("ItemLineAlignment", Enum::from_u32(4)) // Stretch
+            .with_property("SortOrder", Enum::from_u32(2)));
+        let tall_sib = doc.dom.insert(stretch_box, InstanceBuilder::new("Frame")
+            .with_property("LayoutOrder", 1i32)
+            .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 120))));
+        let stretch_child = doc.dom.insert(stretch_box, InstanceBuilder::new("Frame")
+            .with_property("LayoutOrder", 2i32)
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40))));
+        doc.dom.insert(stretch_child, InstanceBuilder::new("UIAspectRatioConstraint")
+            .with_property("AspectRatio", 2.0f32)
+            .with_property("AspectType", Enum::from_u32(0))); // FitWithinMaxSize
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 160.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let down = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            walk.children(flex_box, rect, down);
+            walk.children(stretch_box, rect, down);
+            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+            let fc = b(flex_child);
+            assert!((fc.size[0] / fc.size[1] - 1.0).abs() < 0.01, "flex child ratio distorted: {:?}", fc.size);
+            assert!((fc.size[0] - 50.0).abs() < 0.01 && (fc.size[1] - 50.0).abs() < 0.01, "unexpected flex child size: {:?}", fc.size);
+            let ts = b(tall_sib);
+            assert!((ts.size[1] - 120.0).abs() < 0.01);
+            let sc = b(stretch_child);
+            assert!((sc.size[0] / sc.size[1] - 2.0).abs() < 0.01, "stretch child ratio distorted: {:?}", sc.size);
+            assert!((sc.size[0] - 80.0).abs() < 0.01 && (sc.size[1] - 40.0).abs() < 0.01, "unexpected stretch child size: {:?}", sc.size);
         });
         out.textures_delta.clear();
     }

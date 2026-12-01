@@ -38,6 +38,7 @@ fn safe_name(s: &str) -> String {
 
 fn modal_window<'a>(title: &'a str, screen: egui::Rect) -> egui::Window<'a> {
     egui::Window::new(title)
+        .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)

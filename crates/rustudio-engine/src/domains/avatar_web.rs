@@ -92,6 +92,13 @@ type Bytes = Result<Vec<u8>, String>;
 static ASSETS: std::sync::LazyLock<Mutex<(u64, HashMap<u64, Option<Bytes>>)>> =
     std::sync::LazyLock::new(|| Mutex::new((1, HashMap::new())));
 
+pub fn clear_cache() {
+    if let Ok(mut g) = ASSETS.lock() {
+        g.1.retain(|_, v| v.is_none());
+        g.1.shrink_to_fit();
+    }
+}
+
 /// Fetches an asset's bytes the way Studio's avatar loader does: the
 /// batch asset API (`POST assetdelivery.roblox.com/v1/assets/batch`, a
 /// read-only lookup) with an optional `assetFormat` (Studio asks for

@@ -1737,6 +1737,383 @@ fn obj_index(s: &str, len: usize) -> Option<usize> {
     (idx >= 0 && (idx as usize) < len).then_some(idx as usize)
 }
 
+/// One group/material sub-mesh parsed from a Wavefront OBJ and optional sibling `.mtl`.
+#[derive(Debug, Clone)]
+pub struct ObjMeshPart {
+    pub name: String,
+    pub mesh: MeshData,
+    /// Optional sRGB diffuse colour (`Kd`) in `0.0..=1.0`.
+    pub color: Option<[f32; 3]>,
+    /// Optional diffuse/albedo texture bytes (`map_Kd`).
+    pub diffuse_texture: Option<Vec<u8>>,
+    /// Optional normal/bump texture bytes (`map_Bump` / `bump` / `norm`).
+    pub normal_texture: Option<Vec<u8>>,
+    /// Optional roughness texture bytes (`map_Pr` / `map_Ns`).
+    pub roughness_texture: Option<Vec<u8>>,
+    /// Optional metalness texture bytes (`map_Pm`).
+    pub metalness_texture: Option<Vec<u8>>,
+    /// Optional emissive texture bytes (`map_Ke`).
+    pub emissive_texture: Option<Vec<u8>>,
+    /// Roblox-style transparency in `0.0..=1.0` (`0.0` = opaque, `1.0` = transparent).
+    pub transparency: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MtlDef {
+    color: Option<[f32; 3]>,
+    emissive_color: Option<[f32; 3]>,
+    diffuse_texture: Option<Vec<u8>>,
+    normal_texture: Option<Vec<u8>>,
+    roughness_texture: Option<Vec<u8>>,
+    metalness_texture: Option<Vec<u8>>,
+    emissive_texture: Option<Vec<u8>>,
+    transparency: f32,
+}
+
+fn safe_obj_rel_path(base_dir: &std::path::Path, raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let rel_path = std::path::Path::new(&normalized);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let joined = base_dir.join(rel_path);
+    if let (Ok(canon_base), Ok(canon_target)) = (base_dir.canonicalize(), joined.canonicalize()) {
+        if !canon_target.starts_with(&canon_base) {
+            return None;
+        }
+    }
+    Some(joined)
+}
+
+fn load_mtl_texture(base_dir: Option<&std::path::Path>, raw: &str) -> Option<Vec<u8>> {
+    let dir = base_dir?;
+    let tex_path = mtl_texture_path(raw)?;
+    if let Some(p) = safe_obj_rel_path(dir, tex_path) {
+        if let Ok(bytes) = std::fs::read(&p) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the texture file path from an MTL `map_*` directive value, skipping
+/// optional flags such as `-bm 1.0`, `-o u v w`, `-s u v w`, `-clamp on`, etc.
+fn mtl_texture_path(rest: &str) -> Option<&str> {
+    let s = rest.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let next_tok = |p: &mut usize| -> Option<(usize, &str)> {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+        if *p >= bytes.len() {
+            return None;
+        }
+        let start = *p;
+        while *p < bytes.len() && !bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+        Some((start, &s[start..*p]))
+    };
+
+    while let Some((start, tok)) = next_tok(&mut pos) {
+        if !tok.starts_with('-') {
+            let tail = s[start..].trim().trim_matches('"').trim_matches('\'');
+            return (!tail.is_empty()).then_some(tail);
+        }
+        let flag = tok.to_ascii_lowercase();
+        let skip_n = match flag.as_str() {
+            "-o" | "-s" | "-t" => 3usize,
+            "-mm" => 2usize,
+            "-bm" | "-boost" | "-texres" | "-blendu" | "-blendv" | "-clamp" | "-cc" | "-imfchan" => 1usize,
+            _ => 0usize,
+        };
+        for _ in 0..skip_n {
+            let saved = pos;
+            if let Some((_, arg)) = next_tok(&mut pos) {
+                // For multi-number flags (-o/-s/-t/-mm), stop early if the next token isn't numeric.
+                if matches!(flag.as_str(), "-o" | "-s" | "-t" | "-mm") && arg.parse::<f32>().is_err() {
+                    pos = saved;
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_mtl_file(
+    path: &std::path::Path,
+    out: &mut std::collections::HashMap<String, MtlDef>,
+) {
+    let Ok(raw_bytes) = std::fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&raw_bytes);
+    let mtl_dir = path.parent();
+    let mut current_name: Option<String> = None;
+
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (kw, rest) = match line.find(char::is_whitespace) {
+            Some(idx) => (&line[..idx], line[idx..].trim()),
+            None => (line, ""),
+        };
+        let kw_low = kw.to_ascii_lowercase();
+        if kw_low == "newmtl" {
+            if !rest.is_empty() {
+                current_name = Some(rest.to_string());
+                out.entry(rest.to_string()).or_default();
+            }
+            continue;
+        }
+        let Some(name) = current_name.as_deref() else {
+            continue;
+        };
+        let Some(def) = out.get_mut(name) else {
+            continue;
+        };
+        match kw_low.as_str() {
+            "kd" => {
+                let mut it = rest.split_whitespace();
+                if let Some(c) = obj_vec3(&mut it) {
+                    def.color = Some([
+                        c.x.clamp(0.0, 1.0),
+                        c.y.clamp(0.0, 1.0),
+                        c.z.clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+            "ke" => {
+                let mut it = rest.split_whitespace();
+                if let Some(c) = obj_vec3(&mut it) {
+                    def.emissive_color = Some([
+                        c.x.clamp(0.0, 1.0),
+                        c.y.clamp(0.0, 1.0),
+                        c.z.clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+            "d" => {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                    if v.is_finite() {
+                        def.transparency = (1.0 - v).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            "tr" => {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                    if v.is_finite() {
+                        def.transparency = v.clamp(0.0, 1.0);
+                    }
+                }
+            }
+            "map_kd" => {
+                if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                    def.diffuse_texture = Some(b);
+                }
+            }
+            "map_bump" | "bump" | "norm" => {
+                if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                    def.normal_texture = Some(b);
+                }
+            }
+            "map_pr" | "map_ns" => {
+                if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                    def.roughness_texture = Some(b);
+                }
+            }
+            "map_pm" => {
+                if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                    def.metalness_texture = Some(b);
+                }
+            }
+            "map_ke" => {
+                if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                    def.emissive_texture = Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a Wavefront OBJ file into per-group / per-material [`ObjMeshPart`]s,
+/// supporting `o`, `g`, `mtllib`, and `usemtl` with safe relative `.mtl` and
+/// texture loading from `base_dir`.
+pub fn parse_obj_scene(
+    bytes: &[u8],
+    base_dir: Option<&std::path::Path>,
+) -> Result<Vec<ObjMeshPart>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut vcols: Vec<glam::Vec4> = Vec::new();
+    let mut vnorms: Vec<Vec3> = Vec::new();
+    let mut vtex: Vec<Vec2> = Vec::new();
+    let mut materials: std::collections::HashMap<String, MtlDef> = std::collections::HashMap::new();
+
+    let mut current_group = String::new();
+    let mut current_mtl: Option<String> = None;
+    let mut buckets: Vec<(String, Option<String>, TriBuilder)> = Vec::new();
+    let mut bucket_map: std::collections::HashMap<(String, Option<String>), usize> =
+        std::collections::HashMap::new();
+
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let err = |msg: &str| format!("obj line {}: {msg}", lineno + 1);
+        match it.next() {
+            Some("v") => {
+                verts.push(obj_vec3(&mut it).ok_or_else(|| err("bad vertex"))?);
+                let rest: Vec<f32> = it.map_while(|s| s.parse::<f32>().ok()).collect();
+                vcols.push(
+                    match rest.as_slice() {
+                        [r, g, b, a, ..] => glam::Vec4::new(*r, *g, *b, *a),
+                        [r, g, b] => glam::Vec4::new(*r, *g, *b, 1.0),
+                        _ => glam::Vec4::ONE,
+                    }
+                    .clamp(glam::Vec4::ZERO, glam::Vec4::ONE),
+                );
+            }
+            Some("vn") => vnorms.push(obj_vec3(&mut it).ok_or_else(|| err("bad normal"))?),
+            Some("vt") => {
+                let mut f = || it.next().map(str::parse::<f32>);
+                let u = f()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| err("bad texture coordinate"))?;
+                let v = f()
+                    .unwrap_or(Ok(0.0))
+                    .map_err(|_| err("bad texture coordinate"))?;
+                vtex.push(Vec2::new(u, 1.0 - v));
+            }
+            Some("o") | Some("g") => {
+                let name = line[1..].trim();
+                if !name.is_empty() {
+                    current_group = name.to_string();
+                }
+            }
+            Some("mtllib") => {
+                if let Some(dir) = base_dir {
+                    let lib_rel = line["mtllib".len()..].trim();
+                    if let Some(mtl_path) = safe_obj_rel_path(dir, lib_rel) {
+                        parse_mtl_file(&mtl_path, &mut materials);
+                    }
+                }
+            }
+            Some("usemtl") => {
+                let mtl = line["usemtl".len()..].trim();
+                current_mtl = (!mtl.is_empty()).then(|| mtl.to_string());
+            }
+            Some("f") => {
+                let mut corners: Vec<(Vec3, Option<Vec3>, Vec2, glam::Vec4)> = Vec::new();
+                for tok in it {
+                    let mut parts = tok.split('/');
+                    let vi = parts.next().unwrap_or("");
+                    let vt = parts.next().filter(|s| !s.is_empty());
+                    let vn = parts.next().filter(|s| !s.is_empty());
+                    let pi = obj_index(vi, verts.len())
+                        .ok_or_else(|| err(&format!("bad vertex index {tok:?}")))?;
+                    let (p, col) = (verts[pi], vcols[pi]);
+                    let n = match vn {
+                        Some(s) => Some(
+                            obj_index(s, vnorms.len())
+                                .map(|i| vnorms[i])
+                                .ok_or_else(|| err(&format!("bad normal index {tok:?}")))?,
+                        ),
+                        None => None,
+                    };
+                    let t = match vt {
+                        Some(s) => obj_index(s, vtex.len())
+                            .map(|i| vtex[i])
+                            .ok_or_else(|| err(&format!("bad texture index {tok:?}")))?,
+                        None => Vec2::ZERO,
+                    };
+                    corners.push((p, n, t, col));
+                }
+                if corners.len() < 3 {
+                    return Err(err("face with fewer than 3 vertices"));
+                }
+                let key = (current_group.clone(), current_mtl.clone());
+                let b_idx = *bucket_map.entry(key.clone()).or_insert_with(|| {
+                    let idx = buckets.len();
+                    buckets.push((key.0, key.1, TriBuilder::with_capacity(0)));
+                    idx
+                });
+                let out = &mut buckets[b_idx].2;
+                for i in 1..corners.len() - 1 {
+                    let c = [corners[0], corners[i], corners[i + 1]];
+                    out.push(c.map(|c| c.0), c.map(|c| c.1), c.map(|c| c.2));
+                    out.push_colors(c.map(|c| c.3));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Count how many buckets share each group name so multi-material groups get distinct names.
+    let mut group_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (g, _, tb) in &buckets {
+        if !tb.positions.is_empty() {
+            *group_counts.entry(g.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (group, mtl_name, tb) in buckets {
+        if tb.positions.is_empty() {
+            continue;
+        }
+        let multi_in_group = group_counts.get(&group).copied().unwrap_or(0) > 1;
+        let name = match (group.is_empty(), mtl_name.as_deref()) {
+            (false, Some(m)) if multi_in_group => format!("{group}_{m}"),
+            (false, _) => group,
+            (true, Some(m)) => m.to_string(),
+            (true, None) => "Mesh".to_string(),
+        };
+        let mtl = mtl_name.as_deref().and_then(|m| materials.get(m));
+        let color = mtl.and_then(|m| m.color.or(m.emissive_color));
+        parts.push(ObjMeshPart {
+            name,
+            mesh: tb.finish(),
+            color,
+            diffuse_texture: mtl.and_then(|m| m.diffuse_texture.clone()),
+            normal_texture: mtl.and_then(|m| m.normal_texture.clone()),
+            roughness_texture: mtl.and_then(|m| m.roughness_texture.clone()),
+            metalness_texture: mtl.and_then(|m| m.metalness_texture.clone()),
+            emissive_texture: mtl.and_then(|m| m.emissive_texture.clone()),
+            transparency: mtl.map(|m| m.transparency).unwrap_or(0.0),
+        });
+    }
+
+    if parts.is_empty() {
+        return Err("not a Roblox mesh, and no OBJ faces found".into());
+    }
+    Ok(parts)
+}
+
 // ---------------------------------------------------------------------------
 // Shared output
 // ---------------------------------------------------------------------------
@@ -2953,6 +3330,76 @@ mod v4_skinned_encoder_tests {
             assert_eq!(skin.corner_bones[i * 3][0], i as u16);
             assert!((skin.corner_weights[i * 3][0] - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn parse_obj_scene_splits_groups_and_loads_mtl_textures() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio_obj_scene_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tex")).unwrap();
+
+        let diffuse = b"PNG_DIFFUSE_BYTES".to_vec();
+        let normal = b"PNG_NORMAL_BYTES".to_vec();
+        let rough = b"PNG_ROUGH_BYTES".to_vec();
+        let metal = b"PNG_METAL_BYTES".to_vec();
+        let emissive = b"PNG_EMISSIVE_BYTES".to_vec();
+        std::fs::write(dir.join("tex/diff.png"), &diffuse).unwrap();
+        std::fs::write(dir.join("tex/norm.png"), &normal).unwrap();
+        std::fs::write(dir.join("tex/rough.png"), &rough).unwrap();
+        std::fs::write(dir.join("tex/metal.png"), &metal).unwrap();
+        std::fs::write(dir.join("tex/emit.png"), &emissive).unwrap();
+
+        let mtl = "newmtl MatA
+Kd 0.8 0.4 0.2
+d 0.75
+map_Kd tex/diff.png
+map_Bump -bm 1.0 tex/norm.png
+map_Pr tex/rough.png
+map_Pm tex/metal.png
+map_Ke tex/emit.png
+
+newmtl MatB
+Kd 0.1 0.2 0.9
+Tr 0.5
+";
+        std::fs::write(dir.join("scene.mtl"), mtl).unwrap();
+
+        let obj = "mtllib scene.mtl
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 2 0 0
+v 3 0 0
+v 2 1 0
+o Body
+usemtl MatA
+f 1 2 3
+g Trim
+usemtl MatB
+f 4 5 6
+";
+        let parts = parse_obj_scene(obj.as_bytes(), Some(&dir)).expect("parse_obj_scene");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, "Body");
+        assert_eq!(parts[0].mesh.positions.len(), 3);
+        assert_eq!(parts[0].color, Some([0.8, 0.4, 0.2]));
+        assert!((parts[0].transparency - 0.25).abs() < 1e-5);
+        assert_eq!(parts[0].diffuse_texture.as_deref(), Some(diffuse.as_slice()));
+        assert_eq!(parts[0].normal_texture.as_deref(), Some(normal.as_slice()));
+        assert_eq!(parts[0].roughness_texture.as_deref(), Some(rough.as_slice()));
+        assert_eq!(parts[0].metalness_texture.as_deref(), Some(metal.as_slice()));
+        assert_eq!(parts[0].emissive_texture.as_deref(), Some(emissive.as_slice()));
+
+        assert_eq!(parts[1].name, "Trim");
+        assert_eq!(parts[1].mesh.positions.len(), 3);
+        assert_eq!(parts[1].color, Some([0.1, 0.2, 0.9]));
+        assert!((parts[1].transparency - 0.5).abs() < 1e-5);
+        assert!(parts[1].diffuse_texture.is_none());
     }
 }
 

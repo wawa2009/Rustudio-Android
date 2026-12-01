@@ -574,3 +574,9 @@ mod tests {
         assert!(list.boards.is_empty());
     }
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    STATES.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    BOARDS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    BUTTONS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+}

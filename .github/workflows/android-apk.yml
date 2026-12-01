@@ -199,17 +199,68 @@ jobs:
           name: raw-apk-x64
           path: dist
 
-      - name: Compile fresh classes.dex
+      - name: Fetch optional Discord Social SDK (private repo)
+        env:
+          DISCORD_SDK_TOKEN: ${{ secrets.DISCORD_SDK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DISCORD_SDK_TOKEN:-}" ]; then
+            git -c http.userAgent="rustudio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/GoyDevv/rustudio-discord-sdk.git" /tmp/discord-sdk
+            mkdir -p crates/rustudio-android/discord_sdk
+            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
+            rm -rf /tmp/discord-sdk
+            echo "Discord Social SDK fetched from private repo"
+          else
+            echo "DISCORD_SDK_TOKEN not set; building Universal APK without Discord Social SDK"
+          fi
+
+      - name: Compile fresh classes.dex (with Discord Social SDK + AndroidX Custom Tabs JARs)
         run: |
           set -euo pipefail
           ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
           D8="$ANDROID_HOME/build-tools/33.0.2/d8"
-          mkdir -p /tmp/java-classes /tmp/dex-out
+          mkdir -p /tmp/java-classes /tmp/dex-out /tmp/androidx-deps dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
             crates/rustudio-android/java/com/logosforgestudios/rustudio/RustudioActivity.java
+          DISCORD_JARS=()
+          if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
+            DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
+            if [ -f crates/rustudio-android/discord_sdk/libwebrtc.jar ]; then
+              DISCORD_JARS+=(crates/rustudio-android/discord_sdk/libwebrtc.jar)
+            fi
+            # Download AndroidX Browser (Custom Tabs) + Core transitive deps required by
+            # com.discord.socialsdk.AuthenticationActivity and ForegroundService.
+            fetch_aar() {
+              local name="$1" url="$2"
+              curl -fsSL "$url" -o "/tmp/androidx-deps/${name}.aar"
+              unzip -o -p "/tmp/androidx-deps/${name}.aar" classes.jar > "/tmp/androidx-deps/${name}.jar"
+              DISCORD_JARS+=("/tmp/androidx-deps/${name}.jar")
+            }
+            fetch_jar() {
+              local name="$1" url="$2"
+              curl -fsSL "$url" -o "/tmp/androidx-deps/${name}.jar"
+              DISCORD_JARS+=("/tmp/androidx-deps/${name}.jar")
+            }
+            GM="https://dl.google.com/dl/android/maven2"
+            MC="https://repo1.maven.org/maven2"
+            fetch_aar browser-1.8.0 "$GM/androidx/browser/browser/1.8.0/browser-1.8.0.aar"
+            fetch_aar core-1.13.1 "$GM/androidx/core/core/1.13.1/core-1.13.1.aar"
+            fetch_jar annotation-jvm-1.8.1 "$GM/androidx/annotation/annotation-jvm/1.8.1/annotation-jvm-1.8.1.jar"
+            fetch_aar annotation-experimental-1.4.0 "$GM/androidx/annotation/annotation-experimental/1.4.0/annotation-experimental-1.4.0.aar"
+            fetch_jar collection-jvm-1.4.0 "$GM/androidx/collection/collection-jvm/1.4.0/collection-jvm-1.4.0.jar"
+            fetch_jar concurrent-futures-1.1.0 "$GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar"
+            fetch_aar interpolator-1.0.0 "$GM/androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0.aar"
+            fetch_aar versionedparcelable-1.1.1 "$GM/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar"
+            fetch_aar lifecycle-runtime-2.6.2 "$GM/androidx/lifecycle/lifecycle-runtime/2.6.2/lifecycle-runtime-2.6.2.aar"
+            fetch_jar lifecycle-common-2.6.2 "$GM/androidx/lifecycle/lifecycle-common/2.6.2/lifecycle-common-2.6.2.jar"
+            fetch_jar arch-core-common-2.2.0 "$GM/androidx/arch/core/core-common/2.2.0/core-common-2.2.0.jar"
+            fetch_jar listenablefuture-1.0 "$MC/com/google/guava/listenablefuture/1.0/listenablefuture-1.0.jar"
+            fetch_jar kotlin-stdlib-1.8.22 "$MC/org/jetbrains/kotlin/kotlin-stdlib/1.8.22/kotlin-stdlib-1.8.22.jar"
+          fi
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/rustudio/*.class
-          cp /tmp/dex-out/classes.dex dist/classes.dex
+            /tmp/java-classes/com/logosforgestudios/rustudio/*.class "${DISCORD_JARS[@]}"
+          cp /tmp/dex-out/classes*.dex dist/dex/
+          ls -lh dist/dex/
 
       - name: Merge arm64 + x64 into Universal APK, 4KB align & sign
         id: pack
@@ -227,9 +278,50 @@ jobs:
           MERGED="dist/merged-universal.apk"
           FINAL="dist/rustudio-v${VER}-universal-release.apk"
 
-          python3 - "$ARM64" "$X64" "$MERGED" "dist/classes.dex" << 'PY'
-          import sys, zipfile
-          arm64_apk, x64_apk, dst, dex_path = sys.argv[1:5]
+          # Patch AndroidManifest.xml with <queries> (CustomTabsService, IDiscordRpcService,
+          # com.discord) and translucent theme on AuthenticationActivity, since xbuild e67b501
+          # does not support these fields in manifest.yaml.
+          curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" -o /tmp/apktool.jar
+          java -jar /tmp/apktool.jar d -s -f "$ARM64" -o /tmp/apk-decoded
+          python3 - /tmp/apk-decoded/AndroidManifest.xml << 'PYMANIFEST'
+          import sys, xml.etree.ElementTree as ET
+          path = sys.argv[1]
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID_NS)
+          tree = ET.parse(path)
+          root = tree.getroot()
+          a_name = f"{{{ANDROID_NS}}}name"
+          a_theme = f"{{{ANDROID_NS}}}theme"
+
+          # 1. Set translucent theme on Discord AuthenticationActivity
+          for act in root.findall("./application/activity"):
+              if act.attrib.get(a_name) == "com.discord.socialsdk.AuthenticationActivity":
+                  act.attrib[a_theme] = "@android:style/Theme.Translucent.NoTitleBar"
+
+          # 2. Ensure <queries> declares CustomTabsService, IDiscordRpcService, and com.discord
+          queries = root.find("queries")
+          if queries is None:
+              queries = ET.Element("queries")
+              app_el = root.find("application")
+              idx = list(root).index(app_el) if app_el is not None else len(root)
+              root.insert(idx, queries)
+          for action_name in (
+              "android.support.customtabs.action.CustomTabsService",
+              "com.discord.socialsdk.rpc.IDiscordRpcService",
+          ):
+              intent_el = ET.SubElement(queries, "intent")
+              ET.SubElement(intent_el, "action", {a_name: action_name})
+          ET.SubElement(queries, "package", {a_name: "com.discord"})
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PYMANIFEST
+          java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk
+          unzip -o -p /tmp/apk-manifest-patched.apk AndroidManifest.xml > /tmp/patched-AndroidManifest.xml
+
+          python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" "/tmp/patched-AndroidManifest.xml" << 'PY'
+          import pathlib, sys, zipfile
+          arm64_apk, x64_apk, dst, dex_path, patched_manifest = sys.argv[1:6]
+          patched_manifest_bytes = pathlib.Path(patched_manifest).read_bytes()
           stored = (".so", ".arsc", "classes.dex")
           written = set()
 
@@ -248,7 +340,8 @@ jobs:
                       continue
                   zi = zipfile.ZipInfo(n)
                   zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
-                  zout.writestr(zi, zarm.read(n))
+                  data = patched_manifest_bytes if n == "AndroidManifest.xml" else zarm.read(n)
+                  zout.writestr(zi, data)
                   written.add(n)
 
               # Merge x86_64 native libraries from x64 APK
@@ -261,11 +354,22 @@ jobs:
                   zout.writestr(zi, zx64.read(n))
                   written.add(n)
 
-              # Pack fresh uncompressed classes.dex
-              zi = zipfile.ZipInfo("classes.dex")
-              zi.compress_type = zipfile.ZIP_STORED
-              with open(dex_path, "rb") as f:
-                  zout.writestr(zi, f.read())
+              # Bundle Discord Social SDK native libraries (uncompressed for 4KB alignment)
+              import pathlib
+              for abi in ("arm64-v8a", "x86_64"):
+                  so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
+                  dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
+                  if so_src.is_file() and dst_name not in written:
+                      zi = zipfile.ZipInfo(dst_name)
+                      zi.compress_type = zipfile.ZIP_STORED
+                      zout.writestr(zi, so_src.read_bytes())
+                      written.add(dst_name)
+
+              # Pack fresh uncompressed classes*.dex
+              for dex_file in sorted(pathlib.Path(dex_path).glob("classes*.dex")):
+                  zi = zipfile.ZipInfo(dex_file.name)
+                  zi.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(zi, dex_file.read_bytes())
           PY
 
           "$ZIPALIGN" -p -f 4 "$MERGED" "$FINAL"
@@ -292,7 +396,7 @@ jobs:
           fi
 
           "$APKSIGNER" verify --verbose "$FINAL"
-          rm -f "$ARM64" "$X64" "$MERGED" "dist/classes.dex"
+          rm -rf "$ARM64" "$X64" "$MERGED" "dist/dex"
 
       - name: Verify Universal APK contents (arm64-v8a + x86_64)
         run: |
@@ -314,6 +418,17 @@ jobs:
                   assert z.getinfo(s).compress_type == zipfile.ZIP_STORED, f"{s} not stored"
               print("VERIFIED UNIVERSAL APK:", apk, "libs:", sos)
           PY
+          AAPT2="$ANDROID_HOME/build-tools/33.0.2/aapt2"
+          MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/rustudio-v${{ steps.pack.outputs.version }}-universal-release.apk" --file AndroidManifest.xml)
+          for needle in \
+            "com.discord.socialsdk.AuthenticationActivity" \
+            "discord-1576945794349662238" \
+            "android.support.customtabs.action.CustomTabsService" \
+            "com.discord.socialsdk.rpc.IDiscordRpcService" \
+            "com.discord"; do
+            grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
+          done
+          echo "VERIFIED AndroidManifest.xml Discord OAuth2 + queries entries" 
 
       - name: Upload Universal Release APK
         uses: actions/upload-artifact@v4

@@ -571,6 +571,15 @@ impl Stream {
 /// GUI object (VideoFrame / VideoDisplay) → the stream key it shows.
 static SURFACES: Mutex<Option<HashMap<Ref, Ref>>> = Mutex::new(None);
 
+pub fn clear_cache() {
+    if let Ok(mut g) = SURFACES.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+            m.shrink_to_fit();
+        }
+    }
+}
+
 pub fn set_surface(gui: Ref, key: Option<Ref>) {
     if let Ok(mut g) = SURFACES.lock() {
         let m = g.get_or_insert_with(HashMap::new);

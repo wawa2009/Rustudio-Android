@@ -420,6 +420,7 @@ pub struct PluginUi {
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
     layout_sent: HashMap<Ref, GuiBox>,
+    layout_sources_sig: u64,
     ui_rev_seen: u64,
     had_play: bool,
     /// workspace.CurrentCamera as last written from the editor's view
@@ -707,7 +708,10 @@ impl Editor {
             let doc: *mut Document = edit_doc(self);
             // SAFETY: as in plugin_widget_ui.
             let doc = unsafe { &mut *doc };
-            self.plugins.with_edit(doc, |rt| fire_inputs(rt, late, active_mouse, None));
+            self.plugins.with_edit(doc, |rt| {
+                fire_inputs(rt, late, active_mouse, None);
+                rt.spawn_global("__rs_input_frame_end", vec![Value::Number(0.0)]);
+            });
         }
         let play_now = self.game.play.is_some();
         let ui_rev = self.plugins.ui_rev();
@@ -728,111 +732,117 @@ impl Editor {
             self.plugin_ui.core.sync_plugin(doc, &marks);
             return;
         }
+        let discover = ui_rev != self.plugin_ui.ui_rev_seen || play_now || self.plugin_ui.had_play;
         self.plugin_ui.ui_rev_seen = ui_rev;
         self.plugin_ui.had_play = play_now;
-        let items = self.plugins.ui_items();
-        // RUSTUDIO_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
-        if debug_on {
-            for it in &items {
-                if let UiKind::Button { id, text, .. } = &it.kind {
-                    let line = format!("[plugin-debug] button id={id:?} text={text:?}");
-                    if self.plugin_ui.debug_seen.insert(line.clone()) {
-                        eprintln!("{line}");
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut contexts: Vec<Where> = vec![Where::Edit];
+        if discover || debug_on {
+            let items = self.plugins.ui_items();
+            // RUSTUDIO_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
+            if debug_on {
+                for it in &items {
+                    if let UiKind::Button { id, text, .. } = &it.kind {
+                        let line = format!("[plugin-debug] button id={id:?} text={text:?}");
+                        if self.plugin_ui.debug_seen.insert(line.clone()) {
+                            eprintln!("{line}");
+                        }
                     }
                 }
             }
-        }
-        let names: HashMap<PluginId, String> = self.plugins.loaded().into_iter().map(|p| (p.id, p.name)).collect();
-        // Every DataModel's widgets: the edit VM's, and the Play copies'.
-        let mut sets: Vec<(Where, Vec<super::UiItem>)> = vec![(Where::Edit, items)];
-        for side in self.game.play_sides() {
-            let its = if self.game.has_play_worker() {
-                self.plugins.play_widgets(side)
-            } else {
-                self.game.play_side_lua(side)
-                    .and_then(|l| l.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui.clone()))
-                    .unwrap_or_default()
-            };
-            sets.push((Where::Play(side), its));
-        }
-        if self.game.play.is_none() {
-            // (a session ended: its widgets' state goes with it)
-            self.plugin_ui.play_q = Default::default();
-            self.plugin_ui.play_sent = Default::default();
-            *play_laid() = None;
-        }
-        let mut seen: HashSet<usize> = HashSet::new();
-        for (at, items) in &sets {
-            let at = *at;
-            for it in items {
-                let (id, state) = match &it.kind {
-                    UiKind::DockWidget { id, info } => (id.clone(), info.initial_dock_state.clone()),
-                    UiKind::QWidget { id, .. } => (id.clone(), "Float".to_string()),
-                    _ => continue,
-                };
-                let Some(pname) = names.get(&it.plugin) else { continue };
-                let key = format!("{}_{pname}_{id}", context_prefix(at));
-                let float = match &it.kind {
-                    UiKind::DockWidget { info, .. } => [info.float_x as f32, info.float_y as f32],
-                    UiKind::QWidget { float_x, float_y, .. } => [*float_x as f32, *float_y as f32],
-                    _ => [0.0, 0.0],
-                };
-                let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
-                    Some(i) => i,
-                    None => {
-                        let full: &'static str = Box::leak(format!("{KEY_PREFIX}{key}").into_boxed_str());
-                        reg().slots.push(RegSlot {
-                            key: full,
-                            state: state.clone(),
-                            title: String::new(),
-                            float,
-                        });
-                        self.plugin_ui.slots.push(Slot {
-                            key: key.clone(),
-                            at,
-                            r: Ref::none(),
-                            plugin: None,
-                            state: state.clone(),
-                            gui: plugin_gui(),
-                            open: false,
-                            want: false,
-                            enabled: false,
-                            asked: None,
-                            drawn: 0,
-                            rect: None,
-                            focused: false,
-                            fix_left: 4,
-                            win: None,
-                            last_fix_rect: None,
-                            hover_stale: false,
-                            synced_visible: false,
-                        });
-                        self.plugin_ui.slots.len() - 1
+            if discover {
+                let names: HashMap<PluginId, String> = self.plugins.loaded().into_iter().map(|p| (p.id, p.name)).collect();
+                // Every DataModel's widgets: the edit VM's, and the Play copies'.
+                let mut sets: Vec<(Where, Vec<super::UiItem>)> = vec![(Where::Edit, items)];
+                for side in self.game.play_sides() {
+                    let its = if self.game.has_play_worker() {
+                        self.plugins.play_widgets(side)
+                    } else {
+                        self.game.play_side_lua(side)
+                            .and_then(|l| l.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui.clone()))
+                            .unwrap_or_default()
+                    };
+                    sets.push((Where::Play(side), its));
+                }
+                if self.game.play.is_none() {
+                    // (a session ended: its widgets' state goes with it)
+                    self.plugin_ui.play_q = Default::default();
+                    self.plugin_ui.play_sent = Default::default();
+                    *play_laid() = None;
+                }
+                for (at, items) in &sets {
+                    let at = *at;
+                    for it in items {
+                        let (id, state) = match &it.kind {
+                            UiKind::DockWidget { id, info } => (id.clone(), info.initial_dock_state.clone()),
+                            UiKind::QWidget { id, .. } => (id.clone(), "Float".to_string()),
+                            _ => continue,
+                        };
+                        let Some(pname) = names.get(&it.plugin) else { continue };
+                        let key = format!("{}_{pname}_{id}", context_prefix(at));
+                        let float = match &it.kind {
+                            UiKind::DockWidget { info, .. } => [info.float_x as f32, info.float_y as f32],
+                            UiKind::QWidget { float_x, float_y, .. } => [*float_x as f32, *float_y as f32],
+                            _ => [0.0, 0.0],
+                        };
+                        let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
+                            Some(i) => i,
+                            None => {
+                                let full: &'static str = Box::leak(format!("{KEY_PREFIX}{key}").into_boxed_str());
+                                reg().slots.push(RegSlot {
+                                    key: full,
+                                    state: state.clone(),
+                                    title: String::new(),
+                                    float,
+                                });
+                                self.plugin_ui.slots.push(Slot {
+                                    key: key.clone(),
+                                    at,
+                                    r: Ref::none(),
+                                    plugin: None,
+                                    state: state.clone(),
+                                    gui: plugin_gui(),
+                                    open: false,
+                                    want: false,
+                                    enabled: false,
+                                    asked: None,
+                                    drawn: 0,
+                                    rect: None,
+                                    focused: false,
+                                    fix_left: 4,
+                                    win: None,
+                                    last_fix_rect: None,
+                                    hover_stale: false,
+                                    synced_visible: false,
+                                });
+                                self.plugin_ui.slots.len() - 1
+                            }
+                        };
+                        seen.insert(idx);
+                        let s = &mut self.plugin_ui.slots[idx];
+                        if s.r != it.r {
+                            // (a reloaded plugin's new widget, or a new Play
+                            // session's: same panel, fresh GUI state)
+                            reg().live.remove(&s.r);
+                            s.r = it.r;
+                            s.gui = plugin_gui();
+                            s.focused = false;
+                            s.synced_visible = false;
+                        }
+                        s.plugin = Some(it.plugin);
+                        s.state = state.clone();
+                        if let Some(rs) = reg().slots.get_mut(idx) {
+                            rs.state = state;
+                            rs.float = float;
+                        }
                     }
-                };
-                seen.insert(idx);
-                let s = &mut self.plugin_ui.slots[idx];
-                if s.r != it.r {
-                    // (a reloaded plugin's new widget, or a new Play
-                    // session's: same panel, fresh GUI state)
-                    reg().live.remove(&s.r);
-                    s.r = it.r;
-                    s.gui = plugin_gui();
-                    s.focused = false;
-                    s.synced_visible = false;
                 }
-                s.plugin = Some(it.plugin);
-                s.state = state.clone();
-                if let Some(rs) = reg().slots.get_mut(idx) {
-                    rs.state = state;
-                    rs.float = float;
-                }
+                contexts = sets.iter().map(|(a, _)| *a).collect();
             }
         }
         let front = self.plugin_front();
         let mut titles: Vec<(usize, String, bool)> = Vec::new();
-        for (at, _) in &sets {
-            let at = *at;
+        for &at in &contexts {
             let Some(doc) = self.plugin_context_doc(at) else {
                 for slot in self.plugin_ui.slots.iter_mut().filter(|s| s.at == at) {
                     slot.want = false;
@@ -847,7 +857,7 @@ impl Editor {
                 if s.at != at {
                     continue;
                 }
-                if !seen.contains(&i) {
+                if discover && !seen.contains(&i) {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
@@ -874,7 +884,6 @@ impl Editor {
             }
         }
         // Widgets of a DataModel that is gone (a Play session stopped).
-        let contexts: Vec<Where> = sets.iter().map(|(a, _)| *a).collect();
         for s in self.plugin_ui.slots.iter_mut().filter(|s| !contexts.contains(&s.at)) {
             if s.r.is_some() {
                 reg().live.remove(&s.r);
@@ -1341,11 +1350,6 @@ impl Editor {
             } else {
                 None
             };
-            let q = if adorn_hot && !over_gui {
-                &mut self.plugin_ui.late
-            } else {
-                &mut self.plugin_ui.queue
-            };
             let (delta, uis_wheel) = ctx.input(|i| {
                 let w: f32 = i
                     .raw
@@ -1360,7 +1364,7 @@ impl Editor {
             });
             let gp = over_gui || adorn_handles;
             if delta != egui::Vec2::ZERO || !was_over {
-                q.push(In::Uis {
+                self.plugin_ui.queue.push(In::Uis {
                     state: "Change",
                     uit: "MouseMovement",
                     key: "Unknown".into(),
@@ -1370,7 +1374,7 @@ impl Editor {
                 });
             }
             if uis_wheel != 0.0 {
-                q.push(In::Uis {
+                self.plugin_ui.queue.push(In::Uis {
                     state: "Change",
                     uit: "MouseWheel",
                     key: "Unknown".into(),
@@ -1379,7 +1383,12 @@ impl Editor {
                     gp,
                 });
             }
-            push_buttons(ctx, q, deferred, gp, xy);
+            let btn_q = if adorn_handles && !over_gui {
+                &mut self.plugin_ui.late
+            } else {
+                &mut self.plugin_ui.queue
+            };
+            push_buttons(ctx, btn_q, deferred, gp, xy);
         }
         if !(active && pointer.is_some() && !over_gui) {
             // (a release outside still ends a press the mouse had)
@@ -1544,16 +1553,35 @@ impl Editor {
     pub(super) fn prepare_plugin_ui_flush(&mut self) -> PluginUiFlush {
         self.plugin_ui.frame += 1;
         let frame = self.plugin_ui.frame;
-        let has_edit_slots = self
-            .plugin_ui
-            .slots
-            .iter()
-            .any(|s| s.at == Where::Edit && (s.drawn + 2 >= frame || s.open || s.enabled) && !s.gui.layout.is_empty());
+        let mut any_layout_changed = self.plugin_ui.core.take_layout_change();
+        let world = self.game.play.is_none() && !self.game.gui.layout.is_empty();
+        if self.game.play.is_none() && self.game.gui.take_layout_change() {
+            any_layout_changed = true;
+        }
+        let mut has_edit_slots = false;
+        let mut active_sig: u64 = u64::from(world);
+        for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
+            if s.at != Where::Edit {
+                continue;
+            }
+            if s.gui.take_layout_change() {
+                any_layout_changed = true;
+            }
+            if (s.drawn + 2 >= frame || s.open || s.enabled) && !s.gui.layout.is_empty() {
+                has_edit_slots = true;
+                active_sig = active_sig.wrapping_mul(31).wrapping_add(i as u64 + 2);
+            }
+        }
+        if active_sig != self.plugin_ui.layout_sources_sig {
+            self.plugin_ui.layout_sources_sig = active_sig;
+            any_layout_changed = true;
+        }
         // Layout of every GUI drawn in the edit viewport (world SurfaceGui /
         // BillboardGui and StarterGui from `game.gui`), overlaid with CoreGui
         // and open plugin dock widgets.
-        let world = self.game.play.is_none() && !self.game.gui.layout.is_empty();
-        let layout = if !has_edit_slots && !world {
+        let layout = if !any_layout_changed {
+            None
+        } else if !has_edit_slots && !world {
             if self.plugin_ui.core.layout != self.plugin_ui.layout_sent {
                 let l = self.plugin_ui.core.layout.clone();
                 self.plugin_ui.layout_sent = l.clone();

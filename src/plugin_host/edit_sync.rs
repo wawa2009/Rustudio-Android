@@ -155,6 +155,10 @@ impl EditSync {
 
     pub fn after_frame(&mut self, d: &mut Document) -> bool {
         let root = d.dom.root_ref();
+        let current_camera = d.workspace().and_then(|ws| match d.prop(ws, "CurrentCamera") {
+            Some(rbx_dom_weak::types::Variant::Ref(r)) if d.exists(r) => Some(r),
+            _ => None,
+        });
         let mut touched = false;
         if let Marks::Some(list) = d.marks_for(Reader::Plugins) {
             let mut sink = Pending::default();
@@ -177,7 +181,14 @@ impl EditSync {
                         }
                     }
                     Mark::Prop(r, name) => {
-                        let t = (r == root || self.parents.contains_key(&r))
+                        let is_current_camera_view_prop = current_camera == Some(r)
+                            && d.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera")
+                            && matches!(
+                                name.as_str(),
+                                "CFrame" | "Focus" | "FieldOfView" | "CameraType" | "ViewportSize"
+                            );
+                        let t = !is_current_camera_view_prop
+                            && (r == root || self.parents.contains_key(&r))
                             && !self.was_in_unsaved_service(d, r)
                             && !rustudio_core::doc::in_unsaved_service(d, r);
                         if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
@@ -280,5 +291,29 @@ impl Pending {
             }
         }
         lent
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::ustr;
+
+    #[test]
+    fn current_camera_view_props_do_not_dirty() {
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let cam = doc.ensure_current_camera().expect("current camera");
+        let mut sync = EditSync::default();
+        let _ = sync.take(&mut doc);
+
+        for prop in ["CFrame", "Focus", "FieldOfView", "CameraType", "ViewportSize"] {
+            doc.mark_prop(cam, ustr(prop));
+        }
+        assert!(!sync.after_frame(&mut doc), "CurrentCamera view props must not mark touched");
+
+        doc.mark_prop(cam, ustr("Name"));
+        assert!(sync.after_frame(&mut doc), "non-view CurrentCamera prop should still mark touched");
     }
 }

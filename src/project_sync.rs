@@ -127,6 +127,7 @@ pub fn open(file: &Path) -> Result<(Document, ProjectState), String> {
     }
     st.map.insert(dm, tree.origin.unwrap_or(Origin::Node { project: file, json_path: Vec::new() }));
     doc.mark_all();
+    doc.mark_saved_at(doc.revision);
     // The project reader starts from here: what loading did isn't an edit.
     let _ = doc.marks_for(doc::Reader::Project);
     st.watch();
@@ -776,5 +777,21 @@ mod tests {
         std::fs::remove_file(repo.join(".git/HEAD")).unwrap();
         assert_eq!(project::repo_root_below_for_test(&proj, None), std::fs::canonicalize(&proj).unwrap());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_project_starts_clean() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-clean-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"CleanProj","tree":{"$className":"DataModel","ServerScriptService":{"Main":{"$path":"src/Main.server.luau"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/Main.server.luau"), "print('hi')\n").unwrap();
+        let (doc, _st) = open(&dir.join("default.project.json")).unwrap();
+        assert!(!doc.dirty(), "freshly opened project must start clean");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -170,7 +170,12 @@ public class RustudioActivity extends NativeActivity {
                         if (insets != null) {
                             if (Build.VERSION.SDK_INT >= 30) {
                                 boolean visible = insets.isVisible(WindowInsets.Type.ime());
-                                int bottom = Math.max(0, insets.getInsets(WindowInsets.Type.ime()).bottom);
+                                int imeBottom = Math.max(0, insets.getInsets(WindowInsets.Type.ime()).bottom);
+                                int navBottom = Math.max(0, insets.getInsets(WindowInsets.Type.navigationBars()).bottom);
+                                // Subtract bottom navigation bar inset so a floating keyboard
+                                // (which only brings up the nav bar) reports 0 layout height
+                                // instead of triggering docked-keyboard layout shifts.
+                                int bottom = visible ? Math.max(0, imeBottom - navBottom) : 0;
                                 try {
                                     nativeImeVisibility(visible, bottom);
                                 } catch (Throwable ignored) {
@@ -673,6 +678,7 @@ public class RustudioActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
         harvestHistoricalExitReasons();
+        applyDarkFullscreenWindow();
         super.onCreate(savedInstanceState);
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
@@ -689,6 +695,17 @@ public class RustudioActivity extends NativeActivity {
         captureView.setClickable(false);
         addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
         installCapturedPointerListenerIfNeeded(captureView);
+        initDiscordSocialSdk();
+    }
+
+    private void initDiscordSocialSdk() {
+        try {
+            Class<?> initClass = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
+            java.lang.reflect.Method setActivity = initClass.getMethod("setEngineActivity", android.app.Activity.class);
+            setActivity.invoke(null, this);
+        } catch (Throwable t) {
+            android.util.Log.w("RustudioDiscord", "DiscordSocialSdkInit failed", t);
+        }
     }
 
     private boolean hasAnyPhysicalHardwareMouse() {

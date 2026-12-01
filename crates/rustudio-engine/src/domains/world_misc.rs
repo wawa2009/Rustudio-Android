@@ -561,3 +561,13 @@ mod tests {
         runtime.leave();
     }
 }
+
+pub(super) fn clear_doc(doc_id: u64) {
+    JOIN.with(|m| {
+        m.borrow_mut().remove(&doc_id);
+    });
+    WIREFRAMES.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    DRAG_FNS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    DRAG_CONSTRAINTS.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+    DRAG.with(|m| m.borrow_mut().retain(|(d, _), _| *d != doc_id));
+}

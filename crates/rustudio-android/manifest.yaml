@@ -157,6 +157,21 @@ android:
                   path_pattern: ".*\\.rbxmx"
                 - scheme: file
                   path_pattern: ".*\\..*\\.rbxmx"
+        # Discord Social SDK OAuth2 PKCE callback activity.
+        # Note: xbuild (e67b501) uses #[serde(deny_unknown_fields)] on both
+        # AndroidManifest and Activity, so `queries` and per-activity `theme`
+        # are not accepted in manifest.yaml; .github/workflows/android-apk.yml
+        # patches `<queries>` (CustomTabsService, IDiscordRpcService, com.discord)
+        # and `android:theme="@android:style/Theme.Translucent.NoTitleBar"` into
+        # the compiled AndroidManifest.xml during the universal-apk job.
+        - name: com.discord.socialsdk.AuthenticationActivity
+          exported: true
+          launch_mode: singleTask
+          intent_filters:
+            - actions: [android.intent.action.VIEW]
+              categories: [android.intent.category.DEFAULT, android.intent.category.BROWSABLE]
+              data:
+                - scheme: "discord-1576945794349662238"
   # api-dump.json ships in the APK's assets/ and is copied to the app's
   # files dir at first start (src/android/assets.rs), where
   # paths::resource finds it.

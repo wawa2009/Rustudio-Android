@@ -919,6 +919,16 @@ pub fn forget_parts(parts: impl IntoIterator<Item = Ref>) {
     }
 }
 
+/// Clears all EditableMesh-to-part link entries (called on place reset / Play stop).
+pub fn clear_links() {
+    if let Ok(mut g) = LINKS.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+            m.shrink_to_fit();
+        }
+    }
+}
+
 /// Number of linked parts (checks).
 pub fn link_count() -> usize {
     LINKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len())

@@ -239,6 +239,63 @@ pub struct PublishedBanner {
     pub version: Option<u64>,
 }
 
+/// Burst debounce window before auto-opening the Team Create Sync Warning Dialog.
+const SYNC_DIALOG_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// Category of a Team Create synchronization issue shown in [`SyncWarningDialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncIssueKind {
+    EditFailed,
+    PropertySkipped,
+    EditRejected,
+    IncompleteJoin,
+    UnsyncedEdit,
+}
+
+impl SyncIssueKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncIssueKind::EditFailed => "Edit failed",
+            SyncIssueKind::PropertySkipped => "Property skipped",
+            SyncIssueKind::EditRejected => "Edit rejected",
+            SyncIssueKind::IncompleteJoin => "Incomplete join",
+            SyncIssueKind::UnsyncedEdit => "Not synchronized",
+        }
+    }
+
+    pub fn is_error(self) -> bool {
+        matches!(self, SyncIssueKind::EditFailed | SyncIssueKind::EditRejected)
+    }
+}
+
+/// One deduplicated Team Create sync failure or warning entry.
+#[derive(Debug, Clone)]
+pub struct SyncIssue {
+    pub kind: SyncIssueKind,
+    pub path: String,
+    pub property: Option<String>,
+    pub reason: String,
+    pub count: usize,
+    pub server_id: Option<u64>,
+    pub instance_ref: Option<rbx_types::Ref>,
+}
+
+/// Interactive Team Create Sync Warning / Failure Dialog state.
+#[derive(Debug, Clone)]
+pub struct SyncWarningDialog {
+    pub issues: Vec<SyncIssue>,
+    pub dismissed_at_count: usize,
+    pub manually_opened: bool,
+}
+
+fn split_sync_message(message: &str) -> (String, Option<String>, String) {
+    if let Some((left, right)) = message.split_once(": ") {
+        (left.to_string(), None, right.to_string())
+    } else {
+        ("Team Create".to_string(), None, message.to_string())
+    }
+}
+
 struct SaveJob {
     document: u64,
     revision: u64,
@@ -292,6 +349,12 @@ struct LiveView {
     sent: std::collections::VecDeque<(std::time::Instant,String)>,
     /// Edits that were not sent at all this session.
     unsynced: Vec<String>,
+    /// Structured deduplicated sync issues for the Sync Warning Dialog.
+    sync_issues: Vec<SyncIssue>,
+    /// 350ms burst debounce timer for auto-opening the Sync Warning Dialog.
+    sync_dialog_debounce: Option<std::time::Instant>,
+    /// Total issue occurrence count acknowledged by the user.
+    sync_dialog_ack_count: usize,
     /// Referents sent via `LiveOp::Create` so failed creates can be unbound.
     created_ids: HashSet<u64>,
     collaborators: HashSet<rbx_types::Ref>,
@@ -311,6 +374,46 @@ impl LiveView {
         if !self.unsynced.contains(&message) {
             self.unsynced.push(message);
         }
+    }
+
+    fn record_sync_issue(
+        &mut self,
+        kind: SyncIssueKind,
+        path: String,
+        property: Option<String>,
+        reason: String,
+        server_id: Option<u64>,
+        instance_ref: Option<rbx_types::Ref>,
+    ) {
+        if let Some(existing) = self.sync_issues.iter_mut().find(|issue| {
+            issue.kind == kind
+                && issue.path == path
+                && issue.property == property
+                && issue.reason == reason
+        }) {
+            existing.count += 1;
+            if existing.server_id.is_none() {
+                existing.server_id = server_id;
+            }
+            if existing.instance_ref.is_none() {
+                existing.instance_ref = instance_ref;
+            }
+        } else {
+            self.sync_issues.push(SyncIssue {
+                kind,
+                path,
+                property,
+                reason,
+                count: 1,
+                server_id,
+                instance_ref,
+            });
+        }
+        self.sync_dialog_debounce = Some(std::time::Instant::now());
+    }
+
+    fn total_sync_issue_count(&self) -> usize {
+        self.sync_issues.iter().map(|i| i.count).sum()
     }
 }
 
@@ -387,6 +490,8 @@ pub struct CloudUi {
     pub last_saved: Option<(u64, VersionType)>,
     /// Publish-complete modal with Open in Roblox / Web / Console buttons.
     pub published_banner: Option<PublishedBanner>,
+    /// Interactive Team Create Sync Warning / Failure Dialog.
+    pub sync_dialog: Option<SyncWarningDialog>,
     window_title: String,
     /// `--open-roblox` / `--roblox-picker`: done once the session is checked.
     pub open_when_ready: Option<(u64, Option<u64>, bool)>,
@@ -447,6 +552,21 @@ fn disconnect_codes_name_the_server_reason() {
 }
 
 impl CloudUi {
+    /// Whether any cloud window or blocking modal dialog is currently open.
+    pub fn has_modal_open(&self) -> bool {
+        self.open
+            || self.live_collaborators_open
+            || self.settings_open
+            || self.conflict.is_some()
+            || self.confirm_copy_save.is_some()
+            || self.save_error.is_some()
+            || self.avatar_sync_warning.is_some()
+            || self.published_banner.is_some()
+            || self.confirm_revert.is_some()
+            || self.sync_dialog.is_some()
+            || self.join.is_some()
+    }
+
     pub fn new() -> Self {
         let (tx, rx) = channel();
         CloudUi {
@@ -496,6 +616,7 @@ impl CloudUi {
             avatar_sync_warning: None,
             last_saved: None,
             published_banner: None,
+            sync_dialog: None,
             window_title: String::new(),
             open_when_ready: None,
             confirm_copy_save: None,
@@ -626,6 +747,7 @@ impl CloudUi {
     /// Ends the live session (its worker stops).
     pub fn drop_live(&mut self) {
         self.live = None;
+        self.sync_dialog = None;
     }
 
     /// Opens still waiting on their worker are ignored when they answer.
@@ -1315,7 +1437,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
-                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
+                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
             }
@@ -1447,11 +1569,15 @@ impl Editor {
         let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, marks, &mut || session.allocate_id().map_err(|e| e.to_string()));
         for message in plan.skipped {
             self.warn(format!("Team Create: not synchronized: {message}"));
+            let (path, prop, reason) = split_sync_message(&message);
+            live.record_sync_issue(SyncIssueKind::PropertySkipped, path, prop, reason, None, None);
             live.record_unsynced(message);
         }
         for message in plan.unsynced {
             live.sync_failed = true;
             self.warn(format!("Team Create: not synchronized: {message}"));
+            let (path, prop, reason) = split_sync_message(&message);
+            live.record_sync_issue(SyncIssueKind::UnsyncedEdit, path, prop, reason, None, None);
             live.record_unsynced(message);
         }
         for op in plan.ops {
@@ -1489,6 +1615,14 @@ impl Editor {
                 Err(error) => {
                     live.sync_failed = true;
                     self.warn(format!("Team Create: {label} was not sent: {error}"));
+                    live.record_sync_issue(
+                        SyncIssueKind::EditFailed,
+                        label.clone(),
+                        None,
+                        error.to_string(),
+                        None,
+                        None,
+                    );
                     live.record_unsynced(label);
                 }
             }
@@ -1561,6 +1695,14 @@ impl Editor {
                 rustudio_core::doc::Marks::All => {
                     live.sync_failed = true;
                     live.record_unsynced("a burst of edits too large for the change journal".into());
+                    live.record_sync_issue(
+                        SyncIssueKind::EditFailed,
+                        "Change journal".into(),
+                        None,
+                        "Too many edits at once to synchronize; keep a local copy and reopen the live place".into(),
+                        None,
+                        None,
+                    );
                     self.error("Team Create: too many edits at once to synchronize; keep a local copy and reopen the live place");
                 }
             }
@@ -1699,6 +1841,15 @@ impl Editor {
                                 log::warn!("Team Create (place={}): {message} ({id:#x})", live.place);
                                 self.error(format!("Team Create: {message}"));
                                 live.sync_failed = true;
+                                let (path, prop, reason) = split_sync_message(&message);
+                                live.record_sync_issue(
+                                    SyncIssueKind::EditFailed,
+                                    path,
+                                    prop,
+                                    reason,
+                                    Some(*id),
+                                    live.model.reference(*id),
+                                );
                                 live.record_unsynced(message);
                             }
                         }
@@ -1939,40 +2090,79 @@ impl Editor {
                     // join that ended early, not as a place or engine bug.
                     let parked = live.model.parked_count();
                     if parked > 0 {
+                        let sample = live.model.parked_sample(3).join(", ");
                         self.warn(format!(
-                            "Team Create: {parked} instance{} arrived without a parent and {} not in the place: {}. Reopen the place (or open a saved .rbxl) before playing.",
+                            "Team Create: {parked} instance{} arrived without a parent and {} not in the place: {sample}. Reopen the place (or open a saved .rbxl) before playing.",
                             if parked == 1 { "" } else { "s" },
                             if parked == 1 { "is" } else { "are" },
-                            live.model.parked_sample(3).join(", ")
                         ));
+                        live.record_sync_issue(
+                            SyncIssueKind::IncompleteJoin,
+                            format!(
+                                "{parked} parked instance{}",
+                                if parked == 1 { "" } else { "s" }
+                            ),
+                            None,
+                            format!(
+                                "Arrived without a parent and {} not in the place: {sample}. Reopen the place before playing.",
+                                if parked == 1 { "is" } else { "are" }
+                            ),
+                            None,
+                            None,
+                        );
                     }
                 }
                 LiveEvent::Identity(user) => live.owner_user = Some(user),
                 LiveEvent::EditRejected(message) => {
                     live.sync_failed = true;
                     self.fail_live_save(&mut live, "The Team Create server rejected a local edit during the save");
+                    live.record_sync_issue(
+                        SyncIssueKind::EditRejected,
+                        "Team Create Save".into(),
+                        None,
+                        message.clone(),
+                        None,
+                        None,
+                    );
                     self.error(format!("Team Create: {message}"));
                 }
                 LiveEvent::EditFailed { id, error } => {
                     live.sync_failed = true;
+                    let instance_ref = live.model.reference(id);
                     if live.created_ids.contains(&id)
                         && (error.starts_with("Class ")
                             || error.contains("was not created")
                             || error == "The live schema is not ready")
                     {
                         live.created_ids.remove(&id);
-                        if let Some(r) = live.model.reference(id) {
+                        if let Some(r) = instance_ref {
                             live.model.unbind(r);
                         }
                     }
                     let what = live.labels.get(&id).cloned().unwrap_or_else(|| format!("instance {id:#x}"));
                     self.error(format!("Team Create: {what} did not reach the server: {error}"));
+                    live.record_sync_issue(
+                        SyncIssueKind::EditFailed,
+                        what.clone(),
+                        None,
+                        error.clone(),
+                        Some(id),
+                        instance_ref,
+                    );
                     live.record_unsynced(format!("{what}: {error}"));
                 }
                 LiveEvent::PropertySkipped { id, name, reason } => {
                     let what = live.labels.get(&id).cloned().unwrap_or_else(|| format!("instance {id:#x}"));
                     self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
                     if !reason.ends_with("is not replicated by this server") {
+                        live.record_sync_issue(
+                            SyncIssueKind::PropertySkipped,
+                            what.clone(),
+                            Some(name.clone()),
+                            reason.clone(),
+                            Some(id),
+                            live.model.reference(id),
+                        );
                         live.record_unsynced(format!("{what}.{name}: {reason}"));
                     }
                 }
@@ -2064,11 +2254,34 @@ impl Editor {
         for request in timed_out {live.script_commits.remove(&request);self.warn("The server has not confirmed the script commit; the local draft is retained");}
         if let Err(error)=live.drafts.flush_due() {self.warn(error);}
         if keep {
-            let active_sync = live.backlogged || !live.script_commits.is_empty() || live.last_activity.elapsed() < std::time::Duration::from_secs(2);
+            if let Some(since) = live.sync_dialog_debounce {
+                let total = live.total_sync_issue_count();
+                if since.elapsed() >= SYNC_DIALOG_DEBOUNCE {
+                    live.sync_dialog_debounce = None;
+                    if !live.sync_issues.is_empty() && total > live.sync_dialog_ack_count {
+                        self.cloud.sync_dialog = Some(SyncWarningDialog {
+                            issues: live.sync_issues.clone(),
+                            dismissed_at_count: live.sync_dialog_ack_count,
+                            manually_opened: false,
+                        });
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            } else if let Some(dialog) = self.cloud.sync_dialog.as_mut() {
+                if !live.sync_issues.is_empty() {
+                    dialog.issues = live.sync_issues.clone();
+                }
+            }
+            let active_sync = live.backlogged
+                || live.sync_dialog_debounce.is_some()
+                || !live.script_commits.is_empty()
+                || live.last_activity.elapsed() < std::time::Duration::from_secs(2);
             self.cloud.live = Some(live);
             let interval_ms = if active_sync { 16 } else { 200 };
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         } else {
+            self.cloud.sync_dialog = None;
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
         }
     }
@@ -2487,6 +2700,7 @@ impl Editor {
         self.cloud.avatar_sync_warning = None;
         self.cloud.confirm_copy_save = None;
         self.cloud.published_banner = None;
+        self.cloud.sync_dialog = None;
     }
 
     pub fn cloud_windows(&mut self, ctx: &egui::Context) {
@@ -2500,6 +2714,7 @@ impl Editor {
         self.avatar_sync_warning_modal(ctx);
         self.published_banner_modal(ctx);
         self.revert_version_modal(ctx);
+        self.sync_warning_modal(ctx);
         self.join_modal(ctx);
     }
 
@@ -3505,6 +3720,245 @@ impl Editor {
         }
     }
 
+    /// Opens the interactive Team Create Sync Warning / Failure Dialog from the
+    /// status bar badge or when sync issues accumulate.
+    pub(crate) fn open_sync_warning_dialog(&mut self) {
+        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(doc.id)) else {
+            return;
+        };
+        let mut issues = live.sync_issues.clone();
+        if issues.is_empty() {
+            for entry in live_status::lacking(doc, live) {
+                let (path, property, reason) = split_sync_message(&entry);
+                issues.push(SyncIssue {
+                    kind: SyncIssueKind::UnsyncedEdit,
+                    path,
+                    property,
+                    reason,
+                    count: 1,
+                    server_id: None,
+                    instance_ref: None,
+                });
+            }
+        }
+        if issues.is_empty() {
+            return;
+        }
+        self.cloud.sync_dialog = Some(SyncWarningDialog {
+            issues,
+            dismissed_at_count: live.sync_dialog_ack_count,
+            manually_opened: true,
+        });
+    }
+
+    fn sync_warning_modal(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.cloud.sync_dialog.clone() else { return };
+        let mut action: Option<u8> = None; // 0 = Continue Anyway, 1 = Retry, 2 = Cancel
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 32.0).clamp(260.0, 520.0);
+        let max_h = (screen.height() - 160.0).clamp(120.0, 340.0);
+        let has_error = dialog.issues.iter().any(|i| i.kind.is_error());
+        let total_occurrences: usize = dialog.issues.iter().map(|i| i.count).sum();
+
+        egui::Modal::new(egui::Id::new("tc_sync_warning_modal")).show(ctx, |ui| {
+            ui.set_max_width(max_w);
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                action = Some(2);
+            }
+            let title_color = if has_error { theme::ERROR } else { theme::WARN };
+            ui.label(
+                RichText::new(if has_error {
+                    "Team Create Sync Failure"
+                } else {
+                    "Team Create Sync Warning"
+                })
+                .strong()
+                .size(15.0)
+                .color(title_color),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} issue{} ({} total event{}) could not be synchronized with the Team Create server.",
+                    dialog.issues.len(),
+                    if dialog.issues.len() == 1 { "" } else { "s" },
+                    total_occurrences,
+                    if total_occurrences == 1 { "" } else { "s" },
+                ))
+                .small()
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("tc_sync_warning_scroll")
+                .max_height(max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for issue in &dialog.issues {
+                        egui::Frame::new()
+                            .fill(theme::PANEL_DARK)
+                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width((max_w - 24.0).max(200.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    let kind_color = if issue.kind.is_error() {
+                                        theme::ERROR
+                                    } else {
+                                        theme::WARN
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("[{}]", issue.kind.label()))
+                                            .small()
+                                            .strong()
+                                            .color(kind_color),
+                                    );
+                                    let target = match &issue.property {
+                                        Some(prop) if !issue.path.is_empty() => {
+                                            format!("{}.{prop}", issue.path)
+                                        }
+                                        Some(prop) => prop.clone(),
+                                        None => issue.path.clone(),
+                                    };
+                                    if !target.is_empty() {
+                                        ui.label(RichText::new(target).strong().color(theme::TEXT));
+                                    }
+                                    if issue.count > 1 {
+                                        ui.label(
+                                            RichText::new(format!("×{}", issue.count))
+                                                .small()
+                                                .strong()
+                                                .color(theme::WARN),
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(&issue.reason)
+                                        .small()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Continue Anyway")
+                    .on_hover_text("Dismiss this warning and allow saving despite the listed sync issues")
+                    .clicked()
+                {
+                    action = Some(0);
+                }
+                if ui
+                    .button("Retry")
+                    .on_hover_text("Reset failed edits and attempt to re-synchronize them with the server")
+                    .clicked()
+                {
+                    action = Some(1);
+                }
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Close this dialog for now; click the Team Create status badge to reopen")
+                    .clicked()
+                {
+                    action = Some(2);
+                }
+            });
+        });
+
+        match action {
+            Some(0) => {
+                // Continue Anyway: acknowledge issues and unblock saving without un-failing missing server IDs.
+                if let Some(live) = self.cloud.live.as_mut() {
+                    live.sync_dialog_ack_count = live.total_sync_issue_count();
+                    live.sync_dialog_debounce = None;
+                    live.sync_failed = false;
+                    let _ = live.session.reset_failed(Vec::new(), true);
+                }
+                self.cloud.sync_dialog = None;
+                self.info("Team Create: continuing despite sync warnings; click the status bar badge to review them");
+            }
+            Some(1) => {
+                // Retry: clear failed IDs on the worker and re-mark affected instances for re-sync.
+                let mut rejoin: Option<(u64, u64)> = None;
+                let mut retry_marks: Vec<(rbx_types::Ref, Option<String>)> = Vec::new();
+                if let Some(live) = self.cloud.live.as_mut() {
+                    let mut retry_ids: Vec<u64> = live
+                        .sync_issues
+                        .iter()
+                        .filter_map(|i| i.server_id)
+                        .collect();
+                    retry_ids.sort_unstable();
+                    retry_ids.dedup();
+                    let has_incomplete_join = live
+                        .sync_issues
+                        .iter()
+                        .any(|i| i.kind == SyncIssueKind::IncompleteJoin);
+                    for issue in &live.sync_issues {
+                        if let Some(r) = issue
+                            .instance_ref
+                            .or_else(|| issue.server_id.and_then(|id| live.model.reference(id)))
+                        {
+                            retry_marks.push((r, issue.property.clone()));
+                        }
+                    }
+                    let _ = live.session.reset_failed(retry_ids, true);
+                    live.sync_failed = false;
+                    live.unsynced.clear();
+                    live.sync_issues.clear();
+                    live.sync_dialog_ack_count = 0;
+                    live.sync_dialog_debounce = None;
+                    if has_incomplete_join && retry_marks.is_empty() {
+                        rejoin = Some((live.universe, live.place));
+                    }
+                }
+                self.cloud.sync_dialog = None;
+                if let Some((universe, place)) = rejoin {
+                    self.info("Team Create: rejoining live session to retry incomplete join…");
+                    self.open_team_create(universe, place);
+                } else {
+                    let mut marked = 0usize;
+                    for (r, prop) in retry_marks {
+                        if !self.game.doc.exists(r) {
+                            continue;
+                        }
+                        let on_server = self
+                            .cloud
+                            .live
+                            .as_ref()
+                            .is_some_and(|l| l.model.server_id(r).is_some());
+                        if let (Some(prop_name), true) = (prop, on_server) {
+                            self.game.doc.mark_prop(r, rbx_dom_weak::ustr(&prop_name));
+                        } else {
+                            self.game.doc.mark_tree(r);
+                        }
+                        marked += 1;
+                    }
+                    if marked > 0 {
+                        self.info(format!(
+                            "Team Create: retrying synchronization for {marked} item{}…",
+                            if marked == 1 { "" } else { "s" }
+                        ));
+                    } else {
+                        self.info("Team Create: cleared failed edit gate for retry");
+                    }
+                }
+            }
+            Some(_) => {
+                // Cancel: hide the dialog while keeping sync_failed and unsynced intact.
+                if let Some(live) = self.cloud.live.as_mut() {
+                    live.sync_dialog_ack_count = live.total_sync_issue_count();
+                    live.sync_dialog_debounce = None;
+                }
+                self.cloud.sync_dialog = None;
+            }
+            None => {}
+        }
+    }
+
     fn revert_version_modal(&mut self, ctx: &egui::Context) {
         let Some((universe_id, place_id, place_name, version)) = self.cloud.confirm_revert.clone() else {
             return;
@@ -4325,6 +4779,7 @@ impl Editor {
         let max_h = (screen.height() - 24.0).max(200.0);
         egui::Window::new("Open from Roblox")
             .open(&mut open)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .constrain_to(screen.shrink(8.0))
             .default_width(600.0f32.min(max_w))
@@ -4993,7 +5448,7 @@ pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTer
     let dom = if bytes.starts_with(b"<roblox!") {
         rbx_binary::from_reader(bytes).ok()?
     } else {
-        rbx_xml::from_reader_default(bytes).ok()?
+        rustudio_core::doc::Document::decode_xml(bytes).ok()?
     };
     let mut out = SavedPlaceTerrain::default();
     if let Some(ws) = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).find(|i| i.class.as_str() == "Workspace") {

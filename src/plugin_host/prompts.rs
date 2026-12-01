@@ -266,6 +266,7 @@ fn asset_config_ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
             }
             egui::Window::new("Asset Configuration")
                 .id(egui::Id::new(("plugin_asset_config", cfg.id)))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -417,6 +418,7 @@ pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
         for (id, ty, text) in p.borrow_mut().iter_mut() {
             egui::Window::new("Asset Configuration")
                 .id(egui::Id::new(("plugin_asset_picker", *id)))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {

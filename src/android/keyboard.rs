@@ -127,6 +127,11 @@ pub struct Keyboard {
     asked: Option<(Instant, KeyboardAnswer)>,
     /// Whether the soft keyboard is currently visible (including floating keyboards with height 0).
     visible: bool,
+    /// True once the current keyboard session has reported a docked bottom inset
+    /// (>= 20% of viewport height and >= 120 pt). Floating keyboards never set
+    /// this, so transient `visible=false, height=0` insets from floating Gboard
+    /// do not force-release TextBox/TextEdit focus.
+    seen_docked: bool,
     /// The height the panels make room for, in pixels (0: none).
     height_px: i32,
     /// The last state read, and how many times running it was read.
@@ -284,14 +289,17 @@ impl Keyboard {
             if in_open_grace {
                 self.unfocused_since = None;
             } else if now.duration_since(since) >= UNFOCUS_DEBOUNCE {
-                self.shown = false;
-                self.visible = false;
-                self.last_want = None;
-                self.suppress_reopen = None;
-                self.unwanted_since = None;
-                self.up_for = None;
-                self.zero_since = None;
-                self.opened_at = None;
+                if self.seen_docked || !self.shown {
+                    self.shown = false;
+                    self.visible = false;
+                    self.seen_docked = false;
+                    self.last_want = None;
+                    self.suppress_reopen = None;
+                    self.unwanted_since = None;
+                    self.up_for = None;
+                    self.zero_since = None;
+                    self.opened_at = None;
+                }
                 self.unfocused_since = None;
             }
         }
@@ -348,27 +356,15 @@ impl Keyboard {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Every frame, down (zero) or up: egui keeps the last inset given.
-        // Preserve display cutout safe-area insets on left/top/right/bottom when
-        // display_cutout_mode == "safe_pad".
-        let (cut_l, cut_t, cut_r, cut_b) =
-            if rustudio_core::rustudio_settings::display_cutout_mode() == "safe_pad" {
-                let ppp = ctx.pixels_per_point().max(0.5);
-                let px = super::jni::display_cutout_insets();
-                (
-                    (px[0].max(0) as f32) / ppp,
-                    (px[1].max(0) as f32) / ppp,
-                    (px[2].max(0) as f32) / ppp,
-                    (px[3].max(0) as f32) / ppp,
-                )
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
+        // Cutout padding is already rendered by `src/app.rs` (`cutout_pad_*` panels)
+        // when `display_cutout_mode == "safe_pad"`, so zero out cutout edges here to
+        // avoid double-padding and keep only the keyboard bottom inset.
         let kb_bottom = if self.over { 0.0 } else { self.room(ctx) };
         raw.safe_area_insets = Some(SafeAreaInsets(MarginF32 {
-            left: cut_l,
-            right: cut_r,
-            top: cut_t,
-            bottom: kb_bottom.max(cut_b),
+            left: 0.0,
+            right: 0.0,
+            top: 0.0,
+            bottom: kb_bottom,
         }));
     }
 
@@ -413,12 +409,15 @@ impl Keyboard {
             if want.is_some() {
                 self.up_for = want;
             }
+            if Self::height_is_docked_px(ctx, read.height_px) {
+                self.seen_docked = true;
+            }
             if !self.visible {
-                log::info!("soft keyboard up: {} px, {} ms after the focus", read.height_px, since_focus());
+                log::info!("soft keyboard up: {} px (docked={}), {} ms after the focus", read.height_px, self.seen_docked, since_focus());
                 self.visible = true;
                 self.set_height(read.height_px);
             } else if read.height_px != self.height_px && runs >= STEADY_READS {
-                log::info!("soft keyboard now {} px (was {})", read.height_px, self.height_px);
+                log::info!("soft keyboard now {} px (was {}, docked={})", read.height_px, self.height_px, self.seen_docked);
                 self.set_height(read.height_px);
             }
             return;
@@ -430,11 +429,21 @@ impl Keyboard {
         let Some(want) = want else {
             log::info!("soft keyboard down: nothing to type into");
             self.visible = false;
+            self.seen_docked = false;
             self.up_for = None;
             self.zero_since = None;
             self.set_height(0);
             return;
         };
+        // Floating keyboards (e.g. Gboard floating mode) never report a docked
+        // bottom inset and routinely report `visible=false, height=0` once
+        // detached into an overlay window. Never force-release focus for them.
+        if !self.seen_docked {
+            self.visible = false;
+            self.zero_since = None;
+            self.set_height(0);
+            return;
+        }
         if self.opened_at.is_some_and(|t| now.duration_since(t) < OPEN_GRACE) {
             self.zero_since = None;
             return;
@@ -460,6 +469,7 @@ impl Keyboard {
         }
         self.shown = false;
         self.visible = false;
+        self.seen_docked = false;
         self.last_want = None;
         self.suppress_reopen = Some(want);
         self.up_for = None;
@@ -488,6 +498,7 @@ impl Keyboard {
         match (want, self.shown) {
             (Some(w), false) => {
                 self.shown = true;
+                self.seen_docked = false;
                 self.opened_at = Some(now);
                 self.unfocused_since = None;
                 self.last_want = Some(w);
@@ -510,6 +521,7 @@ impl Keyboard {
                 let for_ms = now.duration_since(since);
                 if for_ms >= HIDE_AFTER {
                     self.shown = false;
+                    self.seen_docked = false;
                     self.opened_at = None;
                     self.last_want = None;
                     self.unwanted_since = None;
@@ -540,6 +552,23 @@ impl Keyboard {
         }
     }
 
+    fn height_is_docked_px(ctx: &egui::Context, height_px: i32) -> bool {
+        if height_px <= 0 {
+            return false;
+        }
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let h_pt = height_px as f32 / ppp;
+        let screen_h_pt = ctx.viewport_rect().height().max(1.0);
+        h_pt >= (screen_h_pt * 0.20).max(120.0)
+    }
+
+    /// True only when the IME is docked to the bottom edge (occupying >= 20% of
+    /// viewport height and >= 120 logical pt), never for floating keyboards or
+    /// nav-bar-only insets.
+    pub fn is_docked(&self, ctx: &egui::Context) -> bool {
+        Self::height_is_docked_px(ctx, self.height_px)
+    }
+
     /// The keyboard's height in points (0 while no room is made).
     pub fn height(&self, ctx: &egui::Context) -> f32 {
         if self.height_px <= 0 {
@@ -548,12 +577,14 @@ impl Keyboard {
         self.height_px as f32 / ctx.pixels_per_point().max(0.1)
     }
 
-    /// The keyboard's height plus the band of the text bar above it
-    /// (text_bar.rs: Cut / Copy / Paste / Select all), in points: what the
-    /// window's bottom gives up while the keyboard is up (0 while it is
-    /// down).
+    /// The keyboard's docked height in points: what the window's bottom gives up
+    /// while a docked keyboard is up (0 for floating keyboards or while down).
     pub fn room(&self, ctx: &egui::Context) -> f32 {
-        self.height(ctx)
+        if self.is_docked(ctx) {
+            self.height(ctx)
+        } else {
+            0.0
+        }
     }
 
     /// What the keyboard and the bar cover of the window while the

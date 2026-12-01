@@ -324,16 +324,28 @@ impl Game {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reset_place_assets();
         }
-        self.meshes = Default::default();
+        self.meshes.clear();
         self.textures = Default::default();
         self.clothing_meshes.clear();
         self.wrap_meshes.clear();
         self.wrap_warned.clear();
         self.draw_cache = Default::default();
         self.vf_draw_cache = Default::default();
+        self.terrain_drawn = None;
+        self.terrain_grass_chunks.clear();
+        self.terrain_grass_chunks.shrink_to_fit();
+        self.terrain_grass_built.clear();
+        self.terrain_grass_built.shrink_to_fit();
+        self.terrain_grass_density = -1.0;
+        self.terrain_grass_length = -1.0;
+        self.terrain_brushed = None;
+        self.effects = Default::default();
+        self.lighting = Default::default();
         self.assets.clear_memory();
         self.gui.clear_textures();
+        rustudio_core::assets::clear_place_generated();
         rustudio_core::assets::clear_static_caches();
+        rustudio_engine::runtime::clear_engine_caches();
         rustudio_engine::runtime::domains::media::clear_pcm_cache();
         rustudio_engine::bytecode_cache::clear_memory();
         rustudio_physics::physics_mesh::clear_shape_cache();

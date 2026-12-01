@@ -49,7 +49,7 @@ pub enum Indicator {
 /// drafts and commits in flight (a handful), not the place's instances: the
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
-fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+pub(super) fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.clone();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
     ids.extend(live.script_commits.values().map(|(script, _, _)| *script));
@@ -121,9 +121,17 @@ impl crate::app::Editor {
         (id == self.game.doc.id || self.game.play_saved_doc().is_some_and(|d| d.id == id)).then_some(live)
     }
 
+    /// True when the Start Page is visible over its placeholder document.
+    pub fn on_start_page(&self) -> bool {
+        self.start.visible && self.game.doc.id == self.start.doc_id
+    }
+
     /// What leaving the open document (closing, quitting, opening another)
     /// needs. See the module comment.
     pub(crate) fn leave_check(&self) -> Leave {
+        if self.on_start_page() {
+            return Leave::Free;
+        }
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let live = self.live_of_this_document().map(|l| lacking(doc, l));
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
@@ -162,7 +170,7 @@ impl crate::app::Editor {
                 if *n == 0 {
                     "Every edit is on the server; closing needs no save".to_string()
                 } else {
-                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); see team_create_status / the Output".to_string()
+                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); click to view sync details".to_string()
                 },
             ),
             Indicator::Paused { pending: n } => (
@@ -176,7 +184,19 @@ impl crate::app::Editor {
                 format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reopen the live place"),
             ),
         };
-        ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+        let clickable = matches!(state, Indicator::Connected { pending } if pending > 0)
+            || self.live_of_this_document().is_some_and(|l| !l.sync_issues.is_empty());
+        if clickable {
+            let response = ui
+                .add(egui::Button::new(egui::RichText::new(text).color(color)).frame(false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if response.clicked() {
+                self.open_sync_warning_dialog();
+            }
+        } else {
+            ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+        }
         ui.separator();
     }
 
@@ -221,5 +241,27 @@ mod tests {
     fn ordinary_documents_keep_the_unsaved_prompt() {
         assert_eq!(leave_decision(true, None, None), Leave::Ask { lacking: Vec::new(), note: String::new() });
         assert_eq!(leave_decision(false, None, None), Leave::Free);
+    }
+
+    #[test]
+    fn start_page_leaves_freely_even_when_dirty() {
+        let mut harness = crate::app::Harness::interactive();
+        harness.run.no_ui = true;
+        harness.no_plugins = true;
+        let mut app = crate::app::RustudioApp::new_in(
+            &egui::Context::default(),
+            None,
+            None,
+            None,
+            harness,
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = true;
+        ed.start.doc_id = ed.game.doc.id;
+        ed.game.doc.mark_all();
+        assert!(ed.game.doc.dirty());
+        assert!(ed.on_start_page());
+        assert_eq!(ed.leave_check(), Leave::Free);
     }
 }

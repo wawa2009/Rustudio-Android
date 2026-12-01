@@ -140,7 +140,7 @@ pub fn to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.starts_with(b"<roblox!") {
         return Ok(bytes.to_vec());
     }
-    let dom = rbx_xml::from_reader_default(bytes).map_err(|e| e.to_string())?;
+    let dom = rustudio_core::doc::Document::decode_xml(bytes)?;
     let mut out = Vec::new();
     rbx_binary::to_writer(&mut out, &dom, dom.root().children()).map_err(|e| e.to_string())?;
     Ok(out)

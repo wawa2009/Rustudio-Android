@@ -343,13 +343,24 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             u
         }
         Source::Inventory { group } => {
-            let owner = match group {
-                Some(g) => format!("group/{g}"),
-                None => format!("user/{user_id}"),
-            };
-            let mut u = format!("{tb}/v1/inventory/{owner}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=true&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
-            push_cursor(&mut u, cursor);
-            u
+            if let Some(g) = group {
+                // Roblox's /v1/inventory/ endpoint only exists for `user/{id}` (calling
+                // `/v1/inventory/group/{g}/...` returns 404 "This asset doesn't exist").
+                // Group inventory categories route through `/v1/creations/group/{g}/{type}`.
+                let mut u = format!(
+                    "{tb}/v1/creations/group/{g}/{}?limit=25&separateModelsAndPackages=true",
+                    r.kind.creations_name()
+                );
+                if !q.is_empty() {
+                    u.push_str(&format!("&keyword={q}"));
+                }
+                push_cursor(&mut u, cursor);
+                u
+            } else {
+                let mut u = format!("{tb}/v1/inventory/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}&includeOnlyVerifiedCreators=true&querySource=0&tags=&uiSortIntent=Relevance&excludeGroupCreations=true&originalUserQuery={q}&originalCorrection=", r.kind.api());
+                push_cursor(&mut u, cursor);
+                u
+            }
         }
         Source::Recent => {
             let mut u = format!("{tb}/v1/recent/user/{user_id}/{}?keyword={q}&sortType=Relevance&limit={PAGE_SIZE}", r.kind.api());
@@ -632,6 +643,8 @@ pub mod tests {
         assert!(list_url(&inv, 77, Some("c")).ends_with("&cursor=c"));
         let g = ListReq { source: Source::Creations { group: Some(5) }, ..ListReq::store(Kind::MeshPart, "") };
         assert_eq!(list_url(&g, 77, None), "https://apis.roblox.com/toolbox-service/v1/creations/group/5/MeshPart?limit=25&separateModelsAndPackages=true");
+        let ginv = ListReq { source: Source::Inventory { group: Some(5) }, kind: Kind::Audio, query: String::new(), ..r.clone() };
+        assert_eq!(list_url(&ginv, 77, None), "https://apis.roblox.com/toolbox-service/v1/creations/group/5/Audio?limit=25&separateModelsAndPackages=true");
         let rec = ListReq { source: Source::Recent, ..ListReq::store(Kind::Model, "") };
         assert!(list_url(&rec, 77, None).starts_with("https://apis.roblox.com/toolbox-service/v1/recent/user/77/model?"));
         let home = ListReq { source: Source::Home("trending".into()), ..ListReq::store(Kind::Model, "") };

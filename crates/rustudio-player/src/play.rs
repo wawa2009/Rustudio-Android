@@ -486,13 +486,29 @@ pub struct PlaySession {
     /// The client refs of the physics skip set (play_game.rs `own_parts`),
     /// with the fingerprint of the set and map sizes it was mapped from.
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
+    /// Reusable per-frame scratch buffers for Playtest hot loops.
+    scratch_skip: rustc_hash::FxHashSet<Ref>,
+    scratch_state_names: HashMap<Ref, &'static str>,
+    scratch_map_s2c: rustudio_core::RefMap,
 }
 
 impl PlaySession {
+    pub(crate) fn push_state_log(&mut self, name: String) {
+        const MAX_STATE_LOG: usize = 256;
+        if self.state_log.len() >= MAX_STATE_LOG {
+            let drop_n = self.state_log.len() + 1 - MAX_STATE_LOG;
+            self.state_log.drain(0..drop_n);
+        }
+        self.state_log.push(name);
+    }
+
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),
             own_client: Default::default(),
+            scratch_skip: Default::default(),
+            scratch_state_names: Default::default(),
+            scratch_map_s2c: Default::default(),
             mode,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
@@ -1421,6 +1437,15 @@ impl Game {
         self.doc.selection = s.saved_sel.clone();
         self.cam = s.saved_cam.clone();
         self.scene = rustudio_render::scene::Scene::default();
+        self.vf_scene = rustudio_render::scene::Scene::viewport_frames();
+        self.vf_draw_cache = Default::default();
+        self.draw_cache = Default::default();
+        self.effects = Default::default();
+        self.gui.clear_textures();
+        self.gui.on_document_changed();
+        self.assets.clear_memory();
+        self.textures.trim();
+        rustudio_engine::runtime::clear_engine_caches();
         host.document_changed(&self.doc);
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
@@ -3757,6 +3782,9 @@ impl Game {
             }
         }
         if let Some(pending) = self.play.as_mut().and_then(|s| s.pending_frame.take()) {
+            if let Some(s) = self.play.as_mut() {
+                s.scratch_skip = pending.skip;
+            }
             dt += pending.deferred_dt;
             self.server_front();
             // (Before the batch's poses land: a script's move of the player's
@@ -3855,6 +3883,7 @@ impl Game {
 
         // 1. Server script changes from last frame reach physics.
         let sc = rustudio_core::bench::scope("p1_physics_sync");
+        let physics_sync_mark: u64;
         {
             let Some(s) = self.play.as_mut() else {
                 drop(sc);
@@ -3867,6 +3896,7 @@ impl Game {
             };
             let vel = std::mem::take(&mut w.velocity_requests);
             s.physics.sync(&mut self.doc);
+            physics_sync_mark = self.doc.journal_end();
             s.physics.set_streaming_visibility(
                 s.map.streaming_collider_revision(),
                 s.map.unstreamed_parts(),
@@ -3936,7 +3966,9 @@ impl Game {
             let _s = rustudio_core::bench::scope("p2_stepped_sync");
             if let Some(s) = self.play.as_mut() {
                 let vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
-                s.physics.sync(&mut self.doc);
+                if self.doc.journal_end() != physics_sync_mark {
+                    s.physics.sync(&mut self.doc);
+                }
                 if let Some(c) = s.other_doc.as_mut() {
                     s.physics.follow_client(&self.doc, c, &s.map.c2s);
                 }
@@ -3984,8 +4016,15 @@ impl Game {
         let mut physics = s.physics.0.take().expect("physics is ready");
         physics.set_realtime(realtime);
         let queued = if realtime {
-            let skip = physics.skip.clone();
-            physics.start_frame(&mut self.doc, dt).map(|job| (job, skip))
+            let mut skip = std::mem::take(&mut s.scratch_skip);
+            skip.clone_from(&physics.skip);
+            match physics.start_frame(&mut self.doc, dt) {
+                Ok(job) => Ok((job, skip)),
+                Err(physics) => {
+                    s.scratch_skip = skip;
+                    Err(physics)
+                }
+            }
         } else {
             Err(physics)
         };
@@ -4038,7 +4077,7 @@ impl Game {
             char_touches = std::mem::take(&mut o.touches);
             state_change = o.state_change;
             if let (Some((_, next)), Some(s)) = (state_change, self.play.as_mut()) {
-                s.state_log.push(next.enum_name().to_string());
+                s.push_state_log(next.enum_name().to_string());
             }
             seat_change = o.seat_change.take();
             move_event = o.move_event;
@@ -4139,10 +4178,13 @@ impl Game {
         let time = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
         let mut state_names: HashMap<Ref, &'static str> = self
             .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref())
-            .map(|c| HashMap::from([(c.humanoid, c.state.enum_name())]))
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.scratch_state_names))
             .unwrap_or_default();
+        state_names.clear();
+        if let Some(c) = self.play.as_ref().and_then(|s| s.character.as_ref()) {
+            state_names.insert(c.humanoid, c.state.enum_name());
+        }
         // The other Humanoids (play_npc.rs): their states and this frame's
         // StateChanged / Running / Climbing / Swimming events.
         let npc_events: Vec<npc::NpcEvent> = match self.play.as_mut() {
@@ -4166,7 +4208,8 @@ impl Game {
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
-                    w.velocities = phase.velocities.iter().map(|(k, v)| (*k, *v)).collect();
+                    w.velocities.clear();
+                    w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
                     w.humanoid_states.clone_from(&phase.state_names);
                 }
                 phase.fire_touches(rt, None);
@@ -4222,7 +4265,7 @@ impl Game {
         let (mode, dt, realtime) = (phase.mode, phase.dt, phase.realtime);
         let (humanoid_server, seat_server) = (phase.humanoid_server, phase.seat_server);
         let velocities = std::mem::take(&mut phase.velocities);
-        let state_names = std::mem::take(&mut phase.state_names);
+        let mut state_names = std::mem::take(&mut phase.state_names);
         let sc = rustudio_core::bench::scope("p6_client_lua");
         if mode == RunMode::Play {
             let prep = rustudio_core::bench::scope("p6a_prep");
@@ -4234,11 +4277,15 @@ impl Game {
                 .as_ref()
                 .and_then(|s| s.character.as_ref())
                 .and_then(|c| c.seat);
-            let map_s2c: rustudio_core::RefMap = self
+            let mut map_s2c: rustudio_core::RefMap = self
                 .play
-                .as_ref()
-                .map(|s| {
-                    let full = &s.map.s2c;
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.scratch_map_s2c))
+                .unwrap_or_default();
+            map_s2c.clear();
+            if let Some(s) = self.play.as_ref() {
+                let full = &s.map.s2c;
+                map_s2c.extend(
                     phase.part_touches
                         .iter()
                         .flat_map(|(a, b, _)| [*a, *b])
@@ -4248,10 +4295,9 @@ impl Game {
                         .chain(velocities.keys().copied())
                         .chain(state_names.keys().copied())
                         .chain(s.character.as_ref().map(|c| c.rig.root))
-                        .filter_map(|r| full.get(&r).map(|c| (r, *c)))
-                        .collect()
-                })
-                .unwrap_or_default();
+                        .filter_map(|r| full.get(&r).map(|c| (r, *c))),
+                );
+            }
             let (crs, cuis) = match self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
                 Some(cd) => {
                     let r = cd.dom.root_ref();
@@ -4271,10 +4317,6 @@ impl Game {
                 .map(|s| std::mem::take(&mut s.client_touches))
                 .unwrap_or_default();
             let humanoid_client = humanoid_server.and_then(|h| map_s2c.get(&h).copied());
-            let client_states = state_names
-                .iter()
-                .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v)))
-                .collect();
             let (gui_events, gui_layout, mouse_events, menu_events, menu_open) =
                 match self.play.as_mut() {
                     Some(s) => (
@@ -4339,23 +4381,11 @@ impl Game {
                 .map(|s| s.gamepads.poll(accepts_gamepad))
                 .unwrap_or_default();
             // Moving parts' velocities on the client, its own character's too.
-            let client_velocities: rustc_hash::FxHashMap<Ref, Vec3> = {
-                let mut v: rustc_hash::FxHashMap<Ref, Vec3> = velocities
-                    .iter()
-                    .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v)))
-                    .collect();
-                if let Some((root, vel)) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.character.as_ref())
-                    .map(|c| (c.rig.root, c.velocity))
-                {
-                    if let Some(cr) = map_s2c.get(&root) {
-                        v.insert(*cr, vel);
-                    }
-                }
-                v
-            };
+            let char_root_vel = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map(|c| (c.rig.root, c.velocity));
             // What the client simulates itself (parts its scripts made or
             // cloned) reads the client world's motion, as in Studio.
             let client_own = self
@@ -4363,8 +4393,6 @@ impl Game {
                 .as_ref()
                 .map(|s| s.client_sim.own_motion(&s.map.c2s))
                 .unwrap_or_default();
-            let mut client_velocities = client_velocities;
-            client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
             drop(prep);
             let vehicle_input: Option<(Ref, Ref, f32, f32)> = current_seat
                 .filter(|&seat| self.doc.class_of(seat).as_deref() == Some("VehicleSeat"))
@@ -4431,7 +4459,18 @@ impl Game {
                     }
                 }
                 if let Some(mut w) = rt.world_mut() {
-                    w.velocities = client_velocities;
+                    w.velocities.clear();
+                    w.velocities.extend(
+                        velocities
+                            .iter()
+                            .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v))),
+                    );
+                    if let Some((root, vel)) = char_root_vel {
+                        if let Some(cr) = map_s2c.get(&root) {
+                            w.velocities.insert(*cr, vel);
+                        }
+                    }
+                    w.velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
                     // Angular velocities / awake counts for the client's
                     // scripts (domains/world_part.rs reads them by document).
                     let _s = rustudio_core::bench::scope("p6b_mirror");
@@ -4441,8 +4480,18 @@ impl Game {
                         client_own.iter().map(|(r, m)| (*r, (m.1, m.2))),
                     );
                     drop(_s);
-                    w.keys_down = keys.clone();
-                    w.humanoid_states = client_states;
+                    w.keys_down.retain(|k| keys.contains(k));
+                    for k in keys.iter() {
+                        if !w.keys_down.contains(k) {
+                            w.keys_down.insert(k.clone());
+                        }
+                    }
+                    w.humanoid_states.clear();
+                    w.humanoid_states.extend(
+                        state_names
+                            .iter()
+                            .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v))),
+                    );
                     if !gui_layout.is_empty() {
                         // (the client's plugin widgets keep their boxes:
                         // plugin_host/widgets_ui.rs lays them out)
@@ -4785,6 +4834,12 @@ impl Game {
                 }
             });
             drop(lua_sc);
+            if let Some(s) = self.play.as_mut() {
+                map_s2c.clear();
+                s.scratch_map_s2c = map_s2c;
+                state_names.clear();
+                s.scratch_state_names = state_names;
+            }
             if let Some((seat, ti, tf, si, sf)) = vehicle_changed {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.apply_prop(seat, "Throttle", Variant::Int32(ti));
@@ -4940,7 +4995,7 @@ impl Game {
             .map(|c| c.humanoid);
         if my_humanoid.is_some_and(|h| died.contains(&h)) {
             if let Some(s) = self.play.as_mut() {
-                s.state_log.push("Dead".into());
+                s.push_state_log("Dead".into());
             }
             self.kill_character();
         }

@@ -366,3 +366,14 @@ pub(crate) mod util {
         d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
     }
 }
+
+/// Clears per-document thread-local state across world submodules when a Runtime drops.
+pub fn clear_doc(doc_id: u64) {
+    camera::clear_doc(doc_id);
+    constraints::clear_doc(doc_id);
+    controls::clear_doc(doc_id);
+    drag::clear_doc(doc_id);
+    misc::clear_doc(doc_id);
+    part::clear_doc(doc_id);
+    terrain::clear_doc(doc_id);
+}

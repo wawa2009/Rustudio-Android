@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Vec2};
@@ -586,8 +586,8 @@ mod c {
     pub const CHECK_MARK: Color32 = Color32::from_rgb(32, 34, 39);
 }
 
-const ROW_H: f32 = 22.0;
-const LIST_ROW_H: f32 = 30.0;
+const ROW_H: f32 = 28.0;
+const LIST_ROW_H: f32 = 34.0;
 const FONT: f32 = 12.0;
 
 #[derive(Default)]
@@ -665,6 +665,7 @@ impl Dialog {
         let mut open = true;
         let mut win = egui::Window::new("Studio Settings")
             .id(egui::Id::new("studio_settings_dialog"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(c::BG).inner_margin(egui::Margin::same(0)).corner_radius(0));
         if self.fill {
@@ -848,12 +849,15 @@ impl Dialog {
             .iter()
             .map(|&i| ui.fonts_mut(|f| f.layout_no_wrap(DEFS[i].label.to_string(), font.clone(), c::TEXT).size().x))
             .fold(0.0f32, f32::max);
-        let col = 22.0 + label_w + 8.0;
+        let col = (22.0 + label_w + 18.0).min((w * 0.54).max(160.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let mut cat = "";
         for &i in &rows {
             let d = &DEFS[i];
             if d.cat != cat {
+                if !cat.is_empty() {
+                    ui.add_space(6.0);
+                }
                 cat = d.cat;
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
                 let open = !self.collapsed.contains(&(self.page, cat));
@@ -897,7 +901,11 @@ impl Dialog {
         let ro = matches!(d.kind, Kind::ReadOnly);
         let tc = if ro { c::TEXT_DIM } else { c::TEXT };
         let font = FontId::proportional(FONT);
-        p.text(Pos2::new(r.min.x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, d.label, font.clone(), tc);
+        let label_rect = Rect::from_min_max(
+            Pos2::new(r.min.x + 22.0, inner.min.y),
+            Pos2::new((r.min.x + 22.0 + (col - 28.0).max(1.0)).min(r.min.x + col - 6.0), inner.max.y),
+        );
+        paint_clipped_label(ui, &p, label_rect, d.label, font.clone(), tc);
         let v = store().read().unwrap().vals[i].clone();
         let vx = r.min.x + col;
         let vr = Rect::from_min_max(Pos2::new(vx, inner.min.y), inner.max);
@@ -1006,8 +1014,8 @@ impl Dialog {
                 let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == i);
                 if editing {
                     let er = Rect::from_min_max(
-                        Pos2::new(tx - 2.0, inner.min.y + 1.0),
-                        Pos2::new(inner.max.x - 2.0, inner.max.y - 1.0),
+                        Pos2::new(tx - 2.0, inner.min.y + 3.0),
+                        Pos2::new(inner.max.x - 2.0, inner.max.y - 3.0),
                     );
                     let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
                     let id = egui::Id::new(("studio_settings_edit", i));
@@ -1050,7 +1058,7 @@ impl Dialog {
                 }
                 let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == i);
                 if editing {
-                    let er = Rect::from_min_max(Pos2::new(tx - 2.0, inner.min.y + 1.0), Pos2::new(inner.max.x - 2.0, inner.max.y - 1.0));
+                    let er = Rect::from_min_max(Pos2::new(tx - 2.0, inner.min.y + 3.0), Pos2::new(inner.max.x - 2.0, inner.max.y - 3.0));
                     let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
                     let id = egui::Id::new(("studio_settings_edit", i));
                     let te = ui.put(
@@ -1090,6 +1098,59 @@ impl Dialog {
 
 // ------------------------------------------------------------------ the rustudio page
 
+/// Actions queued by the Discord Account card inside Studio Settings -> rustudio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscordUiAction {
+    Connect,
+    Disconnect,
+}
+
+/// Live Discord Rich Presence / OAuth connection state shown in Studio Settings -> rustudio.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscordUiState {
+    pub status: String,
+    pub connected: bool,
+    pub busy: bool,
+    pub has_tokens: bool,
+    pub username: Option<String>,
+    pub is_error: bool,
+}
+
+fn discord_ui_state_lock() -> &'static Mutex<DiscordUiState> {
+    static STATE: OnceLock<Mutex<DiscordUiState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DiscordUiState::default()))
+}
+
+fn discord_ui_action_lock() -> &'static Mutex<Option<DiscordUiAction>> {
+    static ACTION: OnceLock<Mutex<Option<DiscordUiAction>>> = OnceLock::new();
+    ACTION.get_or_init(|| Mutex::new(None))
+}
+
+/// Updates the live Discord connection state displayed in Studio Settings.
+pub fn set_discord_ui_state(state: DiscordUiState) {
+    if let Ok(mut guard) = discord_ui_state_lock().lock() {
+        *guard = state;
+    }
+}
+
+/// Takes the next queued Discord UI action (Connect / Disconnect), if any.
+pub fn take_discord_ui_action() -> Option<DiscordUiAction> {
+    discord_ui_action_lock().lock().ok().and_then(|mut guard| guard.take())
+}
+
+fn get_discord_ui_state() -> DiscordUiState {
+    discord_ui_state_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn push_discord_ui_action(action: DiscordUiAction) {
+    if let Ok(mut guard) = discord_ui_action_lock().lock() {
+        *guard = Some(action);
+    }
+}
+
 const DESC_FONT: f32 = 11.0;
 
 impl Dialog {
@@ -1105,12 +1166,15 @@ impl Dialog {
             .iter()
             .map(|&i| ui.fonts_mut(|f| f.layout_no_wrap(OPTS[i].label.to_string(), font.clone(), c::TEXT).size().x))
             .fold(0.0f32, f32::max);
-        let col = 22.0 + label_w + 8.0;
+        let col = (22.0 + label_w + 18.0).min((w * 0.54).max(160.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let mut cat = "";
         for &i in &rows {
             let o = &OPTS[i];
             if o.cat != cat {
+                if !cat.is_empty() {
+                    ui.add_space(6.0);
+                }
                 cat = o.cat;
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
                 let open = !self.collapsed.contains(&(self.page, cat));
@@ -1136,29 +1200,51 @@ impl Dialog {
             } else if let Some(reason) = inactive {
                 note = format!("{reason} {note}");
             }
-            let galley = ui.fonts_mut(|f| {
-                f.layout(note, FontId::proportional(DESC_FONT), c::TEXT_DIM, (w - 22.0 - 8.0).max(80.0))
-            });
-            let h = ROW_H + galley.size().y + 5.0;
+            let mut desc_job = egui::text::LayoutJob {
+                wrap: egui::text::TextWrapping::wrap_at_width((w - 22.0 - 8.0).max(80.0)),
+                ..Default::default()
+            };
+            if rs::restart_pending(o) {
+                desc_job.append(
+                    "[Restart required] ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(DESC_FONT),
+                        color: egui::Color32::from_rgb(245, 166, 35),
+                        ..Default::default()
+                    },
+                );
+            }
+            desc_job.append(
+                &note,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(DESC_FONT),
+                    color: c::TEXT_DIM,
+                    ..Default::default()
+                },
+            );
+            let galley = ui.fonts_mut(|f| f.layout_job(desc_job));
+            let top_h = if matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
+                ROW_H.max(30.0)
+            } else {
+                ROW_H
+            };
+            let h = top_h + galley.size().y + 12.0;
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
             let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
             let p = ui.painter().clone();
             p.rect_filled(inner, 0.0, if resp.hovered() { c::ROW_HOVER } else { c::ROW });
-            let top = Rect::from_min_size(r.min, Vec2::new(w, ROW_H));
+            let top = Rect::from_min_size(r.min, Vec2::new(w, top_h));
             p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, c::BG));
             let dim = disabled;
             let tc = if dim { c::TEXT_DIM } else { c::TEXT };
-            let label = p.text(Pos2::new(r.min.x + 22.0, top.center().y), egui::Align2::LEFT_CENTER, o.label, font.clone(), tc);
-            if rs::restart_pending(o) {
-                p.text(
-                    Pos2::new(label.max.x + 8.0, top.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Restart",
-                    font.clone(),
-                    egui::Color32::from_rgb(245, 166, 35),
-                );
-            }
-            p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::TEXT_DIM);
+            let label_rect = Rect::from_min_max(
+                Pos2::new(r.min.x + 22.0, top.min.y),
+                Pos2::new((r.min.x + 22.0 + (col - 28.0).max(1.0)).min(r.min.x + col - 6.0), top.max.y),
+            );
+            paint_clipped_label(ui, &p, label_rect, o.label, font.clone(), tc);
+            p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 4.0), galley, c::TEXT_DIM);
             let vx = r.min.x + col;
             let vr = Rect::from_min_max(Pos2::new(vx, top.min.y), Pos2::new(top.max.x, top.max.y - 1.0));
             let vresp = ui.interact(
@@ -1365,8 +1451,8 @@ impl Dialog {
                         );
                     } else {
                         let er = Rect::from_min_max(
-                            Pos2::new(vx + 2.0, top.min.y + 1.0),
-                            Pos2::new((vx + 110.0).min(top.max.x - 2.0), top.max.y - 2.0),
+                            Pos2::new(vx + 2.0, top.min.y + 3.0),
+                            Pos2::new((vx + 110.0).min(top.max.x - 4.0), top.max.y - 3.0),
                         );
                         let mut cur = val.clamp(min, max);
                         let resp = ui.put(
@@ -1386,8 +1472,8 @@ impl Dialog {
                         .fonts_mut(|f| f.layout_no_wrap(button.to_string(), font.clone(), tc).size().x)
                         + 18.0;
                     let br = Rect::from_min_max(
-                        Pos2::new(vx + 2.0, top.min.y + 1.0),
-                        Pos2::new((vx + 2.0 + btn_w).min(top.max.x - 2.0), top.max.y - 2.0),
+                        Pos2::new(vx + 2.0, top.min.y + 3.0),
+                        Pos2::new((vx + 2.0 + btn_w).min(top.max.x - 4.0), top.max.y - 3.0),
                     );
                     let bresp = ui.interact(
                         br,
@@ -1410,8 +1496,194 @@ impl Dialog {
                 }
                 _ => {}
             }
+            if o.key == "discord_rpc" {
+                self.discord_account_card(ui, w);
+            }
         }
     }
+
+    /// Sub-row card rendered directly beneath the "discord_rpc" toggle to show
+    /// live Discord account status and Connect / Reconnect / Disconnect controls.
+    fn discord_account_card(&self, ui: &mut egui::Ui, w: f32) {
+        let state = get_discord_ui_state();
+        let font = FontId::proportional(FONT);
+        let desc_font = FontId::proportional(DESC_FONT);
+
+        let status_text = if state.is_error && !state.status.is_empty() {
+            state.status.clone()
+        } else if state.connected {
+            if !state.status.is_empty() && state.status.contains('@') {
+                state.status.clone()
+            } else if let Some(u) = state.username.as_deref().filter(|u| !u.is_empty()) {
+                format!("Connected as @{u}")
+            } else if !state.status.is_empty() {
+                state.status.clone()
+            } else {
+                "Connected".to_string()
+            }
+        } else if !state.status.is_empty() {
+            state.status.clone()
+        } else if state.busy {
+            "Connecting...".to_string()
+        } else {
+            "Not connected".to_string()
+        };
+
+        let dot_color = if state.is_error {
+            Color32::from_rgb(235, 87, 87)
+        } else if state.connected {
+            Color32::from_rgb(67, 181, 129)
+        } else if state.busy {
+            Color32::from_rgb(245, 166, 35)
+        } else {
+            c::TEXT_DIM
+        };
+
+        let status_color = if state.is_error {
+            Color32::from_rgb(245, 130, 130)
+        } else if state.connected {
+            Color32::from_rgb(122, 214, 165)
+        } else if state.busy {
+            Color32::from_rgb(245, 186, 84)
+        } else {
+            c::TEXT_DIM
+        };
+
+        let card_left = 22.0;
+        let card_right = 10.0;
+        let pad_x = 12.0;
+        let pad_y = 8.0;
+        let text_max_w = (w - card_left - card_right - pad_x * 2.0).max(100.0);
+        let status_galley = ui.fonts_mut(|f| {
+            f.layout(status_text, desc_font.clone(), status_color, text_max_w)
+        });
+
+        let header_h = 16.0;
+        let btn_h = 24.0;
+        let card_h = (pad_y * 2.0 + header_h + 3.0 + status_galley.size().y.max(14.0) + 8.0 + btn_h).max(68.0);
+        let row_h = card_h + 12.0;
+
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+        let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
+        let p = ui.painter().clone();
+        p.rect_filled(inner, 0.0, c::ROW);
+
+        let card = Rect::from_min_max(
+            Pos2::new(inner.min.x + card_left, inner.min.y + 5.0),
+            Pos2::new((inner.max.x - card_right).max(inner.min.x + card_left + 120.0), inner.min.y + 5.0 + card_h),
+        );
+        p.rect_filled(card, 4.0, Color32::from_rgb(38, 40, 48));
+        p.rect_stroke(card, 4.0, egui::Stroke::new(1.0, c::TEXT_DIM.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+
+        let content_x = card.min.x + pad_x;
+        let header_cy = card.min.y + pad_y + header_h * 0.5;
+        p.circle_filled(Pos2::new(content_x + 4.5, header_cy), 4.5, dot_color);
+        p.text(
+            Pos2::new(content_x + 15.0, header_cy),
+            egui::Align2::LEFT_CENTER,
+            "Discord Account",
+            FontId::new(FONT, egui::FontFamily::Name("bold".into())),
+            c::TEXT,
+        );
+
+        let status_y = card.min.y + pad_y + header_h + 3.0;
+        let status_h = status_galley.size().y.max(14.0);
+        p.galley(Pos2::new(content_x, status_y), status_galley, status_color);
+
+        let btn_top = status_y + status_h + 8.0;
+        let connect_label = if state.is_error { "Reconnect" } else { "Connect Discord" };
+        let connect_w = ui
+            .fonts_mut(|f| f.layout_no_wrap(connect_label.to_string(), font.clone(), c::TEXT).size().x)
+            + 22.0;
+        let connect_rect = Rect::from_min_size(
+            Pos2::new(content_x, btn_top),
+            Vec2::new(connect_w.min((card.max.x - pad_x - content_x).max(80.0)), btn_h),
+        );
+        let connect_resp = ui.interact(
+            connect_rect,
+            egui::Id::new("studio_settings_discord_connect"),
+            if state.busy { Sense::hover() } else { Sense::click() },
+        );
+        let connect_fill = if state.busy {
+            Color32::from_rgb(62, 66, 92)
+        } else if connect_resp.hovered() {
+            Color32::from_rgb(104, 117, 250)
+        } else {
+            Color32::from_rgb(88, 101, 242)
+        };
+        let connect_tc = if state.busy { c::TEXT_DIM } else { Color32::WHITE };
+        p.rect_filled(connect_rect, 3.0, connect_fill);
+        p.text(connect_rect.center(), egui::Align2::CENTER_CENTER, connect_label, font.clone(), connect_tc);
+        if !state.busy && connect_resp.clicked() {
+            push_discord_ui_action(DiscordUiAction::Connect);
+        }
+
+        if state.connected || state.has_tokens {
+            let disc_label = "Disconnect";
+            let disc_w = ui
+                .fonts_mut(|f| f.layout_no_wrap(disc_label.to_string(), font.clone(), c::TEXT).size().x)
+                + 20.0;
+            let disc_x = connect_rect.max.x + 10.0;
+            if disc_x + 40.0 < card.max.x - pad_x {
+                let disc_rect = Rect::from_min_size(
+                    Pos2::new(disc_x, btn_top),
+                    Vec2::new(disc_w.min((card.max.x - pad_x - disc_x).max(40.0)), btn_h),
+                );
+                let disc_resp = ui.interact(
+                    disc_rect,
+                    egui::Id::new("studio_settings_discord_disconnect"),
+                    if state.busy { Sense::hover() } else { Sense::click() },
+                );
+                let disc_fill = if state.busy {
+                    c::ROW
+                } else if disc_resp.hovered() {
+                    Color32::from_rgb(98, 52, 58)
+                } else {
+                    Color32::from_rgb(76, 44, 48)
+                };
+                let disc_tc = if state.busy { c::TEXT_DIM } else { c::TEXT };
+                p.rect_filled(disc_rect, 3.0, disc_fill);
+                p.rect_stroke(
+                    disc_rect,
+                    3.0,
+                    egui::Stroke::new(1.0, Color32::from_rgb(160, 82, 88).gamma_multiply(0.6)),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(disc_rect.center(), egui::Align2::CENTER_CENTER, disc_label, font, disc_tc);
+                if !state.busy && disc_resp.clicked() {
+                    push_discord_ui_action(DiscordUiAction::Disconnect);
+                }
+            }
+        }
+    }
+}
+
+/// Paints a single-line label clipped and ellipsized to `rect`'s width so it
+/// never bleeds across a column divider.
+fn paint_clipped_label(
+    ui: &egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let max_w = rect.width().max(1.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let size = galley.size();
+    let pos = Pos2::new(rect.min.x, rect.center().y - size.y * 0.5);
+    let clip = rect.intersect(p.clip_rect());
+    p.with_clip_rect(clip).galley(pos, galley, color);
+    Rect::from_min_size(pos, size)
 }
 
 /// A grid category header: the caret and the spaced bold name.
@@ -1743,5 +2015,27 @@ mod tests {
         assert_eq!(parse(d, "Fira Mono : 14pt, Normal"), Some(Val::Font("Fira Mono".into(), 14.0)));
         let d = &DEFS[index("Studio", "Tab Width").unwrap()];
         assert_eq!(parse(d, " 2 "), Some(Val::Num(2.0)));
+    }
+
+    #[test]
+    fn discord_ui_bridge_state_and_action_queue() {
+        let st = DiscordUiState {
+            status: "Connected as @tester".into(),
+            connected: true,
+            busy: false,
+            has_tokens: true,
+            username: Some("tester".into()),
+            is_error: false,
+        };
+        set_discord_ui_state(st.clone());
+        assert_eq!(get_discord_ui_state(), st);
+
+        assert_eq!(take_discord_ui_action(), None);
+        push_discord_ui_action(DiscordUiAction::Connect);
+        assert_eq!(take_discord_ui_action(), Some(DiscordUiAction::Connect));
+        assert_eq!(take_discord_ui_action(), None);
+        push_discord_ui_action(DiscordUiAction::Disconnect);
+        assert_eq!(take_discord_ui_action(), Some(DiscordUiAction::Disconnect));
+        assert_eq!(take_discord_ui_action(), None);
     }
 }

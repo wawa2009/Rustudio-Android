@@ -91,6 +91,9 @@ pub struct VirtualMousePad {
     rmb_touches: BTreeSet<TouchId>,
     mmb_touches: BTreeSet<TouchId>,
     pad_touches: BTreeMap<TouchId, PadTouchRole>,
+    /// Frames remaining after `pad_touches` empties to keep stripping delayed
+    /// synthetic pointer events from `egui-winit` when no non-pad touch is active.
+    pad_touch_cooldown: u8,
     /// Last completed single-finger tap `(time, pos)` for double-tap-and-hold drag.
     last_tap: Option<(Instant, Pos2)>,
     /// Active double-tap-and-hold touch keeping `BUTTON_PRIMARY` held while moving.
@@ -130,6 +133,7 @@ impl VirtualMousePad {
             rmb_touches: BTreeSet::new(),
             mmb_touches: BTreeSet::new(),
             pad_touches: BTreeMap::new(),
+            pad_touch_cooldown: 0,
             last_tap: None,
             tap_drag_touch: None,
             multi_tap: None,
@@ -195,6 +199,7 @@ impl VirtualMousePad {
 
     fn release_all(&mut self) {
         self.pad_touches.clear();
+        self.pad_touch_cooldown = 0;
         self.lmb_touches.clear();
         self.rmb_touches.clear();
         self.mmb_touches.clear();
@@ -304,8 +309,21 @@ impl VirtualMousePad {
         }
 
         // Strip egui-winit's synthetic pointer events paired with pad touches when
-        // no non-pad touch is present in this batch.
-        let strip_synthetic = (had_pad_touch || !self.pad_touches.is_empty()) && !had_other_touch;
+        // no non-pad touch is present in this batch, including a 2-frame cooldown
+        // after `pad_touches` empties to catch delayed synthetic finger-up events.
+        let active_pad_touch = had_pad_touch || !self.pad_touches.is_empty();
+        let strip_synthetic = if had_other_touch {
+            self.pad_touch_cooldown = 0;
+            false
+        } else if active_pad_touch {
+            self.pad_touch_cooldown = 2;
+            true
+        } else if self.pad_touch_cooldown > 0 {
+            self.pad_touch_cooldown -= 1;
+            true
+        } else {
+            false
+        };
         if strip_synthetic {
             kept.retain(|e| {
                 !matches!(

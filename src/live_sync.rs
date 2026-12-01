@@ -191,12 +191,9 @@ pub fn plan(
         if name.as_str() == "CurrentCamera" && local_camera(doc, model).is_some_and(|c| doc.prop(r, "CurrentCamera") == Some(Variant::Ref(c))) {
             continue;
         }
-        // Not replicated (the server's schema has only TimeOfDay, its twin,
-        // which is marked with it): sending it would fail Lighting's edits.
-        if name.as_str() == "ClockTime" && inst.class.as_str() == "Lighting" {
-            continue;
-        }
-        if server_owned(inst.class.as_str(), name.as_str()) {
+        if server_owned(inst.class.as_str(), name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
+        {
             continue;
         }
         if name.as_str() == "Source" {
@@ -268,8 +265,15 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
     let mut names: Vec<_> = inst.properties.iter().collect();
     names.sort_by_key(|(name, _)| name.as_str());
     for (name, value) in names {
-        if server_owned(inst.class.as_str(), name.as_str()) {
+        if server_owned(inst.class.as_str(), name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
+        {
             continue;
+        }
+        if let Some(twin) = rustudio_core::doc::content_twin(name.as_str()) {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr(twin)) {
+                continue;
+            }
         }
         let always = matches!(name.as_str(), "Source" | "ScriptGuid");
         // The server's default is the constructor's (Studio's measured
@@ -359,6 +363,47 @@ pub fn server_owned(class: &str, name: &str) -> bool {
     })
 }
 
+/// Non-replicated alias/twin properties, computed GUI/identity properties, and
+/// ReadOnly + DoesNotSerialize reflection properties that the Team Create
+/// server schema never accepts. Skipped silently before `live_value()` in both
+/// `plan()` and `create_props()`.
+pub fn non_replicated_twin_or_computed(class: &str, name: &str) -> bool {
+    use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
+    if matches!(
+        (class, name),
+        ("ScreenGui", "IgnoreGuiInset")
+            | ("Lighting", "ClockTime")
+            | ("MaterialService", "Use2022Materials")
+    ) {
+        return true;
+    }
+    if matches!(
+        name,
+        "AbsolutePosition"
+            | "AbsoluteSize"
+            | "AbsoluteRotation"
+            | "AbsoluteWindowSize"
+            | "AbsoluteContentSize"
+            | "AbsoluteCanvasSize"
+            | "ClassName"
+    ) {
+        return true;
+    }
+    let db = rustudio_core::doc::db();
+    let Some(class_desc) = db.classes.get(class) else { return false };
+    db.superclasses_iter(class_desc)
+        .find_map(|c| c.properties.get(name))
+        .is_some_and(|p| {
+            p.tags.contains(&PropertyTag::ReadOnly)
+                && matches!(
+                    p.kind,
+                    PropertyKind::Canonical {
+                        serialization: PropertySerialization::DoesNotSerialize
+                    }
+                )
+        })
+}
+
 /// `game.Workspace.Model.Part` (or `(removed) Part`).
 pub fn path(doc: &Document, r: Ref) -> String {
     let root = doc.dom.root_ref();
@@ -426,7 +471,9 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
     Some(match value {
         V::Bool(v) => P::Bool(*v), V::Int32(v) => P::Int(*v as i64), V::Int64(v) => P::Int(*v),
         V::Float32(v) => P::Float(*v as f64), V::Float64(v) => P::Float(*v),
-        V::Enum(v) => P::Enum(v.to_u32()), V::String(v) => P::String(v.clone()),
+        V::Enum(v) => P::Enum(v.to_u32()),
+        V::EnumItem(v) => P::Enum(v.value),
+        V::String(v) => P::String(v.clone()),
         V::BinaryString(v)=>P::BinaryString(v.clone().into_vec()),
         V::Attributes(v)=>{let mut bytes=Vec::new();v.to_writer(&mut bytes).ok()?;P::BinaryString(bytes)},
         V::SharedString(v) => P::SharedString(v.data().to_vec()),
@@ -759,6 +806,48 @@ mod tests {
         assert!(plan.ops.is_empty(), "{plan:?}");
         assert_eq!(plan.unsynced.len(), 1);
         assert!(plan.unsynced[0].contains("still on the Team Create server"), "{:?}", plan.unsynced);
+    }
+
+    #[test]
+    fn screen_gui_ignore_gui_inset_is_silently_skipped_in_creates_and_updates() {
+        assert!(non_replicated_twin_or_computed("ScreenGui", "IgnoreGuiInset"));
+        assert!(non_replicated_twin_or_computed("Lighting", "ClockTime"));
+        assert!(non_replicated_twin_or_computed("MaterialService", "Use2022Materials"));
+        assert!(non_replicated_twin_or_computed("Frame", "AbsoluteSize"));
+        assert!(non_replicated_twin_or_computed("Part", "ClassName"));
+
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let gui = live.new_inst(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Hud")
+                .with_property("IgnoreGuiInset", true)
+                .with_property("ScreenInsets", rbx_types::Enum::from_u32(1)),
+        );
+        live.set_parent(gui, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        let Some(LiveOp::Create { props, .. }) = plan.ops.first() else { panic!("{plan:?}") };
+        let names: Vec<_> = props.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(!names.contains(&"IgnoreGuiInset"), "{names:?}");
+        assert!(names.contains(&"ScreenInsets"), "{names:?}");
+
+        // Property updates to IgnoreGuiInset on an existing ScreenGui are also skipped silently.
+        live.doc.mark_prop(gui, rbx_dom_weak::ustr("IgnoreGuiInset"));
+        let plan = live.plan();
+        assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+    }
+
+    #[test]
+    fn live_value_encodes_variant_enum_item() {
+        let model = LiveModel::new();
+        let item = Variant::EnumItem(rbx_types::EnumItem {
+            ty: "ScreenInsets".into(),
+            value: 2,
+        });
+        assert_eq!(live_value(&item, &model), Some(PropValue::Enum(2)));
     }
 }
 
