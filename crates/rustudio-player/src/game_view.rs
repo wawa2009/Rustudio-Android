@@ -918,16 +918,31 @@ impl Game {
                     }
                 } else {
                     // No mesh yet (downloading) or none to have (Roblox refused
-                    // the download, or it doesn't parse): Studio draws such a
-                    // part as nothing until its mesh is in (tools/fidelity
-                    // Place B), not a striped box. A pending one is redone when
-                    // it arrives.
+                    // the download, or it doesn't parse): MeshParts have no box
+                    // fallback in Studio, so hide them until their mesh is in.
+                    // Regular Parts (e.g. R6 CharacterMesh limbs or SpecialMesh
+                    // Parts) fall back visibly to their primitive shape while
+                    // pending or if the cloud mesh is unavailable.
                     if matches!(meshes.state(&asset.id), Some(Err(_))) {
                         waiting = false;
                     }
-                    d.alpha = 0.0;
-                    d.placeholder = false;
-                    alpha_forced = true;
+                    let is_mesh_part = self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                    let has_primitive = matches!(
+                        d.mesh,
+                        rustudio_render::render::MeshKind::Block
+                            | rustudio_render::render::MeshKind::Cylinder
+                            | rustudio_render::render::MeshKind::Ball
+                            | rustudio_render::render::MeshKind::Wedge
+                            | rustudio_render::render::MeshKind::CornerWedge
+                    );
+                    if !is_mesh_part && has_primitive {
+                        d.placeholder = false;
+                        d.alpha = sp.draw.alpha;
+                    } else {
+                        d.alpha = 0.0;
+                        d.placeholder = false;
+                        alpha_forced = true;
+                    }
                 }
             }
             let sd_tex = rustudio_core::bench::scope("sd_texture");
@@ -1898,6 +1913,9 @@ impl Game {
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
+            self.terrain_drawn_chunks.clear();
+            self.terrain_grass_chunks.clear();
+            self.terrain_grass_built.clear();
             self.terrain_tris = 0;
             return;
         };
@@ -1912,6 +1930,7 @@ impl Game {
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
+            self.terrain_drawn_chunks.clear();
             self.terrain_grass_chunks.clear();
             self.terrain_grass_built.clear();
         }
@@ -1919,31 +1938,68 @@ impl Game {
         let use2022 = scene::use_2022_materials(&self.doc);
         rustudio_core::terrain::set_use2022(use2022);
         let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
-        let dirty = match &brushed {
-            Some((d, _)) => d.clone(),
-            None => rustudio_core::terrain::dirty_chunks(old.as_ref(), &voxels),
+        let (dirty, brushed_water, is_brush_stroke) = match brushed {
+            Some((d, water)) => (d, Some(water), true),
+            None => (rustudio_core::terrain::dirty_chunks(old.as_ref(), &voxels), None, false),
         };
+        // Skip meshing empty neighbor chunks that have no voxels near them;
+        // only clear GPU buffers for chunks that previously held geometry.
+        let mut to_mesh: Vec<[i32; 3]> = Vec::with_capacity(dirty.len());
+        for &key in &dirty {
+            if voxels.chunk_near(key) {
+                to_mesh.push(key);
+            } else {
+                self.terrain_grass_chunks.remove(&key);
+                if self.terrain_grass_built.remove(&key) {
+                    renderer.set_terrain_grass(&device, key, &[]);
+                }
+                if self.terrain_drawn_chunks.remove(&key) {
+                    renderer.set_terrain_chunk(&device, key, &[]);
+                }
+            }
+        }
         // Meshed a batch at a time on several threads, applied in order.
-        let meshed = dirty
+        let meshed = to_mesh
             .chunks(256)
             .flat_map(|batch| batch.iter().zip(rustudio_core::terrain::chunk_triangles_many(&voxels, batch, &cube)));
         for (key, verts) in meshed {
-            if rustudio_core::terrain::chunk_has_grass_top(&verts) {
-                self.terrain_grass_chunks.insert(*key);
-            } else {
+            if verts.is_empty() {
                 self.terrain_grass_chunks.remove(key);
+                if self.terrain_grass_built.remove(key) {
+                    renderer.set_terrain_grass(&device, *key, &[]);
+                }
+                if self.terrain_drawn_chunks.remove(key) {
+                    renderer.set_terrain_chunk(&device, *key, &[]);
+                }
+            } else {
+                if rustudio_core::terrain::chunk_has_grass_top(&verts) {
+                    self.terrain_grass_chunks.insert(*key);
+                } else {
+                    self.terrain_grass_chunks.remove(key);
+                }
+                // Its blades are made again (sync_terrain_grass).
+                if self.terrain_grass_built.remove(key) {
+                    renderer.set_terrain_grass(&device, *key, &[]);
+                }
+                self.terrain_drawn_chunks.insert(*key);
+                renderer.set_terrain_chunk(&device, *key, &verts);
             }
-            // Its blades are made again (sync_terrain_grass).
-            if self.terrain_grass_built.remove(key) {
-                renderer.set_terrain_grass(&device, *key, &[]);
-            }
-            renderer.set_terrain_chunk(&device, *key, &verts);
         }
-        // Water: one mesh, rebuilt when the water or a chunk beside it changed.
-        let water_dirty = match &brushed {
-            Some((_, water)) => *water || dirty.iter().any(|k| voxels.has_water_near(*k)),
-            None => rustudio_core::terrain::water_changed(old.as_ref(), &voxels),
-        } || dirty.iter().any(|k| voxels.has_water_near(*k));
+        // Water: one mesh, rebuilt only when water or solid voxels near water changed.
+        let water_dirty = match brushed_water {
+            Some(water) => water || dirty.iter().any(|k| voxels.has_water_near(*k)),
+            None => match old.as_ref() {
+                None => true,
+                Some(old_v) => {
+                    let near_water = dirty
+                        .iter()
+                        .any(|k| voxels.has_water_near(*k) || old_v.has_water_near(*k));
+                    near_water
+                        || (dirty.is_empty()
+                            && rustudio_core::terrain::water_changed(Some(old_v), &voxels))
+                }
+            },
+        };
         // The Terrain's water look (round 21): WaterColor, WaterTransparency,
         // WaterReflectance (fs_part kind 5).
         let num = |name: &str, d: f32| match self.doc.prop(terrain, name) {
@@ -1996,15 +2052,14 @@ impl Game {
                 // corner each vertex is, packed into the UVs (fs_water:
                 // x = 4·(r0 + 256·r1) + [corner 0], y = 4·r2 + [corner 1];
                 // the interpolated fractions are the barycentric weights).
-                let uvs: Vec<glam::Vec2> = m
-                    .indices
-                    .chunks_exact(3)
-                    .flat_map(|t| {
-                        let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
-                        let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
-                        [base + glam::Vec2::X, base + glam::Vec2::Y, base]
-                    })
-                    .collect();
+                let mut uvs: Vec<glam::Vec2> = Vec::with_capacity(m.indices.len());
+                for t in m.indices.chunks_exact(3) {
+                    let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
+                    let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
+                    uvs.push(base + glam::Vec2::X);
+                    uvs.push(base + glam::Vec2::Y);
+                    uvs.push(base);
+                }
                 // In pieces of consecutive triangles (the mesh's order, so
                 // overlapping water blends as before), each its own mesh in
                 // the whole water's box (the same vertex arithmetic), so the
@@ -2051,8 +2106,28 @@ impl Game {
             renderer.set_item(terrain, draws);
         }
         self.terrain_tris = renderer.terrain_triangles();
-        self.terrain_present = rustudio_core::terrain::materials_present(&voxels);
-        self.terrain_params_dirty = true;
+        if !same {
+            self.terrain_present = rustudio_core::terrain::materials_present(&voxels);
+            self.terrain_params_dirty = true;
+        } else if !dirty.is_empty() {
+            // Incremental material presence check: only scan touched chunks so
+            // brush frames do not scan every voxel in the world or re-upload
+            // unchanged terrain material uniforms.
+            let mut newly_present = false;
+            for key in &dirty {
+                if let Some((mat, _)) = voxels.chunk_bytes(*key) {
+                    for &m in mat {
+                        if (m as usize) < 23 && !self.terrain_present[m as usize] {
+                            self.terrain_present[m as usize] = true;
+                            newly_present = true;
+                        }
+                    }
+                }
+            }
+            if newly_present {
+                self.terrain_params_dirty = true;
+            }
+        }
         if !same && voxels.count() > 0 {
             self.info(format!(
                 "Terrain: {} voxels, {} triangles",
@@ -2060,9 +2135,24 @@ impl Game {
                 self.terrain_tris
             ));
         }
-        if !same || !dirty.is_empty() {
+        if !same {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightgrid_terrain = None;
+            self.lighting.terrain_brush_pending = false;
+            self.lighting.terrain_brush_at = None;
+        } else if is_brush_stroke {
+            // During an active brush drag, keep chunk remeshing at 60fps and
+            // defer the expensive full lightgrid/terrain-plane rebuild until
+            // brush release or a slow cadence in sync_lightgrid.
+            if !dirty.is_empty() {
+                self.lighting.terrain_brush_pending = true;
+                self.lighting.terrain_brush_at = Some(rustudio_core::sim_clock::now());
+            }
+        } else if !dirty.is_empty() || self.lighting.terrain_brush_pending {
+            self.lighting.lightgrid_dirty = true;
+            self.lighting.lightgrid_terrain = None;
+            self.lighting.terrain_brush_pending = false;
+            self.lighting.terrain_brush_at = None;
         }
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
     }
@@ -2727,6 +2817,11 @@ impl LightingState {
     pub fn refresh_lightgrid_now(&mut self) {
         self.lightgrid_dirty = true;
         self.lightgrid_at = None;
+        if self.terrain_brush_pending {
+            self.lightgrid_terrain = None;
+            self.terrain_brush_pending = false;
+            self.terrain_brush_at = None;
+        }
     }
 
     /// Parts or terrain changed since the light grid on the GPU was built.
@@ -2736,6 +2831,7 @@ impl LightingState {
             || self.lightgrid_job.is_some()
             || self.lightgrid_local_dirty
             || self.lightgrid_local_job.is_some()
+            || self.terrain_brush_pending
     }
 
 }
@@ -2764,6 +2860,10 @@ pub struct LightingState {
     lightgrid_shown: Option<[i32; 3]>,
     lightgrid_at: Option<std::time::Instant>,
     lightgrid_dirty: bool,
+    /// Terrain brush edits awaiting deferred full lightgrid rebuild (throttled
+    /// during active drags and flushed on release or idle).
+    terrain_brush_pending: bool,
+    terrain_brush_at: Option<std::time::Instant>,
     /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
     lightgrid_moves: bool,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
@@ -3136,6 +3236,22 @@ impl Game {
         if st.lightgrid_sun != sun_key {
             st.lightgrid_sun = sun_key;
             st.lightgrid_dirty = true;
+        }
+        if st.terrain_brush_pending {
+            let brush_idle = st
+                .terrain_brush_at
+                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 0.30);
+            let long_drag = st
+                .lightgrid_at
+                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 1.0);
+            if brush_idle || long_drag {
+                st.lightgrid_dirty = true;
+                st.lightgrid_terrain = None;
+                if brush_idle {
+                    st.terrain_brush_pending = false;
+                    st.terrain_brush_at = None;
+                }
+            }
         }
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);

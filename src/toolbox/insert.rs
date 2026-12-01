@@ -23,7 +23,7 @@
 //!   made it.
 
 use glam::Vec3;
-use rbx_dom_weak::types::{Ref, Variant, Vector3};
+use rbx_dom_weak::types::{CFrame, Content, Ref, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 use super::api::{self, Failure, Http};
@@ -126,6 +126,46 @@ pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<
     api::get_bytes(h, loc, false, cancel)
 }
 
+fn wrap_raw_decal(id: u64, name: &str) -> Prepared {
+    let uri = format!("rbxassetid://{id}");
+    let name = if name.is_empty() { format!("Asset {id}") } else { name.to_string() };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("Decal")
+            .with_name(name)
+            .with_property("Texture", Variant::ContentId(uri.clone().into()))
+            .with_property("TextureContent", Variant::Content(Content::from_uri(uri))),
+    );
+    Prepared::Model { dom, scripts: 0 }
+}
+
+fn wrap_raw_mesh(id: u64, name: &str) -> Prepared {
+    let uri = format!("rbxassetid://{id}");
+    let name = if name.is_empty() { format!("Asset {id}") } else { name.to_string() };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("MeshPart")
+            .with_name(name)
+            .with_property("CFrame", Variant::CFrame(CFrame::identity()))
+            .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+            .with_property("MeshId", Variant::ContentId(uri.clone().into()))
+            .with_property("MeshContent", Variant::Content(Content::from_uri(uri))),
+    );
+    Prepared::Model { dom, scripts: 0 }
+}
+
+fn is_raw_audio(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"fLaC")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+}
+
 /// Worker side: details (if missing), the file, the decoded model.
 pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel: &dyn Fn() -> bool, stage: &dyn Fn(usize)) -> Result<Ready, Failure> {
     stage(0);
@@ -135,36 +175,19 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
         }
     }
     let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
-    let kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
+    let mut kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
     let prepared = match kind {
         Kind::Audio => Prepared::Sound,
         Kind::Video => Prepared::Video,
-        Kind::Font => Prepared::Font,
+        Kind::Font => {
+            if asset.price.is_free() {
+                let _ = api::acquire_free(h, &asset);
+            }
+            Prepared::Font
+        }
         Kind::Plugin => Prepared::Plugin,
-        _ if asset.type_id == 1 => {
-            let name = if asset.name.is_empty() { format!("Asset {}", asset.id) } else { asset.name.clone() };
-            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = dom.root_ref();
-            dom.insert(
-                root,
-                InstanceBuilder::new("Decal")
-                    .with_name(name)
-                    .with_property("Texture", Variant::ContentId(format!("rbxassetid://{}", asset.id).into())),
-            );
-            Prepared::Model { dom, scripts: 0 }
-        }
-        _ if asset.type_id == 4 => {
-            let name = if asset.name.is_empty() { format!("Asset {}", asset.id) } else { asset.name.clone() };
-            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = dom.root_ref();
-            dom.insert(
-                root,
-                InstanceBuilder::new("MeshPart")
-                    .with_name(name)
-                    .with_property("MeshId", Variant::ContentId(format!("rbxassetid://{}", asset.id).into())),
-            );
-            Prepared::Model { dom, scripts: 0 }
-        }
+        _ if asset.type_id == 1 => wrap_raw_decal(asset.id, &asset.name),
+        _ if asset.type_id == 4 => wrap_raw_mesh(asset.id, &asset.name),
         _ => {
             stage(1);
             // Test seam: RUSTUDIO_TOOLBOX_INSERT_DELAY_MS holds the download
@@ -178,17 +201,35 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            let bytes = download(h, asset.id, cancel)?;
+            let bytes = match download(h, asset.id, cancel) {
+                Ok(b) => b,
+                Err(Failure::Forbidden(_)) if asset.price.is_free() => {
+                    let _ = api::acquire_free(h, &asset);
+                    download(h, asset.id, cancel)?
+                }
+                Err(e) => return Err(e),
+            };
             if cancel() {
                 return Err(Failure::Cancelled);
             }
             stage(2);
-            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
-            let scripts = dom
-                .descendants()
-                .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
-                .count();
-            Prepared::Model { dom, scripts }
+            if image::guess_format(&bytes).is_ok() {
+                kind = Kind::Decal;
+                wrap_raw_decal(asset.id, &asset.name)
+            } else if bytes.starts_with(b"version ") {
+                kind = Kind::MeshPart;
+                wrap_raw_mesh(asset.id, &asset.name)
+            } else if is_raw_audio(&bytes) {
+                kind = Kind::Audio;
+                Prepared::Sound
+            } else {
+                let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+                let scripts = dom
+                    .descendants()
+                    .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+                    .count();
+                Prepared::Model { dom, scripts }
+            }
         }
     };
     Ok(Ready { job, asset, kind, target, prepared })
@@ -207,39 +248,69 @@ fn is_part(class: &str) -> bool {
 
 /// World AABB of the BaseParts under `roots` in `dom`.
 pub fn aabb(dom: &WeakDom, roots: &[Ref]) -> Option<(Vec3, Vec3)> {
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    let mut any = false;
+    let mut vis_lo = Vec3::splat(f32::INFINITY);
+    let mut vis_hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut any_vis = false;
+    let mut all_lo = Vec3::splat(f32::INFINITY);
+    let mut all_hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut any_all = false;
     for &r in roots {
         let mut stack = vec![r];
         while let Some(x) = stack.pop() {
             let Some(i) = dom.get_by_ref(x) else { continue };
+            let class = i.class.as_str();
             // Skip dormant backup models stored inside Scripts (e.g. Nextbot Respawn scripts)
-            // so their stale coordinates don't inflate the bounding box and float the model.
-            if matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+            // and 2D/ViewportFrame GUI subtrees so their coordinates don't inflate the world AABB.
+            if matches!(class, "Script" | "LocalScript" | "ModuleScript" | "ViewportFrame")
+                || rustudio_core::doc::is_a(class, "GuiObject")
+                || rustudio_core::doc::is_a(class, "LayerCollector")
+            {
                 continue;
             }
             stack.extend_from_slice(i.children());
-            if !is_part(i.class.as_str()) {
+            if !is_part(class) {
                 continue;
             }
-            let Some(Variant::CFrame(cf)) = i.properties.get(&"CFrame".into()) else { continue };
+            let cf = match i.properties.get(&"CFrame".into()) {
+                Some(Variant::CFrame(cf)) => *cf,
+                _ => match i.properties.get(&"Position".into()) {
+                    Some(Variant::Vector3(p)) => CFrame::new(*p, CFrame::identity().orientation),
+                    _ => CFrame::identity(),
+                },
+            };
             let sz = match i.properties.get(&"Size".into()) {
                 Some(Variant::Vector3(sz)) => Vec3::new(sz.x, sz.y, sz.z),
                 _ => Vec3::new(4.0, 1.0, 2.0),
             };
-            let xf = Xform::from_cframe(cf);
+            let xf = Xform::from_cframe(&cf);
             let half = sz * 0.5;
             let ext = xf.rot.x_axis.abs() * half.x + xf.rot.y_axis.abs() * half.y + xf.rot.z_axis.abs() * half.z;
             if !ext.is_finite() || !xf.pos.is_finite() {
                 continue;
             }
-            lo = lo.min(xf.pos - ext);
-            hi = hi.max(xf.pos + ext);
-            any = true;
+            let p_lo = xf.pos - ext;
+            let p_hi = xf.pos + ext;
+            all_lo = all_lo.min(p_lo);
+            all_hi = all_hi.max(p_hi);
+            any_all = true;
+            let invisible = matches!(
+                i.properties.get(&"Transparency".into()),
+                Some(Variant::Float32(t)) if *t >= 0.99
+            );
+            if !invisible {
+                vis_lo = vis_lo.min(p_lo);
+                vis_hi = vis_hi.max(p_hi);
+                any_vis = true;
+            }
         }
     }
-    any.then_some((lo, hi))
+    if any_vis {
+        Some((vis_lo, vis_hi))
+    } else if any_all {
+        Some((all_lo, all_hi))
+    } else {
+        None
+    }
 }
 
 /// Moves everything under `roots` by `d` (BasePart CFrames, Model
@@ -263,16 +334,27 @@ pub fn translate(dom: &mut WeakDom, roots: &[Ref], d: Vec3) {
             }
         }
     }
-    // Sanitize broken/stale WorldPivotData on top-level inserted Models (without PrimaryPart)
-    // whose authored pivot sits far outside the model's own parts (common on Toolbox Nextbots).
-    for &r in roots {
-        let is_model_no_primary = dom.get_by_ref(r).is_some_and(|i| {
-            i.class == "Model"
-                && !matches!(i.properties.get(&"PrimaryPart".into()), Some(Variant::Ref(p)) if p.is_some())
-        });
-        if !is_model_no_primary {
+    // Sanitize broken/stale WorldPivotData on inserted Models (including descendant
+    // Models inside Folder roots) without PrimaryPart whose authored pivot sits far
+    // outside the model's own parts (common on Toolbox Nextbots).
+    let mut models_to_check = Vec::new();
+    let mut stack: Vec<Ref> = roots.to_vec();
+    while let Some(x) = stack.pop() {
+        let Some(i) = dom.get_by_ref(x) else { continue };
+        let class = i.class.as_str();
+        if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
             continue;
         }
+        if class == "Model"
+            && !matches!(i.properties.get(&"PrimaryPart".into()), Some(Variant::Ref(p)) if p.is_some())
+        {
+            models_to_check.push(x);
+        }
+        if matches!(class, "Folder" | "Model") {
+            stack.extend_from_slice(i.children());
+        }
+    }
+    for r in models_to_check {
         let Some((lo, hi)) = aabb(dom, &[r]) else { continue };
         let center = (lo + hi) * 0.5;
         let max_dist = (hi - lo).length().max(4.0);
@@ -384,10 +466,53 @@ pub fn home_of(class: &str, sub_types: &[String]) -> Home {
     }
 }
 
-/// Encodes `refs` of `dom` as binary model bytes (for Document::paste_groups).
+/// Encodes `refs` of `dom` as binary model bytes, sanitizing properties first
+/// so `rbx_binary::to_writer` does not fail on reflection-mismatched types.
 pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    fn copy_subtree(
+        src: &WeakDom,
+        src_ref: Ref,
+        dst: &mut WeakDom,
+        dst_parent: Ref,
+        ref_map: &mut std::collections::HashMap<Ref, Ref>,
+    ) -> Option<Ref> {
+        let inst = src.get_by_ref(src_ref)?;
+        let mut builder = InstanceBuilder::new(inst.class.as_str()).with_name(inst.name.as_str());
+        for (k, v) in &inst.properties {
+            builder = builder.with_property(k.as_str(), v.clone());
+        }
+        let new_ref = dst.insert(dst_parent, builder);
+        ref_map.insert(src_ref, new_ref);
+        for &child in inst.children() {
+            copy_subtree(src, child, dst, new_ref, ref_map);
+        }
+        Some(new_ref)
+    }
+
+    let mut tmp = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let tmp_root = tmp.root_ref();
+    let mut ref_map = std::collections::HashMap::new();
+    let mut cloned_roots = Vec::with_capacity(refs.len());
+    for &r in refs {
+        if let Some(nr) = copy_subtree(dom, r, &mut tmp, tmp_root, &mut ref_map) {
+            cloned_roots.push(nr);
+        }
+    }
+    let mut stack = cloned_roots.clone();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = tmp.get_by_ref_mut(r) else { continue };
+        for v in inst.properties.values_mut() {
+            if let Variant::Ref(target) = v {
+                if let Some(&mapped) = ref_map.get(target) {
+                    *target = mapped;
+                }
+            }
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    rustudio_core::doc::sanitize_dom_for_serialization(&mut tmp, &cloned_roots);
     let mut out = Vec::new();
-    rbx_binary::to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
+    rbx_binary::to_writer(&mut out, &tmp, &cloned_roots).map_err(|e| e.to_string())?;
     Ok(out)
 }
 

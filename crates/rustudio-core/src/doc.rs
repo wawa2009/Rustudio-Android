@@ -554,7 +554,7 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
 /// do not fail on Toolbox/legacy models (e.g. `PackageLink.PackageContent` stored
 /// as `Variant::String` when reflection expects `VariantType::Content`).
 fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -> Option<Variant> {
-    use rbx_dom_weak::types::{BinaryString, Content, ContentId, SharedString, VariantType};
+    use rbx_dom_weak::types::{BinaryString, Color3, Color3uint8, Content, ContentId, SharedString, VariantType};
     let database = db();
     let class_desc = database.classes.get(class)?;
     let prop_desc = database
@@ -613,6 +613,16 @@ fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -
         (VariantType::SharedString, Variant::BinaryString(b)) => {
             Some(Variant::SharedString(SharedString::new(AsRef::<[u8]>::as_ref(b).to_vec())))
         }
+        (VariantType::Color3uint8, Variant::Color3(c)) => Some(Variant::Color3uint8(Color3uint8::new(
+            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ))),
+        (VariantType::Color3, Variant::Color3uint8(c)) => Some(Variant::Color3(Color3::new(
+            c.r as f32 / 255.0,
+            c.g as f32 / 255.0,
+            c.b as f32 / 255.0,
+        ))),
         _ => None,
     }
 }
@@ -2307,10 +2317,24 @@ impl Document {
         }
     }
 
-    /// Shared unpacking/insertion core used by both `paste` and `paste_groups`.
+    /// Shared unpacking/insertion core used by `paste`, `paste_groups`, and `paste_dom_groups`.
     fn paste_decoded(
         &mut self,
         mut tmp: WeakDom,
+        parent: Ref,
+        changes: &mut Vec<Change>,
+        inserted: &mut Vec<Ref>,
+    ) {
+        let roots = tmp.root().children().to_vec();
+        self.paste_dom_refs(&mut tmp, roots, parent, changes, inserted);
+    }
+
+    /// Transfers `roots` from `tmp` into `self.dom` under `parent`, unpacking
+    /// services, replacing Lighting singletons, and recording undo changes.
+    fn paste_dom_refs(
+        &mut self,
+        tmp: &mut WeakDom,
+        roots: Vec<Ref>,
         parent: Ref,
         changes: &mut Vec<Change>,
         inserted: &mut Vec<Ref>,
@@ -2320,7 +2344,6 @@ impl Document {
         } else {
             self.default_parent()
         };
-        let roots = tmp.root().children().to_vec();
         let has_service = roots.iter().any(|r| {
             tmp.get_by_ref(*r).is_some_and(|i| is_service(i.class.as_str()))
         });
@@ -2413,6 +2436,9 @@ impl Document {
                         None
                     };
                     for ch in children {
+                        if tmp.get_by_ref(ch).is_none() {
+                            continue;
+                        }
                         if cls == "Workspace" {
                             if tmp.get_by_ref(ch).is_some_and(|c| c.class == "Terrain") {
                                 continue;
@@ -2429,6 +2455,9 @@ impl Document {
                         inserted.push(ch);
                     }
                 } else {
+                    if tmp.get_by_ref(r).is_none() {
+                        continue;
+                    }
                     self.replace_lighting_singletons(parent, &[cls.as_str()], changes);
                     tmp.transfer(r, &mut self.dom, parent);
                     changes.push(Change::Create { r, parent });
@@ -2443,6 +2472,9 @@ impl Document {
             let incoming_refs: Vec<&str> = incoming.iter().map(String::as_str).collect();
             self.replace_lighting_singletons(parent, &incoming_refs, changes);
             for r in roots {
+                if tmp.get_by_ref(r).is_none() {
+                    continue;
+                }
                 tmp.transfer(r, &mut self.dom, parent);
                 changes.push(Change::Create { r, parent });
                 inserted.push(r);
@@ -2472,6 +2504,32 @@ impl Document {
         for (bytes, parent) in groups {
             let Ok(tmp) = Self::decode(&bytes) else { continue };
             self.paste_decoded(tmp, parent, &mut changes, &mut out);
+        }
+        self.renew_script_guids(&out);
+        self.push(label, changes, None);
+        out
+    }
+
+    /// Transfers groups of instance refs directly from `dom` into `self.dom`
+    /// under each group's target parent as one undo step, preserving
+    /// cross-group `Variant::Ref` links and avoiding binary re-encode/re-decode.
+    pub fn paste_dom_groups(
+        &mut self,
+        mut dom: WeakDom,
+        groups: Vec<(Vec<Ref>, Ref)>,
+        label: &str,
+    ) -> Vec<Ref> {
+        let mut changes = Vec::new();
+        let mut out = Vec::new();
+        for (refs, parent) in groups {
+            let valid_refs: Vec<Ref> = refs
+                .into_iter()
+                .filter(|r| dom.get_by_ref(*r).is_some())
+                .collect();
+            if valid_refs.is_empty() {
+                continue;
+            }
+            self.paste_dom_refs(&mut dom, valid_refs, parent, &mut changes, &mut out);
         }
         self.renew_script_guids(&out);
         self.push(label, changes, None);
@@ -5897,6 +5955,80 @@ mod studio_defaults_tests {
         assert_eq!(
             frame.properties.get(&ustr("Position")),
             Some(&Variant::UDim2(UDim2::new(UDim::new(0.75, 0), UDim::new(0.0, 0))))
+        );
+    }
+
+    #[test]
+    fn paste_dom_groups_preserves_cross_group_refs_and_single_undo() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let workspace = doc.find_child(root, "Workspace").expect("Workspace");
+        let lighting = doc.find_child(root, "Lighting").expect("Lighting");
+
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let src_root = src.root_ref();
+        let part_ref = src.insert(src_root, InstanceBuilder::new("Part").with_name("LinkedPart"));
+        let script_ref = src.insert(
+            part_ref,
+            InstanceBuilder::new("Script")
+                .with_name("S")
+                .with_property("ScriptGuid", Variant::String("{00000000-0000-4000-8000-000000000001}".into())),
+        );
+        let obj_val_ref = src.insert(
+            src_root,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("RefToPart")
+                .with_property("Value", Variant::Ref(part_ref)),
+        );
+        let sky_ref = src.insert(src_root, InstanceBuilder::new("Sky").with_name("NewSky"));
+
+        let inserted = doc.paste_dom_groups(
+            src,
+            vec![
+                (vec![part_ref], workspace),
+                (vec![obj_val_ref, sky_ref], lighting),
+            ],
+            "Insert grouped",
+        );
+
+        assert_eq!(inserted, vec![part_ref, obj_val_ref, sky_ref]);
+        assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().parent(), workspace);
+        assert_eq!(doc.dom.get_by_ref(obj_val_ref).unwrap().parent(), lighting);
+        assert_eq!(doc.dom.get_by_ref(sky_ref).unwrap().parent(), lighting);
+        assert_eq!(
+            doc.dom.get_by_ref(obj_val_ref).unwrap().properties.get(&ustr("Value")),
+            Some(&Variant::Ref(part_ref))
+        );
+        let new_guid = match doc.dom.get_by_ref(script_ref).unwrap().properties.get(&ustr("ScriptGuid")) {
+            Some(Variant::String(s)) => s.clone(),
+            other => panic!("expected renewed ScriptGuid string, got {other:?}"),
+        };
+        assert_ne!(new_guid, "{00000000-0000-4000-8000-000000000001}");
+
+        assert!(doc.undo().is_some());
+        assert!(doc.dom.get_by_ref(part_ref).is_none());
+        assert!(doc.dom.get_by_ref(obj_val_ref).is_none());
+        assert!(doc.dom.get_by_ref(sky_ref).is_none());
+    }
+
+    #[test]
+    fn coerce_property_converts_color3_and_color3uint8() {
+        use rbx_dom_weak::types::{Color3, Color3uint8};
+        assert_eq!(
+            coerce_property_for_serialization(
+                "MeshPart",
+                "Color",
+                &Variant::Color3(Color3::new(1.0, 0.5, 0.0)),
+            ),
+            Some(Variant::Color3uint8(Color3uint8::new(255, 128, 0)))
+        );
+        assert_eq!(
+            coerce_property_for_serialization(
+                "PointLight",
+                "Color",
+                &Variant::Color3uint8(Color3uint8::new(255, 0, 51)),
+            ),
+            Some(Variant::Color3(Color3::new(1.0, 0.0, 51.0 / 255.0)))
         );
     }
 }

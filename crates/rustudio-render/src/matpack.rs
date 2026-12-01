@@ -714,7 +714,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     let [r, g, b] = rgb(color);
     let mut albedo = vec![0u8; n * 4];
     let mut surface = vec![0u8; n * 4];
-    let mut emissive = vec![0u8; n * 4];
     for i in 0..n {
         let px = |m: &Option<rustudio_core::texture::Rgba>, c: usize, none: u8| {
             m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
@@ -723,33 +722,89 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         albedo[i * 4 + 1] = px(&colour, 1, g);
         albedo[i * 4 + 2] = px(&colour, 2, b);
         albedo[i * 4 + 3] = px(&colour, 3, 255);
-        emissive[i * 4] = px(&emission, 0, 0);
         surface[i * 4] = px(&normal, 0, 128);
         surface[i * 4 + 1] = px(&normal, 1, 128);
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
     }
+    let emission_tint = match emission.as_ref() {
+        Some(em) => {
+            let chain = mip_chain_r8(em);
+            let mut out = Vec::with_capacity(chain.len() * 2);
+            for v in chain {
+                out.push(v);
+                out.push(0);
+            }
+            out
+        }
+        None => vec![0u8; mip_total_texels() * 2],
+    };
     Ok((found, Pixels {
         size: LAYER_SIZE,
         source_maps: None,
         albedo: mip_chain(&albedo, true),
         surface: mip_chain(&surface, false),
         height: height_chain(height.as_ref()),
-        emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
+        emission_tint,
         _held: Held::new(),
     }))
 }
 
+fn mip_total_texels() -> usize {
+    let (mut total, mut size) = (0usize, LAYER_SIZE);
+    loop {
+        total += (size * size) as usize;
+        if size == 1 {
+            break;
+        }
+        size /= 2;
+    }
+    total
+}
+
+/// Single-channel linear box-filtered mip chain extracted from the red channel
+/// of a LAYER_SIZE² RGBA8 image (avoids allocating a 4-channel intermediate).
+fn mip_chain_r8(image: &rustudio_core::texture::Rgba) -> Vec<u8> {
+    let total = mip_total_texels();
+    let mut out = Vec::with_capacity(total);
+    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    for px in image.pixels.chunks_exact(4).take(n) {
+        out.push(px[0]);
+    }
+    out.resize(n, 128);
+    let mut prev_start = 0usize;
+    let mut size = LAYER_SIZE as usize;
+    while size > 1 {
+        let half = size / 2;
+        let next_start = out.len();
+        out.resize(next_start + half * half, 0);
+        let (head, tail) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
+        for y in 0..half {
+            let row0 = (y * 2) * size;
+            let row1 = row0 + size;
+            let dst_row = y * half;
+            for x in 0..half {
+                let x2 = x * 2;
+                let sum = prev[row0 + x2] as u32
+                    + prev[row0 + x2 + 1] as u32
+                    + prev[row1 + x2] as u32
+                    + prev[row1 + x2 + 1] as u32;
+                tail[dst_row + x] = ((sum + 2) >> 2) as u8;
+            }
+        }
+        prev_start = next_start;
+        size = half;
+    }
+    out
+}
+
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
 fn height_chain(image: Option<&rustudio_core::texture::Rgba>) -> Vec<u8> {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
-    let mut rgba = vec![128; n * 4];
-    if let Some(image) = image {
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(image.pixels.chunks_exact(4)) {
-            dst.fill(src[0]);
-        }
+    match image {
+        Some(image) => mip_chain_r8(image),
+        None => vec![128u8; mip_total_texels()],
     }
-    mip_chain(&rgba, false).into_iter().step_by(4).collect()
 }
 
 /// Terrain uses height in albedo alpha, while parts use the original tint mask.
@@ -775,30 +830,59 @@ fn terrain_key(pack: u64) -> u64 {
 /// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    let mut out = level0.to_vec();
-    let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
+    static SQ_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let sq_lut = if squared {
+        Some(SQ_LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let f = i as f32 / 255.0;
+                f * f
+            })
+        }))
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(mip_total_texels() * 4);
+    out.extend_from_slice(level0);
+    let mut prev_start = 0usize;
+    let mut size = LAYER_SIZE as usize;
     while size > 1 {
         let half = size / 2;
-        let mut next = vec![0u8; (half * half * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + half * half * 4, 0);
+        let (head, tail) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..half {
+            let row0 = (y * 2) * size * 4;
+            let row1 = row0 + size * 4;
+            let dst_row = y * half * 4;
             for x in 0..half {
-                for c in 0..4 {
-                    let at = |dx: u32, dy: u32| {
-                        prev[(((y * 2 + dy) * size + x * 2 + dx) * 4) as usize + c] as f32 / 255.0
-                    };
-                    let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-                    let avg = if squared && c < 3 {
-                        (v.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt()
-                    } else {
-                        v.iter().sum::<f32>() / 4.0
-                    };
-                    next[((y * half + x) * 4) as usize + c] = (avg * 255.0 + 0.5) as u8;
+                let x2 = x * 8;
+                let dst = dst_row + x * 4;
+                if let Some(lut) = sq_lut {
+                    for c in 0..3 {
+                        let sum = lut[prev[row0 + x2 + c] as usize]
+                            + lut[prev[row0 + x2 + 4 + c] as usize]
+                            + lut[prev[row1 + x2 + c] as usize]
+                            + lut[prev[row1 + x2 + 4 + c] as usize];
+                        tail[dst + c] = ((sum * 0.25).sqrt() * 255.0 + 0.5) as u8;
+                    }
+                    let a_sum = prev[row0 + x2 + 3] as u32
+                        + prev[row0 + x2 + 7] as u32
+                        + prev[row1 + x2 + 3] as u32
+                        + prev[row1 + x2 + 7] as u32;
+                    tail[dst + 3] = ((a_sum + 2) >> 2) as u8;
+                } else {
+                    for c in 0..4 {
+                        let sum = prev[row0 + x2 + c] as u32
+                            + prev[row0 + x2 + 4 + c] as u32
+                            + prev[row1 + x2 + c] as u32
+                            + prev[row1 + x2 + 4 + c] as u32;
+                        tail[dst + c] = ((sum + 2) >> 2) as u8;
+                    }
                 }
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         size = half;
     }
     out
@@ -1181,10 +1265,11 @@ fn bc3_block(b: &[u8], px: &mut [[u8; 4]; 16]) {
 }
 
 /// The level of a KTX2 chain for a `LAYER_SIZE >> k` texture: the chain's
-/// own level, or its top level repeated up (nearest) when the KTX2 is smaller.
-fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
+/// own level (borrowed without cloning), or its top level repeated up (nearest)
+/// when the KTX2 is smaller.
+fn acr_level<'a>(levels: &'a [(u32, Vec<u8>)], size: u32) -> std::borrow::Cow<'a, [u8]> {
     if let Some((_, px)) = levels.iter().find(|(s, _)| *s == size) {
-        return px.clone();
+        return std::borrow::Cow::Borrowed(px.as_slice());
     }
     let (top, px) = &levels[0];
     if size > *top {
@@ -1196,7 +1281,7 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
                 out[(y * size as usize + x) * 4..][..4].copy_from_slice(&px[s..s + 4]);
             }
         }
-        return out;
+        return std::borrow::Cow::Owned(out);
     }
     // A chain stopping short of 1×1: average the last level down.
     let (mut s, mut cur) = levels.last().map(|(s, p)| (*s, p.clone())).unwrap();
@@ -1214,7 +1299,7 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
         cur = next;
         s = h;
     }
-    cur
+    std::borrow::Cow::Owned(cur)
 }
 
 /// A terrain pack's maps from its KTX2 representations, laid out like
@@ -1223,7 +1308,13 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
 fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
     let reps = (0..3).map(|i| acr_bytes(pack, i).and_then(|b| ktx2_levels(&b)))
         .collect::<Result<Vec<_>, _>>()?;
-    let (mut albedo, mut surface, mut height, mut emission_tint) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let total = mip_total_texels();
+    let (mut albedo, mut surface, mut height, mut emission_tint) = (
+        Vec::with_capacity(total * 4),
+        Vec::with_capacity(total * 4),
+        Vec::with_capacity(total),
+        Vec::with_capacity(total * 2),
+    );
     // Pre-2022 packs come as YCoCg, 2022 packs as RGB + tint mask.
     let ycocg = rustudio_core::terrain_mat::pre2022_pack(pack);
     for (_, size) in mip_levels() {
@@ -1266,7 +1357,7 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
     for shift in 0..size.ilog2() + 1 {
         let width = size >> shift;
         let [a, n, s] = [0, 1, 2].map(|i| acr_level(&reps[i], width));
-        albedo.extend(a);
+        albedo.extend_from_slice(&a);
         for (n, s) in n.chunks_exact(4).zip(s.chunks_exact(4)) {
             surface.extend_from_slice(&[n[3], n[1], s[1], s[0]]);
         }
@@ -1332,6 +1423,6 @@ mod ktx2_tests {
         assert_eq!(&up[4..8], &[10, 20, 30, 40]);
         assert_eq!(&up[8..12], &[50, 60, 70, 80]);
         // Its own level when it has one.
-        assert_eq!(acr_level(&levels, 1), vec![1, 2, 3, 4]);
+        assert_eq!(acr_level(&levels, 1).as_ref(), &[1, 2, 3, 4]);
     }
 }

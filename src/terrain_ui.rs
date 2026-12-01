@@ -6,7 +6,12 @@
 //! box, checkboxes, X Y Z number triples, the material grid (six across,
 //! a lit ball per material) and the full-width blue button.
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
+
+use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use rustudio_engine::theme;
 
@@ -28,7 +33,8 @@ pub fn font() -> FontId {
 }
 
 fn bold() -> FontId {
-    FontId::new(14.0, egui::FontFamily::Name("bold".into()))
+    static BOLD: OnceLock<FontId> = OnceLock::new();
+    BOLD.get_or_init(|| FontId::new(14.0, egui::FontFamily::Name("bold".into()))).clone()
 }
 
 /// Section headers: Builder Sans Bold (ti::install always sets "bold").
@@ -46,7 +52,8 @@ pub fn tabs(ui: &mut Ui, names: &[&str], current: &mut usize) -> bool {
     let mut x = r.min.x;
     let mut changed = false;
     for (i, n) in names.iter().enumerate() {
-        let tw = text_w(ui, n, &font());
+        let galley = ui.painter().layout_no_wrap((*n).to_owned(), font(), theme::TEXT);
+        let tw = galley.size().x;
         let tab = Rect::from_min_size(pos2(x, r.min.y), vec2((tw + 42.0).max(84.0), r.height()));
         let resp = ui.interact(tab, ui.id().with(("te_tab", i)), Sense::click());
         if resp.clicked() && *current != i {
@@ -64,14 +71,10 @@ pub fn tabs(ui: &mut Ui, names: &[&str], current: &mut usize) -> bool {
         } else if resp.hovered() {
             p.rect_filled(tab, 0.0, theme::HOVER_BG);
         }
-        p.text(tab.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, n, font(), theme::TEXT);
+        p.galley(tab.center() + vec2(0.0, 1.0) - galley.size() * 0.5, galley, theme::TEXT);
         x = tab.max.x;
     }
     changed
-}
-
-fn text_w(ui: &Ui, s: &str, f: &FontId) -> f32 {
-    ui.fonts_mut(|fs| fs.layout_no_wrap(s.to_string(), f.clone(), theme::TEXT).size().x)
 }
 
 /// A tool tile: icon above its name, 86 × 60, four to a row.
@@ -198,11 +201,13 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, opts: &[(T, Se
             Seg::Text(t) => {
                 // Narrow panel: the label shrinks to fit its segment.
                 let mut f = font();
-                let w = text_w(ui, t, &f);
-                if w > sw - 6.0 {
-                    f.size = (f.size * (sw - 6.0) / w).max(9.0);
+                let mut galley = p.layout_no_wrap((*t).to_owned(), f.clone(), theme::TEXT);
+                let tw = galley.size().x;
+                if tw > sw - 6.0 && tw > 0.0 {
+                    f.size = (f.size * (sw - 6.0) / tw).max(9.0);
+                    galley = p.layout_no_wrap((*t).to_owned(), f, theme::TEXT);
                 }
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, *t, f, theme::TEXT);
+                p.galley(sr.center() - galley.size() * 0.5, galley, theme::TEXT);
             }
             Seg::Icon(ic) => {
                 rustudio_engine::ti::paint(p, Rect::from_center_size(sr.center(), Vec2::splat(30.0)), ic, theme::TEXT);
@@ -213,23 +218,26 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, opts: &[(T, Se
     changed
 }
 
+/// Format an f32 with up to `decimals` places, trimming trailing zeros in-place.
+fn fmt_number(v: f32, decimals: usize) -> String {
+    let mut s = String::with_capacity(16);
+    let _ = write!(s, "{v:.decimals$}");
+    if s.contains('.') {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.').len();
+        s.truncate(trimmed);
+    }
+    s
+}
+
 /// A number box (Studio's dark field) for an f32, typed in; `decimals`
 /// places shown.
 pub fn number(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &mut f32, w: f32, range: (f32, f32), decimals: usize) -> bool {
     let id = ui.id().with(("te_num", id));
     let (r, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
     ui.painter().rect_filled(r, 3.0, FIELD);
-    let fmt = |v: f32| {
-        let s = format!("{v:.decimals$}");
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            s
-        }
-    };
     let mut editing: Option<String> = ui.data(|d| d.get_temp(id));
     if resp.clicked() && editing.is_none() {
-        editing = Some(fmt(*value));
+        editing = Some(fmt_number(*value, decimals));
     }
     let mut changed = false;
     if let Some(mut text) = editing {
@@ -254,7 +262,13 @@ pub fn number(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &m
             ui.data_mut(|d| d.insert_temp(id, text));
         }
     } else {
-        ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, fmt(*value), font(), theme::TEXT);
+        ui.painter().text(
+            pos2(r.min.x + 8.0, r.center().y),
+            Align2::LEFT_CENTER,
+            fmt_number(*value, decimals),
+            font(),
+            theme::TEXT,
+        );
     }
     changed
 }
@@ -290,7 +304,8 @@ pub fn slider(ui: &mut Ui, id: &str, value: &mut f32, range: (f32, f32), step: f
 
 /// Studio's checkbox: an outlined 18 px square, white with a dark tick when on.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: Option<&str>) -> bool {
-    let tw = text.map(|t| text_w(ui, t, &font()) + 10.0).unwrap_or(0.0);
+    let galley = text.map(|t| ui.painter().layout_no_wrap(t.to_owned(), font(), theme::TEXT));
+    let tw = galley.as_ref().map(|g| g.size().x + 10.0).unwrap_or(0.0);
     let (r, resp) = ui.allocate_exact_size(vec2(22.0 + tw, ROW_H - 2.0), Sense::click());
     let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), Vec2::splat(17.0));
     let p = ui.painter();
@@ -300,8 +315,8 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: Option<&str>) -> bool {
     } else {
         p.rect_stroke(b, 3.0, Stroke::new(1.0, if resp.hovered() { theme::TEXT_DIM } else { BORDER }), StrokeKind::Inside);
     }
-    if let Some(t) = text {
-        p.text(pos2(b.max.x + 10.0, r.center().y), Align2::LEFT_CENTER, t, font(), theme::TEXT);
+    if let Some(g) = galley {
+        p.galley(pos2(b.max.x + 10.0, r.center().y - g.size().y * 0.5), g, theme::TEXT);
     }
     if resp.clicked() {
         *value = !*value;
@@ -396,6 +411,114 @@ pub fn image_box(ui: &mut Ui, name: Option<&str>, preview: Option<&egui::Texture
     resp
 }
 
+enum CachedBall {
+    Ready(egui::TextureHandle),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct BallCache {
+    textured: HashMap<(u8, bool), CachedBall>,
+    plain: HashMap<[u8; 3], egui::TextureHandle>,
+}
+
+static BALL_CACHE: OnceLock<Mutex<BallCache>> = OnceLock::new();
+
+/// Max material ball textures baked per frame so 20+ packs completing at once
+/// never hitch the UI thread on mobile.
+const MAX_BAKES_PER_FRAME: usize = 2;
+
+thread_local! {
+    static GRID_TEX_IDS: RefCell<Vec<Option<egui::TextureId>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn plain_ball_tex_id(ctx: &egui::Context, cache: &mut BallCache, m: u8) -> egui::TextureId {
+    let col = rustudio_core::terrain::material_color(m);
+    if let Some(t) = cache.plain.get(&col) {
+        return t.id();
+    }
+    let image = plain_ball_image(col);
+    let tex = ctx.load_texture(
+        format!("terrain-plain-ball-{}-{}-{}", col[0], col[1], col[2]),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    let id = tex.id();
+    cache.plain.insert(col, tex);
+    id
+}
+
+/// Resolve all material ball `TextureId`s for a grid under a single mutex lock.
+/// Caches `Unavailable` packs (e.g. Water) and plain-color lit spheres so every
+/// cell renders as a single textured quad (2 triangles) instead of a 760-tri
+/// per-frame procedural mesh.
+fn resolve_material_balls(ctx: &egui::Context, items: &[u8], out: &mut Vec<Option<egui::TextureId>>) {
+    out.clear();
+    out.reserve(items.len());
+    let use2022 = rustudio_core::terrain::use2022();
+    let cache_lock = BALL_CACHE.get_or_init(Default::default);
+    let Ok(mut cache) = cache_lock.lock() else {
+        out.resize(items.len(), None);
+        return;
+    };
+    let mut bakes_left = MAX_BAKES_PER_FRAME;
+    let mut more_to_bake = false;
+    let mut any_pending = false;
+    for &m in items {
+        let id = match cache.textured.get(&(m, use2022)) {
+            Some(CachedBall::Ready(tex)) => tex.id(),
+            Some(CachedBall::Unavailable) => plain_ball_tex_id(ctx, &mut cache, m),
+            None => {
+                let pack = rustudio_core::terrain_mat::material(m, use2022)
+                    .and_then(|mat| mat.faces[0].as_ref().map(|t| t.pack))
+                    .filter(|p| *p != 0);
+                match pack {
+                    None => {
+                        cache.textured.insert((m, use2022), CachedBall::Unavailable);
+                        plain_ball_tex_id(ctx, &mut cache, m)
+                    }
+                    Some(pack) => {
+                        if bakes_left == 0 {
+                            more_to_bake = true;
+                            plain_ball_tex_id(ctx, &mut cache, m)
+                        } else {
+                            match rustudio_render::matpack::terrain_pack_preview(pack, 0xff80_8080) {
+                                rustudio_render::matpack::Lookup::Ready(maps) => {
+                                    bakes_left -= 1;
+                                    let image = ball_image(&maps.preview, BALL_PX);
+                                    let tex = ctx.load_texture(
+                                        format!("terrain-ball-{m}-{use2022}"),
+                                        image,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    let id = tex.id();
+                                    cache.textured.insert((m, use2022), CachedBall::Ready(tex));
+                                    id
+                                }
+                                rustudio_render::matpack::Lookup::Pending => {
+                                    any_pending = true;
+                                    plain_ball_tex_id(ctx, &mut cache, m)
+                                }
+                                rustudio_render::matpack::Lookup::Unavailable(_) => {
+                                    cache.textured.insert((m, use2022), CachedBall::Unavailable);
+                                    plain_ball_tex_id(ctx, &mut cache, m)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        out.push(Some(id));
+    }
+    drop(cache);
+    if more_to_bake {
+        ctx.request_repaint();
+    } else if any_pending {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+}
+
 /// The material grid: 48 px cells, six across, each a lit ball in the
 /// material's colour; the picked one outlined in the accent blue.
 /// Returns the material clicked.
@@ -403,162 +526,254 @@ pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option
     let cell = 50.0;
     let cols = 6usize;
     let mut out = None;
-    for (ri, row) in items.chunks(cols).enumerate() {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), cell), Sense::hover());
-        for (ci, m) in row.iter().enumerate() {
-            let cr = Rect::from_min_size(pos2(r.min.x + INDENT + ci as f32 * cell, r.min.y), Vec2::splat(cell)).shrink(1.0);
-            let resp = ui.interact(cr, ui.id().with((id, ri, ci)), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(cr, 4.0, if resp.hovered() { theme::HOVER_BG } else { FIELD });
-            let r = cell * 0.42;
-            if let Some(tex) = textured_ball(ui.ctx(), *m) {
-                let br = Rect::from_center_size(cr.center(), Vec2::splat(r * 2.0));
-                p.image(tex.id(), br, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            } else {
-                let col = rustudio_core::terrain::material_color(*m);
-                ball(p, cr.center(), r, Color32::from_rgb(col[0], col[1], col[2]));
-            }
-            let stroke = if *m == current { Stroke::new(1.0, theme::ACCENT) } else { Stroke::new(1.0, BORDER) };
-            p.rect_stroke(cr, 4.0, stroke, StrokeKind::Inside);
-            if resp.on_hover_text(rustudio_core::terrain::material_name(*m)).clicked() {
-                out = Some(*m);
+    GRID_TEX_IDS.with(|slot| {
+        let mut tex_ids = slot.borrow_mut();
+        resolve_material_balls(ui.ctx(), items, &mut tex_ids);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let radius = cell * 0.42;
+        let ball_size = Vec2::splat(radius * 2.0);
+        for (ri, row) in items.chunks(cols).enumerate() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), cell), Sense::hover());
+            for (ci, m) in row.iter().enumerate() {
+                let cr = Rect::from_min_size(pos2(r.min.x + INDENT + ci as f32 * cell, r.min.y), Vec2::splat(cell)).shrink(1.0);
+                let resp = ui.interact(cr, ui.id().with((id, ri, ci)), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(cr, 4.0, if resp.hovered() { theme::HOVER_BG } else { FIELD });
+                if let Some(tex_id) = tex_ids.get(ri * cols + ci).copied().flatten() {
+                    let br = Rect::from_center_size(cr.center(), ball_size);
+                    p.image(tex_id, br, uv, Color32::WHITE);
+                } else {
+                    let col = rustudio_core::terrain::material_color(*m);
+                    ball(p, cr.center(), radius, Color32::from_rgb(col[0], col[1], col[2]));
+                }
+                let stroke = if *m == current { Stroke::new(1.0, theme::ACCENT) } else { Stroke::new(1.0, BORDER) };
+                p.rect_stroke(cr, 4.0, stroke, StrokeKind::Inside);
+                if resp.on_hover_text(rustudio_core::terrain::material_name(*m)).clicked() {
+                    out = Some(*m);
+                }
             }
         }
-    }
+    });
     out
-}
-
-/// A material ball wearing the material's own terrain texture (its top
-/// face's pack, as Studio's MaterialFramework previews show it), lit like
-/// [`ball`]. Rendered once per material on the CPU and cached; None while
-/// the pack is still loading (the plain ball shows meanwhile) or for one
-/// without a pack (Water).
-fn textured_ball(ctx: &egui::Context, m: u8) -> Option<egui::TextureHandle> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(u8, bool), egui::TextureHandle>>> = OnceLock::new();
-    let use2022 = rustudio_core::terrain::use2022();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(t) = cache.lock().ok()?.get(&(m, use2022)) {
-        return Some(t.clone());
-    }
-    let mat = rustudio_core::terrain_mat::material(m, use2022)?;
-    let pack = mat.faces[0].as_ref().map(|t| t.pack).filter(|p| *p != 0)?;
-    let maps = match rustudio_render::matpack::terrain_pack_preview(pack, 0xff80_8080) {
-        rustudio_render::matpack::Lookup::Ready(maps) => maps,
-        rustudio_render::matpack::Lookup::Pending => {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            return None;
-        }
-        rustudio_render::matpack::Lookup::Unavailable(_) => return None,
-    };
-    let image = ball_image(&maps.preview, BALL_PX);
-    let tex = ctx.load_texture(format!("terrain-ball-{m}-{use2022}"), image, egui::TextureOptions::LINEAR);
-    cache.lock().ok()?.insert((m, use2022), tex.clone());
-    Some(tex)
 }
 
 /// Pixels a side of a textured material ball (drawn at ~42 px; 2× for HiDPI).
 const BALL_PX: usize = 96;
+/// 2×2 supersampling at 96×96 px (>4.5× effective SSAA at 42 px display size).
+const BALL_SS: usize = 2;
+
+#[derive(Clone, Copy)]
+struct BallSample {
+    u2: f32,
+    v: f32,
+    k: f32,
+    spec: f32,
+}
+
+#[derive(Clone, Copy)]
+struct BallPixel {
+    start: u32,
+    hits: u8,
+}
+
+struct BallSampleLut {
+    pixels: Vec<BallPixel>,
+    samples: Vec<BallSample>,
+}
+
+#[inline]
+fn pow24(s: f32) -> f32 {
+    let s2 = s * s;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    s8 * s8 * s8
+}
+
+fn ball_sample_lut() -> &'static BallSampleLut {
+    static LUT: OnceLock<BallSampleLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let light = glam::Vec3::new(-0.45, 0.6, 0.66).normalize();
+        let half = (light + glam::Vec3::Z).normalize();
+        let mut pixels = Vec::with_capacity(BALL_PX * BALL_PX);
+        let mut samples = Vec::with_capacity((BALL_PX * BALL_PX * BALL_SS * BALL_SS * 4) / 5);
+        for py in 0..BALL_PX {
+            for qx in 0..BALL_PX {
+                let start = samples.len() as u32;
+                let mut hits = 0u8;
+                for sy in 0..BALL_SS {
+                    for sx in 0..BALL_SS {
+                        let x = ((qx as f32 + (sx as f32 + 0.5) / BALL_SS as f32) / BALL_PX as f32) * 2.0 - 1.0;
+                        let y = ((py as f32 + (sy as f32 + 0.5) / BALL_SS as f32) / BALL_PX as f32) * 2.0 - 1.0;
+                        let rr = x * x + y * y;
+                        if rr > 1.0 {
+                            continue;
+                        }
+                        let n = glam::Vec3::new(x, -y, (1.0 - rr).sqrt());
+                        let u = n.x.atan2(n.z) / std::f32::consts::TAU + 0.5;
+                        let v = n.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+                        let diff = n.dot(light).max(0.0);
+                        let spec = pow24(n.dot(half).max(0.0)) * 0.2;
+                        let k = 0.3 + 0.85 * diff;
+                        samples.push(BallSample {
+                            u2: (u * 2.0).rem_euclid(1.0),
+                            v: v.rem_euclid(1.0),
+                            k,
+                            spec,
+                        });
+                        hits += 1;
+                    }
+                }
+                pixels.push(BallPixel { start, hits });
+            }
+        }
+        BallSampleLut { pixels, samples }
+    })
+}
 
 /// A sphere `px` across with the pack's albedo (a mip chain from
 /// matpack::mip_chain, LAYER_SIZE first) wrapped round it twice, lit from
 /// the upper left; anti-aliased edge.
 fn ball_image(albedo: &[u8], px: usize) -> egui::ColorImage {
+    debug_assert_eq!(px, BALL_PX);
     // The mip about 2 texels per screen pixel across one wrap.
     let levels = rustudio_render::matpack::preview_levels();
     let want = (px as u32).max(1);
     let (off, size) = levels.iter().copied().find(|(_, s)| *s <= want).unwrap_or(levels[0]);
     let size = size as usize;
-    let texel = |u: f32, v: f32| -> [f32; 3] {
-        let x = ((u.rem_euclid(1.0)) * size as f32) as usize % size;
-        let y = ((v.rem_euclid(1.0)) * size as f32) as usize % size;
-        let i = off + (y * size + x) * 4;
-        match albedo.get(i..i + 3) {
-            Some(c) => [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0],
-            None => [0.5; 3],
-        }
-    };
-    let light = glam::Vec3::new(-0.45, 0.6, 0.66).normalize();
-    let half = (light + glam::Vec3::Z).normalize();
+    let size_f = size as f32;
+    let lut = ball_sample_lut();
+    let inv_ss2 = 1.0 / (BALL_SS * BALL_SS) as f32;
     let mut pixels = vec![Color32::TRANSPARENT; px * px];
-    let ss = 3; // samples per axis
-    for py in 0..px {
-        for qx in 0..px {
-            let mut acc = [0.0f32; 3];
-            let mut hits = 0;
-            for sy in 0..ss {
-                for sx in 0..ss {
-                    let x = ((qx as f32 + (sx as f32 + 0.5) / ss as f32) / px as f32) * 2.0 - 1.0;
-                    let y = ((py as f32 + (sy as f32 + 0.5) / ss as f32) / px as f32) * 2.0 - 1.0;
-                    let rr = x * x + y * y;
-                    if rr > 1.0 {
-                        continue;
-                    }
-                    let n = glam::Vec3::new(x, -y, (1.0 - rr).sqrt());
-                    let u = n.x.atan2(n.z) / std::f32::consts::TAU + 0.5;
-                    let v = n.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
-                    let c = texel(u * 2.0, v);
-                    let diff = n.dot(light).max(0.0);
-                    let spec = n.dot(half).max(0.0).powf(24.0) * 0.2;
-                    let k = 0.3 + 0.85 * diff;
-                    for (a, c) in acc.iter_mut().zip(c) {
-                        *a += (c * k + spec).min(1.0);
-                    }
-                    hits += 1;
-                }
-            }
-            if hits > 0 {
-                let n = hits as f32;
-                let cov = n / (ss * ss) as f32;
-                let ch = |v: f32| (v / n * cov * 255.0).round() as u8;
-                pixels[py * px + qx] =
-                    Color32::from_rgba_premultiplied(ch(acc[0]), ch(acc[1]), ch(acc[2]), (cov * 255.0).round() as u8);
-            }
+    for (dst, px_info) in pixels.iter_mut().zip(&lut.pixels) {
+        if px_info.hits == 0 {
+            continue;
         }
+        let mut acc = [0.0f32; 3];
+        let start = px_info.start as usize;
+        let end = start + px_info.hits as usize;
+        for s in &lut.samples[start..end] {
+            let x = (s.u2 * size_f) as usize % size;
+            let y = (s.v * size_f) as usize % size;
+            let i = off + (y * size + x) * 4;
+            let c = match albedo.get(i..i + 3) {
+                Some(c) => [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0],
+                None => [0.5; 3],
+            };
+            acc[0] += (c[0] * s.k + s.spec).min(1.0);
+            acc[1] += (c[1] * s.k + s.spec).min(1.0);
+            acc[2] += (c[2] * s.k + s.spec).min(1.0);
+        }
+        let n = px_info.hits as f32;
+        let cov = n * inv_ss2;
+        let scale = cov / n * 255.0;
+        *dst = Color32::from_rgba_premultiplied(
+            (acc[0] * scale).round() as u8,
+            (acc[1] * scale).round() as u8,
+            (acc[2] * scale).round() as u8,
+            (cov * 255.0).round() as u8,
+        );
     }
     egui::ColorImage { size: [px, px], pixels, source_size: Vec2::splat(px as f32) }
+}
+
+/// Solid-color lit sphere texture (used for packless materials like Water and
+/// as a zero-overhead placeholder while texture packs stream in).
+fn plain_ball_image(col: [u8; 3]) -> egui::ColorImage {
+    let c = [col[0] as f32 / 255.0, col[1] as f32 / 255.0, col[2] as f32 / 255.0];
+    let lut = ball_sample_lut();
+    let inv_ss2 = 1.0 / (BALL_SS * BALL_SS) as f32;
+    let mut pixels = vec![Color32::TRANSPARENT; BALL_PX * BALL_PX];
+    for (dst, px_info) in pixels.iter_mut().zip(&lut.pixels) {
+        if px_info.hits == 0 {
+            continue;
+        }
+        let mut acc = [0.0f32; 3];
+        let start = px_info.start as usize;
+        let end = start + px_info.hits as usize;
+        for s in &lut.samples[start..end] {
+            acc[0] += (c[0] * s.k + s.spec).min(1.0);
+            acc[1] += (c[1] * s.k + s.spec).min(1.0);
+            acc[2] += (c[2] * s.k + s.spec).min(1.0);
+        }
+        let n = px_info.hits as f32;
+        let cov = n * inv_ss2;
+        let scale = cov / n * 255.0;
+        *dst = Color32::from_rgba_premultiplied(
+            (acc[0] * scale).round() as u8,
+            (acc[1] * scale).round() as u8,
+            (acc[2] * scale).round() as u8,
+            (cov * 255.0).round() as u8,
+        );
+    }
+    egui::ColorImage { size: [BALL_PX, BALL_PX], pixels, source_size: Vec2::splat(BALL_PX as f32) }
+}
+
+struct BallMeshTemplate {
+    verts: Vec<(Vec2, f32, f32)>,
+    indices: Vec<u32>,
+}
+
+fn ball_mesh_template() -> &'static BallMeshTemplate {
+    static TEMPLATE: OnceLock<BallMeshTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let light = glam::Vec3::new(-0.45, 0.6, 0.66).normalize();
+        let half = (light + glam::Vec3::Z).normalize();
+        let shade = |x: f32, y: f32| -> (f32, f32) {
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            let n = glam::Vec3::new(x, -y, z);
+            let diff = n.dot(light).max(0.0);
+            let spec = pow24(n.dot(half).max(0.0)) * 0.35;
+            let k = 0.18 + 0.95 * diff;
+            (k, spec)
+        };
+        let rings = 10u32;
+        let segs = 40u32;
+        let mut verts = Vec::with_capacity(1 + (rings * segs) as usize);
+        let (k0, s0) = shade(0.0, 0.0);
+        verts.push((Vec2::ZERO, k0, s0));
+        for i in 1..=rings {
+            let rr = i as f32 / rings as f32;
+            for j in 0..segs {
+                let a = j as f32 / segs as f32 * std::f32::consts::TAU;
+                let (x, y) = (rr * a.cos(), rr * a.sin());
+                let (k, spec) = shade(x * 0.999, y * 0.999);
+                verts.push((vec2(x, y), k, spec));
+            }
+        }
+        let idx = |ring: u32, j: u32| -> u32 { if ring == 0 { 0 } else { 1 + (ring - 1) * segs + j % segs } };
+        let mut indices = Vec::with_capacity((segs * 3 + (rings - 1) * segs * 6) as usize);
+        for j in 0..segs {
+            indices.extend_from_slice(&[0, idx(1, j), idx(1, j + 1)]);
+        }
+        for ring in 1..rings {
+            for j in 0..segs {
+                let (a, b, c2, d) = (idx(ring, j), idx(ring, j + 1), idx(ring + 1, j), idx(ring + 1, j + 1));
+                indices.extend_from_slice(&[a, c2, d, a, d, b]);
+            }
+        }
+        BallMeshTemplate { verts, indices }
+    })
 }
 
 /// A material ball: a sphere lit from the upper left (Lambert + a soft
 /// specular spot), shaded per vertex on a fan of rings.
 pub fn ball(p: &egui::Painter, c: Pos2, r: f32, base: Color32) {
+    let tpl = ball_mesh_template();
     let mut mesh = egui::Mesh::default();
-    let light = glam::Vec3::new(-0.45, 0.6, 0.66).normalize();
-    let shade = |x: f32, y: f32| -> Color32 {
-        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-        let n = glam::Vec3::new(x, -y, z);
-        let diff = n.dot(light).max(0.0);
-        let h = (light + glam::Vec3::Z).normalize();
-        let spec = n.dot(h).max(0.0).powf(24.0) * 0.35;
-        let k = 0.18 + 0.95 * diff;
-        let ch = |v: u8| ((v as f32 / 255.0 * k + spec).min(1.0) * 255.0) as u8;
-        Color32::from_rgb(ch(base.r()), ch(base.g()), ch(base.b()))
-    };
-    let rings = 10;
-    let segs = 40;
-    mesh.colored_vertex(c, shade(0.0, 0.0));
-    for i in 1..=rings {
-        let rr = i as f32 / rings as f32;
-        for j in 0..segs {
-            let a = j as f32 / segs as f32 * std::f32::consts::TAU;
-            let (x, y) = (rr * a.cos(), rr * a.sin());
-            mesh.colored_vertex(c + vec2(x, y) * r, shade(x * 0.999, y * 0.999));
-        }
+    mesh.vertices.reserve(tpl.verts.len());
+    let br = base.r() as f32 / 255.0;
+    let bg = base.g() as f32 / 255.0;
+    let bb = base.b() as f32 / 255.0;
+    for &(off, k, spec) in &tpl.verts {
+        let col = Color32::from_rgb(
+            ((br * k + spec).min(1.0) * 255.0) as u8,
+            ((bg * k + spec).min(1.0) * 255.0) as u8,
+            ((bb * k + spec).min(1.0) * 255.0) as u8,
+        );
+        mesh.colored_vertex(c + off * r, col);
     }
-    let idx = |ring: u32, j: u32| -> u32 { if ring == 0 { 0 } else { 1 + (ring - 1) * segs + j % segs } };
-    for j in 0..segs {
-        mesh.add_triangle(0, idx(1, j), idx(1, j + 1));
-    }
-    for ring in 1..rings {
-        for j in 0..segs {
-            let (a, b, c2, d) = (idx(ring, j), idx(ring, j + 1), idx(ring + 1, j), idx(ring + 1, j + 1));
-            mesh.add_triangle(a, c2, d);
-            mesh.add_triangle(a, d, b);
-        }
-    }
+    mesh.indices.extend_from_slice(&tpl.indices);
     p.add(egui::Shape::mesh(mesh));
-    let _ = CornerRadius::ZERO;
 }
 
 #[cfg(test)]

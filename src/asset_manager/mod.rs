@@ -295,7 +295,7 @@ impl AssetEntry {
             id: self.id,
             name: self.name.clone(),
             description: self.description.clone(),
-            type_id: self.kind.asset_type_id(),
+            type_id: 0,
             creator: crate::toolbox::model::Creator {
                 id: self.creator_id,
                 name: self.creator_name.clone(),
@@ -304,7 +304,7 @@ impl AssetEntry {
             },
             created: self.created.clone(),
             updated: self.updated.clone(),
-            detailed: true,
+            detailed: false,
             ..Default::default()
         }
     }

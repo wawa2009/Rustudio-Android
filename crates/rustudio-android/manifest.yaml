@@ -9,8 +9,8 @@ icon: ../../assets/icons/rustudio-512.png
 android:
   manifest:
     package: com.logosforgestudios.rustudio
-    version_name: "v1.0.9-r2"
-    version_code: 16842767
+    version_name: "v1.0.9-r3"
+    version_code: 16842768
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's
@@ -158,12 +158,15 @@ android:
                 - scheme: file
                   path_pattern: ".*\\..*\\.rbxmx"
         # Discord Social SDK OAuth2 PKCE callback activity.
-        # Note: xbuild (e67b501) uses #[serde(deny_unknown_fields)] on both
-        # AndroidManifest and Activity, so `queries` and per-activity `theme`
-        # are not accepted in manifest.yaml; .github/workflows/android-apk.yml
-        # patches `<queries>` (CustomTabsService, IDiscordRpcService, com.discord)
-        # and `android:theme="@android:style/Theme.Translucent.NoTitleBar"` into
-        # the compiled AndroidManifest.xml during the universal-apk job.
+        # Note: xbuild (e67b501) uses #[serde(deny_unknown_fields)] on
+        # AndroidManifest, Application, and Activity, so `queries`, `providers`,
+        # and per-activity `theme` are not accepted in manifest.yaml;
+        # .github/workflows/android-apk.yml patches `<queries>`
+        # (CustomTabsService, IDiscordRpcService, com.discord),
+        # `android:theme="@android:style/Theme.Translucent.NoTitleBar"`, and
+        # `<provider android:name="com.logosforgestudios.rustudio.RustudioDocumentsProvider">`
+        # (authority `com.logosforgestudios.rustudio.documents`, SAF storage roots)
+        # into the compiled AndroidManifest.xml during the universal-apk job.
         - name: com.discord.socialsdk.AuthenticationActivity
           exported: true
           launch_mode: singleTask

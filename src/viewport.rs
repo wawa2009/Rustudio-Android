@@ -351,21 +351,66 @@ impl Editor {
     }
 
     /// Distance along a ray to the nearest visible part (locked ones count).
+    /// Cached per `(doc, journal, parts_len, ray)` while not playing so terrain
+    /// brush hover/strokes at a stationary pointer/camera are O(1).
     pub fn ray_distance(&self, ray: &rustudio_core::math::Ray) -> Option<f32> {
-        self.game.scene
-            .parts
-            .iter()
-            .zip(&self.game.scene.bounds)
-            .filter(|(sp, b)| {
-                let oc = b.truncate() - ray.origin;
-                let along = oc.dot(ray.dir);
-                sp.draw.alpha > 0.02
-                    && oc.length_squared() - along * along <= b.w * b.w
-                    && along >= -b.w
-            })
-            .filter_map(|(sp, _)| ray.hit_obb(&sp.xf, sp.size))
-            .filter(|t| *t > 0.0)
-            .min_by(f32::total_cmp)
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct RayDistKey {
+            doc: u64,
+            journal: u64,
+            parts_len: usize,
+            origin: [u32; 3],
+            dir: [u32; 3],
+        }
+        struct RayDistCache {
+            key: RayDistKey,
+            hit: Option<f32>,
+        }
+        thread_local! {
+            static RAY_DIST_CACHE: std::cell::RefCell<Option<RayDistCache>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let playing = self.game.is_playing();
+        let key = RayDistKey {
+            doc: self.game.doc.id,
+            journal: self.game.doc.journal_end(),
+            parts_len: self.game.scene.parts.len(),
+            origin: [ray.origin.x.to_bits(), ray.origin.y.to_bits(), ray.origin.z.to_bits()],
+            dir: [ray.dir.x.to_bits(), ray.dir.y.to_bits(), ray.dir.z.to_bits()],
+        };
+        if !playing {
+            if let Some(hit) = RAY_DIST_CACHE.with(|c| {
+                c.borrow().as_ref().filter(|e| e.key == key).map(|e| e.hit)
+            }) {
+                return hit;
+            }
+        }
+        let mut best_t = f32::INFINITY;
+        for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
+            if sp.draw.alpha <= 0.02 {
+                continue;
+            }
+            let oc = b.truncate() - ray.origin;
+            let along = oc.dot(ray.dir);
+            if along < -b.w || along - b.w >= best_t {
+                continue;
+            }
+            if oc.length_squared() - along * along > b.w * b.w {
+                continue;
+            }
+            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                if t > 0.0 && t < best_t {
+                    best_t = t;
+                }
+            }
+        }
+        let hit = best_t.is_finite().then_some(best_t);
+        if !playing {
+            RAY_DIST_CACHE.with(|c| {
+                *c.borrow_mut() = Some(RayDistCache { key, hit });
+            });
+        }
+        hit
     }
 
     pub fn pick(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
@@ -374,13 +419,19 @@ impl Editor {
         let mut best: Option<(f32, Ref)> = None;
         let mut invisible_host: Option<(f32, Ref)> = None;
         for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
-            // Cheap bounding-sphere test first.
-            let oc = b.truncate() - ray.origin;
-            let along = oc.dot(ray.dir);
-            if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
+            if sp.locked {
                 continue;
             }
-            if sp.locked {
+            // Cheap bounding-sphere test first (with distance pruning against best visible hit).
+            let oc = b.truncate() - ray.origin;
+            let along = oc.dot(ray.dir);
+            if along < -b.w {
+                continue;
+            }
+            if sp.draw.alpha >= 0.02 && best.is_some_and(|(bt, _)| along - b.w >= bt) {
+                continue;
+            }
+            if oc.length_squared() - along * along > b.w * b.w {
                 continue;
             }
             if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
@@ -1548,7 +1599,17 @@ impl Editor {
                 .then(|| ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten()))
                 .flatten()
         });
-        let handles = if pointer.is_some() || resp.drag_started_by(PointerButton::Primary) {
+        let terrain_tool_owns_pointer = !self.game.is_playing()
+            && !modal_open
+            && !alt
+            && self
+                .builtin_tools
+                .use_native(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor)
+            && self
+                .terrain_ed
+                .tool
+                .is_some_and(|t| t != crate::terrain_editor::Tool::Clear);
+        let handles = if !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
             self.handles(rect)
         } else {
             Vec::new()
@@ -1662,6 +1723,7 @@ impl Editor {
             && self.drag.is_none()
             && self.marquee.is_none()
             && !in_play
+            && !terrain_tool_owns_pointer
             && !modal_open
             && !press_started_on_overlay
             && !pointer_on_overlay
@@ -2191,11 +2253,18 @@ impl Editor {
         #[allow(clippy::type_complexity)]
         let mut meshes: rustc_hash::FxHashMap<(usize, usize), (Option<std::sync::Arc<Vec<[Vec3; 3]>>>, Option<std::sync::Arc<rustudio_render::skin::Base>>)> =
             rustc_hash::FxHashMap::default();
+        let any_visible = refs
+            .iter()
+            .any(|r| self.game.scene.get(*r).is_some_and(|sp| sp.draw.alpha > 0.001));
         for r in refs {
             let Some(sp) = self.game.scene.get(*r) else {
                 parts.push(None);
                 continue;
             };
+            if any_visible && sp.draw.alpha <= 0.001 {
+                parts.push(None);
+                continue;
+            }
             let d = self.game.renderer.as_ref().and_then(|renderer| renderer.item_draws(*r))
                 .and_then(|draws| draws.first()).unwrap_or(&sp.draw);
             let (asset, skin) = match &sp.mesh_asset {

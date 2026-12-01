@@ -87,22 +87,20 @@ thread_local! {
     static SLOTS: RefCell<HashMap<(u64, Ref), HashMap<i64, (u8, String, [f32; 3])>>> = RefCell::new(HashMap::new());
 }
 
-/// The voxels being edited this frame, else the saved grid (as runtime_ext).
-fn voxels(lua: &Lua, this: Ref) -> mlua::Result<Voxels> {
+/// The voxels being edited this frame (with `pending = true`), else the saved
+/// grid (`pending = false`), matching runtime_ext so read-only calls do not
+/// dirty SmoothGrid or force a full re-encode on flush.
+fn voxels(lua: &Lua, this: Ref) -> mlua::Result<(Voxels, bool)> {
     let mut w = world(lua)?;
     Ok(match w.terrain_edit.take() {
-        Some((r, v)) if r == this => v,
-        Some(other) => {
-            w.terrain_edit = Some(other);
+        Some((r, v)) if r == this => (v, true),
+        other => {
+            w.terrain_edit = other;
             match Voxels::from_dom(&w.d().dom) {
-                Some(Ok(v)) => v,
-                _ => Voxels::empty(),
+                Some(Ok(v)) => (v, false),
+                _ => (Voxels::empty(), false),
             }
         }
-        None => match Voxels::from_dom(&w.d().dom) {
-            Some(Ok(v)) => v,
-            _ => Voxels::empty(),
-        },
     })
 }
 
@@ -111,12 +109,23 @@ fn put_back(lua: &Lua, this: Ref, v: Voxels) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Integer arguments 1..=n; Studio names the last missing one.
-fn ints(args: &MultiValue, n: usize) -> mlua::Result<Vec<i32>> {
-    if let Some(i) = (1..=n).rev().find(|i| num_arg(args, *i).is_none()) {
+fn put_back_if_pending(lua: &Lua, this: Ref, v: Voxels, pending: bool) -> mlua::Result<()> {
+    if pending {
+        world(lua)?.terrain_edit = Some((this, v));
+    }
+    Ok(())
+}
+
+/// Three integer arguments 1..=3 without heap allocation; Studio names the last missing one.
+fn ints3(args: &MultiValue) -> mlua::Result<[i32; 3]> {
+    if let Some(i) = (1..=3).rev().find(|i| num_arg(args, *i).is_none()) {
         return Err(missing(i));
     }
-    Ok((1..=n).map(|i| num_arg(args, i).unwrap_or(0.0) as i32).collect())
+    Ok([
+        num_arg(args, 1).unwrap_or(0.0) as i32,
+        num_arg(args, 2).unwrap_or(0.0) as i32,
+        num_arg(args, 3).unwrap_or(0.0) as i32,
+    ])
 }
 
 fn cell_material(lua: &Lua, m: u8) -> mlua::Result<Value> {
@@ -137,10 +146,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
     }
     Some(match name {
         "GetCell" => (|| {
-            let c = ints(args, 3)?;
-            let v = voxels(lua, this)?;
+            let c = ints3(args)?;
+            let (v, pending) = voxels(lua, this)?;
             let (m, _) = v.get(c[0], c[1], c[2]);
-            put_back(lua, this, v)?;
+            put_back_if_pending(lua, this, v, pending)?;
             Ok(MultiValue::from_iter([
                 cell_material(lua, m)?,
                 enum_item(lua, "CellBlock", "Solid")?,
@@ -148,10 +157,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             ]))
         })(),
         "GetWaterCell" => (|| {
-            let c = ints(args, 3)?;
-            let v = voxels(lua, this)?;
+            let c = ints3(args)?;
+            let (v, pending) = voxels(lua, this)?;
             let (m, _) = v.get(c[0], c[1], c[2]);
-            put_back(lua, this, v)?;
+            put_back_if_pending(lua, this, v, pending)?;
             Ok(MultiValue::from_iter([
                 Value::Boolean(terrain::is_water(m)),
                 enum_item(lua, "WaterForce", "None")?,
@@ -165,9 +174,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             if arg(args, 4).is_nil() {
                 return Err(missing(4));
             }
-            let c = ints(args, 3)?;
-            let mut v = voxels(lua, this)?;
-            v.set([c[0], c[1], c[2]], terrain::WATER, 1.0);
+            let c = ints3(args)?;
+            let (mut v, _) = voxels(lua, this)?;
+            v.set(c, terrain::WATER, 1.0);
             put_back(lua, this, v)?;
             none()
         })(),
@@ -177,11 +186,11 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     return Err(missing(i));
                 }
             }
-            let c = ints(args, 3)?;
+            let c = ints3(args)?;
             let cm = enum_of(&arg(args, 4), "CellMaterial").ok_or_else(|| rt_err("Unable to cast value to CellMaterial"))?;
             let block = enum_of(&arg(args, 5), "CellBlock").unwrap_or(0);
-            let mut v = voxels(lua, this)?;
-            v.set([c[0], c[1], c[2]], smooth_of(cm), block_share(block));
+            let (mut v, _) = voxels(lua, this)?;
+            v.set(c, smooth_of(cm), block_share(block));
             put_back(lua, this, v)?;
             none()
         })(),
@@ -195,28 +204,25 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let cm = enum_of(&arg(args, 2), "CellMaterial").ok_or_else(|| rt_err("Unable to cast value to CellMaterial"))?;
             let block = enum_of(&arg(args, 3), "CellBlock").unwrap_or(0);
             let mat = smooth_of(cm);
+            let share = block_share(block);
             let (lo, hi) = (reg.min.0, reg.max.0);
-            let mut cells = Vec::new();
-            for x in lo[0]..=hi[0] {
-                for y in lo[1]..=hi[1] {
-                    for z in lo[2]..=hi[2] {
-                        cells.push(([x as i32, y as i32, z as i32], mat, block_share(block)));
-                    }
-                }
-            }
-            let mut v = voxels(lua, this)?;
-            v.set_many(cells);
+            let (mut v, _) = voxels(lua, this)?;
+            v.set_many((lo[1]..=hi[1]).flat_map(move |y| {
+                (lo[2]..=hi[2]).flat_map(move |z| {
+                    (lo[0]..=hi[0]).map(move |x| ([x as i32, y as i32, z as i32], mat, share))
+                })
+            }));
             put_back(lua, this, v)?;
             none()
         })(),
         "CountCells" => (|| {
-            let v = voxels(lua, this)?;
+            let (v, pending) = voxels(lua, this)?;
             let n = v.count();
-            put_back(lua, this, v)?;
+            put_back_if_pending(lua, this, v, pending)?;
             one(Value::Number(n as f64))
         })(),
         "AutowedgeCell" => (|| {
-            ints(args, 3)?;
+            ints3(args)?;
             one(Value::Boolean(false))
         })(),
         "AutowedgeCells" => {
@@ -377,59 +383,66 @@ fn transform_material_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) 
     } else {
         (base_lo, base_hi)
     };
-    let mut v = voxels(lua, this)?;
+    let (mut v, pending) = voxels(lua, this)?;
+    let inv_rot = xf.rot.transpose();
+    let (hx, hy, hz) = (h.x + 1e-3, h.y + 1e-3, h.z + 1e-3);
     let mut edits = Vec::new();
-    for x in lo[0]..=hi[0] {
+    {
+        let sampler = v.sampler();
         for y in lo[1]..=hi[1] {
             for z in lo[2]..=hi[2] {
-                let c = glam::Vec3::from(terrain::voxel_center([x, y, z]));
-                let local = xf.rot.transpose() * (c - xf.pos);
-                if local.x.abs() > h.x + 1e-3 || local.y.abs() > h.y + 1e-3 || local.z.abs() > h.z + 1e-3 {
-                    continue;
+                for x in lo[0]..=hi[0] {
+                    let c = glam::Vec3::from(terrain::voxel_center([x, y, z]));
+                    let local = inv_rot * (c - xf.pos);
+                    if local.x.abs() > hx || local.y.abs() > hy || local.z.abs() > hz {
+                        continue;
+                    }
+                    let (m, occ) = sampler.get(x, y, z);
+                    let new_occ = match src_mat {
+                        None => {
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        Some(0) => {
+                            if m != 0 && occ > 0.0 {
+                                continue;
+                            }
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        Some(src) => {
+                            if m != src || occ <= 0.0 {
+                                continue;
+                            }
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                occ
+                            }
+                        }
+                    };
+                    edits.push(([x, y, z], dst_mat, new_occ));
                 }
-                let (m, occ) = v.get(x, y, z);
-                let new_occ = match src_mat {
-                    None => {
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        }
-                    }
-                    Some(0) => {
-                        if m != 0 && occ > 0.0 {
-                            continue;
-                        }
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        }
-                    }
-                    Some(src) => {
-                        if m != src || occ <= 0.0 {
-                            continue;
-                        }
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            occ
-                        }
-                    }
-                };
-                edits.push(([x, y, z], dst_mat, new_occ));
             }
         }
     }
     if !edits.is_empty() {
         v.edit(edits);
+        put_back(lua, this, v)?;
+    } else {
+        put_back_if_pending(lua, this, v, pending)?;
     }
-    put_back(lua, this, v)?;
     none()
 }
 
 fn fill_slot_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let mut v = voxels(lua, this)?;
+    let (mut v, _) = voxels(lua, this)?;
     match name {
         "FillBallSlot" => {
             let center = vec3_arg(args, 1)?;
@@ -444,17 +457,14 @@ fn fill_slot_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::
             let h = vec3_arg(args, 2)?.abs() * 0.5;
             let mat = slot_to_mat(lua, this, num_arg(args, 3).unwrap_or(2.0) as i64)?;
             let e = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
+            let inv_rot = xf.rot.transpose();
             let wedge = name == "FillWedgeSlot";
+            let wedge_n = glam::Vec3::new(0.0, h.z, -h.y).normalize_or_zero();
             v.fill((xf.pos - e).to_array(), (xf.pos + e).to_array(), mat, |c| {
-                let p = xf.rot.transpose() * (glam::Vec3::from(c) - xf.pos);
+                let p = inv_rot * (glam::Vec3::from(c) - xf.pos);
                 let q = p.abs() - h;
                 let d = q.max(glam::Vec3::ZERO).length() + q.max_element().min(0.0);
-                if wedge {
-                    let n = glam::Vec3::new(0.0, h.z, -h.y).normalize_or_zero();
-                    d.max(n.dot(p))
-                } else {
-                    d
-                }
+                if wedge { d.max(wedge_n.dot(p)) } else { d }
             });
         }
         "FillCylinderSlot" => {
@@ -462,11 +472,13 @@ fn fill_slot_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::
             let height = num_arg(args, 2).ok_or_else(|| missing(2))?.abs() as f32;
             let r = num_arg(args, 3).ok_or_else(|| missing(3))?.abs() as f32;
             let mat = slot_to_mat(lua, this, num_arg(args, 4).unwrap_or(2.0) as i64)?;
-            let h = glam::Vec3::new(r, height * 0.5, r);
+            let half_h = height * 0.5;
+            let h = glam::Vec3::new(r, half_h, r);
             let e = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
+            let inv_rot = xf.rot.transpose();
             v.fill((xf.pos - e).to_array(), (xf.pos + e).to_array(), mat, |c| {
-                let p = xf.rot.transpose() * (glam::Vec3::from(c) - xf.pos);
-                let q = glam::Vec2::new(glam::Vec2::new(p.x, p.z).length() - r, p.y.abs() - height * 0.5);
+                let p = inv_rot * (glam::Vec3::from(c) - xf.pos);
+                let q = glam::Vec2::new(glam::Vec2::new(p.x, p.z).length() - r, p.y.abs() - half_h);
                 q.max(glam::Vec2::ZERO).length() + q.max_element().min(0.0)
             });
         }
@@ -491,28 +503,48 @@ fn smooth_region_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> ml
     let a = (rg.min / terrain::VOXEL).round().as_ivec3().to_array();
     let b = (rg.max / terrain::VOXEL).round().as_ivec3().to_array();
     let dims = [0, 1, 2].map(|k| (b[k] - a[k]).max(0) as usize);
-    let v = voxels(lua, this)?;
-    let mats = lua.create_table()?;
-    let occs = lua.create_table()?;
+    let (v, pending) = voxels(lua, this)?;
+    let mats = lua.create_table_with_capacity(dims[0], 1)?;
+    let occs = lua.create_table_with_capacity(dims[0], 1)?;
     let size = LVector3(glam::Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32)).into_value();
     mats.set("Size", size.clone())?;
     occs.set("Size", size)?;
     let use_slots = name == "SmoothRegionMaterialSlots";
+    // Pre-sample the padded (dims + 2) volume once via Sampler so the 3×3×3
+    // stencil reads from a flat slice instead of 28 HashMap lookups per voxel.
+    let (px, py, pz) = (dims[0] + 2, dims[1] + 2, dims[2] + 2);
+    let padded: Vec<(u8, f32)> = if dims[0] > 0 && dims[1] > 0 && dims[2] > 0 {
+        let mut buf = vec![(0u8, 0.0f32); px * py * pz];
+        let sampler = v.sampler();
+        for iy in 0..py {
+            let cy = a[1] + iy as i32 - 1;
+            for iz in 0..pz {
+                let cz = a[2] + iz as i32 - 1;
+                let row = (iy * pz + iz) * px;
+                for ix in 0..px {
+                    buf[row + ix] = sampler.get(a[0] + ix as i32 - 1, cy, cz);
+                }
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+    let mut mat_cache: [Option<Value>; 23] = std::array::from_fn(|_| None);
     for ix in 0..dims[0] {
-        let mx = lua.create_table()?;
-        let ox = lua.create_table()?;
+        let mx = lua.create_table_with_capacity(dims[1], 0)?;
+        let ox = lua.create_table_with_capacity(dims[1], 0)?;
         for iy in 0..dims[1] {
-            let my = lua.create_table()?;
-            let oy = lua.create_table()?;
+            let my = lua.create_table_with_capacity(dims[2], 0)?;
+            let oy = lua.create_table_with_capacity(dims[2], 0)?;
             for iz in 0..dims[2] {
-                let (cx, cy, cz) = (a[0] + ix as i32, a[1] + iy as i32, a[2] + iz as i32);
-                let (m0, o0) = v.get(cx, cy, cz);
+                let (m0, o0) = padded[((iy + 1) * pz + (iz + 1)) * px + (ix + 1)];
                 let mut sum = 0.0f32;
                 let mut best_m = m0;
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            let (mn, on) = v.get(cx + dx, cy + dy, cz + dz);
+                for dx in 0..3usize {
+                    for dy in 0..3usize {
+                        for dz in 0..3usize {
+                            let (mn, on) = padded[((iy + dy) * pz + (iz + dz)) * px + (ix + dx)];
                             sum += on;
                             if best_m == 0 && mn != 0 && on > 0.0 {
                                 best_m = mn;
@@ -526,7 +558,18 @@ fn smooth_region_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> ml
                 if use_slots {
                     my.set(iz + 1, m_out as i64)?;
                 } else {
-                    my.set(iz + 1, enum_item(lua, "Material", terrain::material_name(m_out))?)?;
+                    let val = if (m_out as usize) < mat_cache.len() {
+                        if let Some(cached) = &mat_cache[m_out as usize] {
+                            cached.clone()
+                        } else {
+                            let created = enum_item(lua, "Material", terrain::material_name(m_out))?;
+                            mat_cache[m_out as usize] = Some(created.clone());
+                            created
+                        }
+                    } else {
+                        enum_item(lua, "Material", terrain::material_name(m_out))?
+                    };
+                    my.set(iz + 1, val)?;
                 }
                 oy.set(iz + 1, occ as f64)?;
             }
@@ -536,7 +579,8 @@ fn smooth_region_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> ml
         mats.set(ix + 1, mx)?;
         occs.set(ix + 1, ox)?;
     }
-    put_back(lua, this, v)?;
+    drop(padded);
+    put_back_if_pending(lua, this, v, pending)?;
     Ok(MultiValue::from_iter([Value::Table(mats), Value::Table(occs)]))
 }
 

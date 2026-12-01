@@ -122,20 +122,24 @@ const PERLIN_GRAD: [[f32; 3]; 16] = [
     [0.0, -1.0, -1.0],
 ];
 
+#[inline(always)]
 fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+#[inline(always)]
 fn lerp(t: f32, a: f32, b: f32) -> f32 {
     a + t * (b - a)
 }
 
+#[inline(always)]
 fn grad(hash: u8, x: f32, y: f32, z: f32) -> f32 {
     let g = PERLIN_GRAD[(hash & 15) as usize];
     g[0] * x + g[1] * y + g[2] * z
 }
 
 /// Luau's math.noise (lmathlib.cpp perlin), float32 throughout.
+#[inline]
 pub fn noise(x: f64, y: f64, z: f64) -> f64 {
     let (x, y, z) = (x as f32, y as f32, z as f32);
     let (xflr, yflr, zflr) = (x.floor(), y.floor(), z.floor());
@@ -218,35 +222,48 @@ fn v3(x: f64, y: f64, z: f64) -> V3 {
     V3 { x, y, z }
 }
 
-/// Perlin(seed) / NoisySeed(seed).
+/// Perlin(seed) / NoisySeed(seed) with hoisted constants.
 struct Gen {
     seed: f64,
+    table: &'static [f64; 999],
+    lava_rot: glam::DMat3,
 }
 
 impl Gen {
+    fn new(seed: f64) -> Gen {
+        Gen {
+            seed,
+            table: noise_table(),
+            lava_rot: glam::DMat3::from_rotation_x(0.7) * glam::DMat3::from_rotation_y(0.7),
+        }
+    }
+
     /// getPerlin(pos, a, b): math.noise(X/b + a·17 + seed, Y/b − seed, Z/b − a²).
+    #[inline(always)]
     fn perlin(&self, p: V3, a: f64, b: f64) -> f64 {
         noise(p.x / b + a * 17.0 + self.seed, p.y / b - self.seed, p.z / b - a * a)
     }
 
     /// PP(perlin): 0..1.
+    #[inline(always)]
     fn pp(&self, p: V3, a: f64, b: f64) -> f64 {
         self.perlin(p, a, b) * 0.5 + 0.5
     }
 
     /// NoisySeed's getNoise: a hash of the position into the fixed table.
+    #[inline(always)]
     fn hash(&self, v: V3) -> f64 {
         let s = self.seed;
         let n = (v.x + v.y + v.z + 7.0 + s) + (s - v.x) * (v.z + 7.0) + (7.0 - v.y) * (s + v.z);
-        let t = noise_table();
         let mut idx = (n % 999.0).floor();
         if n < 0.0 {
             idx = (idx + 999.0 - 1.0).clamp(0.0, 998.0);
         }
-        t[(idx as i64).clamp(0, 998) as usize]
+        self.table[(idx as i64).clamp(0, 998) as usize]
     }
 }
 
+#[inline(always)]
 fn threshold(v: f64, t: f64, w: f64) -> f64 {
     if w != 0.0 {
         ((v - t) / w).clamp(0.0, 1.0)
@@ -257,6 +274,7 @@ fn threshold(v: f64, t: f64, w: f64) -> f64 {
     }
 }
 
+#[inline(always)]
 fn ridge(v: f64) -> f64 {
     if v < 0.5 {
         v * 2.0
@@ -265,6 +283,7 @@ fn ridge(v: f64) -> f64 {
     }
 }
 
+#[inline(always)]
 fn ridge_flipped(v: f64) -> f64 {
     if v < 0.5 {
         1.0 - v * 2.0
@@ -276,186 +295,252 @@ fn ridge_flipped(v: f64) -> f64 {
 const WL: f64 = 0.48;
 const ST: f64 = 0.018;
 
-/// One biome's (value, surface, fill) at `pos` (voxel units; Y the row)
-/// with the noisy depth `hn` (Util.BiomeGenerators.*).
-fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8, u8) {
-    let (x, y, z) = (pos.x, pos.y, pos.z);
-    let p0 = v3(x, 0.0, z);
-    match b {
-        Biome::Water => {
-            let value = 0.36 + g.pp(pos, 2.0, 50.0) * 0.08;
-            (value, if 1.0 - hn < 0.44 { SLATE } else { SAND }, ROCK)
-        }
-        Biome::Plains => {
-            let warp = v3(x + g.pp(pos, 17.0, 40.0) * 25.0, 0.0, z + g.pp(pos, 19.0, 40.0) * 25.0);
-            let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
-            let river_mask = threshold(river, 0.01, 0.0);
-            let rocks = threshold(ridge_flipped(g.pp(p0, 101.0, 7.0)), 0.3, 0.7) * threshold(g.pp(p0, 102.0, 50.0), 0.6, 0.05);
-            let value = 0.5 + g.pp(pos, 2.0, 100.0) * 0.02 + river * 0.05 + rocks * 0.05 + river_mask * 0.005;
-            // MapHeight here is 0.5 / rows, as the plugin passes it.
-            let hl = 1.0 - (y - 1.0) / (map_height - 1.0);
-            let dd = hl * 0.5 + value * 0.5;
-            let band = 0.5 - ST * 0.4 < dd && dd < 0.5 + ST * 0.4;
-            let surf = if rocks > 0.0 {
-                ROCK
-            } else if !band {
-                MUD
-            } else if river_mask <= 0.0 {
-                WATER
-            } else if 1.0 - hn < WL - 0.01 {
-                SAND
-            } else {
-                GRASS
-            };
-            (value, surf, if rocks > 0.0 { ROCK } else { SANDSTONE })
-        }
-        Biome::Hills => {
-            // The plugin leaves X out of the warp (kept).
-            let warp = v3(g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
-            let r = ridge_flipped(g.pp(warp, 2.0, 200.0)).powf(0.5);
-            let n = g.pp(pos, 3.0, 60.0);
-            let value = 0.48 + n * 0.05 + (0.05 + n * 0.1 + g.pp(pos, 4.0, 25.0) * 0.125) * r;
-            let t = (1.0 - hn) * 0.9 + r * 0.1;
-            let surf = if t < WL - 0.015 {
-                MUD
-            } else if t < WL {
-                GROUND
-            } else {
-                GRASS
-            };
-            (value, surf, SLATE)
-        }
-        Biome::Mountains => {
-            let warp = v3(x + g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
-            let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
-            let fp = v3(x, y / 20.0, z);
-            let (mut sum, mut norm) = (0.0, 0.0);
-            for i in 1..=8 {
-                let amp = 0.65f64.powi(i - 1);
-                norm += amp;
-                let fi = i as f64;
-                sum += ridge(g.pp(fp, fi + 100.0, (1.0 / fi) * 160.0)) * amp;
+/// Precomputed Mountains octave amplitudes (0.65^(i-1)), frequencies ((1/i)*160),
+/// and normalisation factor (1.2 / sum(amp)).
+const MOUNTAIN_AMP: [f64; 8] = [
+    1.0,
+    0.65,
+    0.4225,
+    0.274625,
+    0.17850625,
+    0.1160290625,
+    0.075418890625,
+    0.04902227890625,
+];
+const MOUNTAIN_B: [f64; 8] = [
+    160.0,
+    80.0,
+    (1.0 / 3.0) * 160.0,
+    40.0,
+    32.0,
+    (1.0 / 6.0) * 160.0,
+    (1.0 / 7.0) * 160.0,
+    20.0,
+];
+const MOUNTAIN_NORM: f64 = 1.0 + 0.65 + 0.4225 + 0.274625 + 0.17850625 + 0.1160290625 + 0.075418890625 + 0.04902227890625;
+
+/// Y-independent biome terms hoisted once per (x, z) column.
+#[derive(Clone, Copy)]
+enum ColBiome {
+    Water,
+    Plains { rocks: f64 },
+    Hills,
+    Mountains,
+    Marsh { mt: f64, m_mt_term: f64 },
+    Dunes { value: f64 },
+    Arctic { wx_off: f64, wz_off: f64, k: f64, extra: f64 },
+    Canyons { a1: f64, base_value: f64 },
+    Lavascape,
+}
+
+impl ColBiome {
+    fn prepare(g: &Gen, b: Biome, x: f64, z: f64) -> ColBiome {
+        let p0 = v3(x, 0.0, z);
+        match b {
+            Biome::Water => ColBiome::Water,
+            Biome::Plains => {
+                let rocks = threshold(ridge_flipped(g.pp(p0, 101.0, 7.0)), 0.3, 0.7)
+                    * threshold(g.pp(p0, 102.0, 50.0), 0.6, 0.05);
+                ColBiome::Plains { rocks }
             }
-            let f = sum / norm * 1.2;
-            let value = -0.4 + f + river * 0.2;
-            let h = 1.0 - hn;
-            let surf = if hn < 0.275 {
-                SNOW
-            } else if hn < 0.35 {
-                ROCK
-            } else if hn < 0.4 {
-                GROUND
-            } else if h < WL {
-                ROCK
-            } else if h < WL + 0.01 {
-                MUD
-            } else if h < WL + 0.015 {
-                GROUND
-            } else {
-                GRASS
-            };
-            (value, surf, ROCK)
+            Biome::Hills => ColBiome::Hills,
+            Biome::Mountains => ColBiome::Mountains,
+            Biome::Marsh => {
+                let warp = v3(
+                    x + g.perlin(p0, 5.0, 7.0) * 10.0 + g.perlin(p0, 6.0, 30.0) * 50.0,
+                    0.0,
+                    z + g.perlin(p0, 9.0, 7.0) * 10.0 + g.perlin(p0, 10.0, 30.0) * 50.0,
+                );
+                let m = g.pp(warp, 2.0, 70.0);
+                let mt = threshold(m, 0.65, 0.0);
+                ColBiome::Marsh { mt, m_mt_term: WL - 0.04 + m * mt * 0.025 }
+            }
+            Biome::Dunes => {
+                let off = g.pp(p0, 227.0, 20.0) * 24.0;
+                let value = 0.4
+                    + 0.1
+                        * (ridge(g.pp(p0, 201.0, 40.0))
+                            + ridge(g.pp(v3(x / 10.0 + off, 0.0, z + off), 200.0, 48.0)));
+                ColBiome::Dunes { value }
+            }
+            Biome::Arctic => {
+                let wx_off = g.perlin(p0, 5.0, 8.0) * 5.0;
+                let wz_off = g.perlin(p0, 9.0, 8.0) * 5.0;
+                let k = g.pp(p0, 6.0, 74.0) - 0.5;
+                let extra = 0.55 + g.pp(p0, 123.0, 25.0) * 0.025;
+                ColBiome::Arctic { wx_off, wz_off, k, extra }
+            }
+            Biome::Canyons => {
+                let big = ridge_flipped(g.pp(p0, 2.0, 200.0));
+                let w = v3(
+                    x + g.perlin(p0, 5.0, 20.0) * 20.0,
+                    0.0,
+                    z + g.perlin(p0, 9.0, 20.0) * 20.0,
+                );
+                let c = ridge_flipped(g.pp(w, 2.0, 200.0));
+                let a1 = threshold(c, 0.0, 0.05);
+                let a2 = threshold(c, 0.125, 0.0);
+                let a3 = threshold(big, 0.33, 0.12);
+                let a4 = threshold(c, 0.49, 0.0);
+                let base_value = 0.42
+                    + big * 0.05
+                    + a1 * 0.04
+                    + threshold(c, 0.05, 0.0) * 0.08
+                    + threshold(c, 0.05, 0.075) * 0.04
+                    + a2 * 0.01
+                    + threshold(c, 0.0575, 0.2725) * 0.01
+                    + a3 * 0.06
+                    + threshold(c, 0.45, 0.0) * 0.14
+                    + threshold(c, 0.45, 0.04) * 0.025
+                    + a4 * 0.02;
+                ColBiome::Canyons { a1, base_value }
+            }
+            Biome::Lavascape => ColBiome::Lavascape,
         }
-        Biome::Marsh => {
-            let warp = v3(
-                x + g.perlin(p0, 5.0, 7.0) * 10.0 + g.perlin(p0, 6.0, 30.0) * 50.0,
-                0.0,
-                z + g.perlin(p0, 9.0, 7.0) * 10.0 + g.perlin(p0, 10.0, 30.0) * 50.0,
-            );
-            let m = g.pp(warp, 2.0, 70.0);
-            let mt = threshold(m, 0.65, 0.0);
-            let value = WL - 0.04 + m * mt * 0.025 + g.pp(pos, 4.0, 100.0) * 0.035 + g.pp(pos, 3.0, 20.0) * 0.025;
-            let h = 1.0 - hn;
-            let surf = if mt >= 1.0 {
-                GRASS
-            } else if h < WL - 0.01 {
-                MUD
-            } else if h < WL + 0.01 {
-                GROUND
-            } else {
-                GRASS
-            };
-            (value, surf, SLATE)
-        }
-        Biome::Dunes => {
-            let off = g.pp(p0, 227.0, 20.0) * 24.0;
-            let value = 0.4 + 0.1 * (ridge(g.pp(p0, 201.0, 40.0)) + ridge(g.pp(v3(x / 10.0 + off, 0.0, z + off), 200.0, 48.0)));
-            (value, SAND, SANDSTONE)
-        }
-        Biome::Arctic => {
-            let w = v3(x + g.perlin(p0, 5.0, 8.0) * 5.0, y / 8.0, z + g.perlin(p0, 9.0, 8.0) * 5.0);
-            let r = ridge(g.pp(w, 2.0, 20.0));
-            let s = g.pp(v3(x, y / 4.0, z), 436.0, 2.0);
-            let cr = threshold(r, 0.8, 0.1);
-            let k = g.pp(p0, 6.0, 74.0) - 0.5;
-            let e = if k < 0.0 {
-                if 1.0 + k * 0.5 < r {
-                    -0.17
+    }
+
+    /// One biome's (value, surface, fill) at `pos` (voxel units; Y the row)
+    /// with the noisy depth `hn` (Util.BiomeGenerators.*).
+    #[inline]
+    fn eval(self, g: &Gen, pos: V3, hn: f64, map_height: f64) -> (f64, u8, u8) {
+        let (x, y, z) = (pos.x, pos.y, pos.z);
+        match self {
+            ColBiome::Water => {
+                let value = 0.36 + g.pp(pos, 2.0, 50.0) * 0.08;
+                (value, if 1.0 - hn < 0.44 { SLATE } else { SAND }, ROCK)
+            }
+            ColBiome::Plains { rocks } => {
+                let warp = v3(x + g.pp(pos, 17.0, 40.0) * 25.0, 0.0, z + g.pp(pos, 19.0, 40.0) * 25.0);
+                let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
+                let river_mask = threshold(river, 0.01, 0.0);
+                let value = 0.5 + g.pp(pos, 2.0, 100.0) * 0.02 + river * 0.05 + rocks * 0.05 + river_mask * 0.005;
+                // MapHeight here is 0.5 / rows, as the plugin passes it.
+                let hl = 1.0 - (y - 1.0) / (map_height - 1.0);
+                let dd = hl * 0.5 + value * 0.5;
+                let band = 0.5 - ST * 0.4 < dd && dd < 0.5 + ST * 0.4;
+                let surf = if rocks > 0.0 {
+                    ROCK
+                } else if !band {
+                    MUD
+                } else if river_mask <= 0.0 {
+                    WATER
+                } else if 1.0 - hn < WL - 0.01 {
+                    SAND
                 } else {
-                    0.0
+                    GRASS
+                };
+                (value, surf, if rocks > 0.0 { ROCK } else { SANDSTONE })
+            }
+            ColBiome::Hills => {
+                // The plugin leaves X out of the warp (kept).
+                let warp = v3(g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
+                let r = ridge_flipped(g.pp(warp, 2.0, 200.0)).sqrt();
+                let n = g.pp(pos, 3.0, 60.0);
+                let value = 0.48 + n * 0.05 + (0.05 + n * 0.1 + g.pp(pos, 4.0, 25.0) * 0.125) * r;
+                let t = (1.0 - hn) * 0.9 + r * 0.1;
+                let surf = if t < WL - 0.015 {
+                    MUD
+                } else if t < WL {
+                    GROUND
+                } else {
+                    GRASS
+                };
+                (value, surf, SLATE)
+            }
+            ColBiome::Mountains => {
+                let warp = v3(x + g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
+                let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
+                let fp = v3(x, y * 0.05, z);
+                let mut sum = 0.0;
+                for i in 0..8 {
+                    sum += ridge(g.pp(fp, (i + 101) as f64, MOUNTAIN_B[i])) * MOUNTAIN_AMP[i];
                 }
-            } else {
-                cr * 0.1 * s * k
-            };
-            let value = 0.55 + r * 0.05 * k + e + g.pp(p0, 123.0, 25.0) * 0.025;
-            let surf = if 1.0 - hn < WL - 0.1 || (cr > 0.6 && k > 0.1 && s > 0.5) { GLACIER } else { SNOW };
-            (value, surf, GLACIER)
-        }
-        Biome::Canyons => {
-            const LUT: [u8; 10] = [ROCK, MUD, SAND, SAND, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE];
-            let big = ridge_flipped(g.pp(p0, 2.0, 200.0));
-            let w = v3(x + g.perlin(p0, 5.0, 20.0) * 20.0, 0.0, z + g.perlin(p0, 9.0, 20.0) * 20.0);
-            let c = ridge_flipped(g.pp(w, 2.0, 200.0));
-            let a1 = threshold(c, 0.0, 0.05);
-            let a2 = threshold(c, 0.125, 0.0);
-            let a3 = threshold(big, 0.33, 0.12);
-            let a4 = threshold(c, 0.49, 0.0);
-            let value = 0.42
-                + g.pp(pos, 2.0, 70.0) * 0.05
-                + big * 0.05
-                + a1 * 0.04
-                + threshold(c, 0.05, 0.0) * 0.08
-                + threshold(c, 0.05, 0.075) * 0.04
-                + a2 * 0.01
-                + threshold(c, 0.0575, 0.2725) * 0.01
-                + a3 * 0.06
-                + threshold(c, 0.45, 0.0) * 0.14
-                + threshold(c, 0.45, 0.04) * 0.025
-                + a4 * 0.02;
-            let surf = if 1.0 - hn < WL + 0.015 || (0.0 < a1 && a1 < 1.0) { SAND } else { SANDSTONE };
-            let li = ((1.0 - g.hash(v3(1.0, y, 2.0))) * 10.0).ceil() as i64;
-            (value, surf, LUT[(li - 1).clamp(0, 9) as usize])
-        }
-        Biome::Lavascape => {
-            let q = v3(x, y * 0.25, z);
-            let wx = x + g.perlin(q, 21.0, 8.0) * 5.0;
-            let wy = y + g.perlin(q, 22.0, 8.0) * 5.0;
-            let wz = z + g.perlin(q, 23.0, 8.0) * 5.0;
-            let w1 = v3(wx, wy, wz);
-            let w2 = v3(wx + g.perlin(pos, 22.0, 30.0) * 30.0, wy, wz + g.perlin(pos, 24.0, 30.0) * 30.0);
-            let r1 = ridge(g.pp(w2, 2.0, 120.0));
-            let r2 = ridge(g.pp(w1, 3.0, 40.0)) * (0.75 + r1 * 0.25);
-            let r3 = ridge(g.pp(w1, 4.0, 20.0)) * (0.75 + r2 * 0.25);
-            let hills = threshold(g.pp(pos, 9.0, 40.0), 0.25, 0.5) * g.pp(pos, 10.0, 60.0);
-            let lava = (1.0 - threshold(r1, 0.975, 0.0) - threshold(r2, 0.925, 0.0) - threshold(r3, 0.9, 0.0)).max(0.0);
-            // CFrame.Angles(0.7, 0.7, 0) * w1 (Rx · Ry · Rz).
-            let rot = glam::DMat3::from_rotation_x(0.7) * glam::DMat3::from_rotation_y(0.7);
-            let rp = rot * glam::DVec3::new(w1.x, w1.y, w1.z);
-            let rock = threshold(g.pp(v3(rp.x / 40.0, rp.y / 300.0, rp.z / 30.0), 123.0, 1.0), 0.6, 0.4);
-            let value = WL + 0.02
-                + lava * (0.5 + hills * 0.5) * 0.02
-                + hills * 0.05
-                + rock * 0.3
-                + if WL + 0.01 < 1.0 - hn || rock > 0.0 { 0.04 } else { 0.0 };
-            let m = if rock > 0.0 {
-                ROCK
-            } else if lava < 1.0 {
-                CRACKED_LAVA
-            } else {
-                BASALT
-            };
-            let s2 = if m == CRACKED_LAVA && 1.0 - hn < WL { BASALT } else { m };
-            (value, s2, m)
+                let f = sum / MOUNTAIN_NORM * 1.2;
+                let value = -0.4 + f + river * 0.2;
+                let h = 1.0 - hn;
+                let surf = if hn < 0.275 {
+                    SNOW
+                } else if hn < 0.35 {
+                    ROCK
+                } else if hn < 0.4 {
+                    GROUND
+                } else if h < WL {
+                    ROCK
+                } else if h < WL + 0.01 {
+                    MUD
+                } else if h < WL + 0.015 {
+                    GROUND
+                } else {
+                    GRASS
+                };
+                (value, surf, ROCK)
+            }
+            ColBiome::Marsh { mt, m_mt_term } => {
+                let value = m_mt_term + g.pp(pos, 4.0, 100.0) * 0.035 + g.pp(pos, 3.0, 20.0) * 0.025;
+                let h = 1.0 - hn;
+                let surf = if mt >= 1.0 {
+                    GRASS
+                } else if h < WL - 0.01 {
+                    MUD
+                } else if h < WL + 0.01 {
+                    GROUND
+                } else {
+                    GRASS
+                };
+                (value, surf, SLATE)
+            }
+            ColBiome::Dunes { value } => (value, SAND, SANDSTONE),
+            ColBiome::Arctic { wx_off, wz_off, k, extra } => {
+                let w = v3(x + wx_off, y * 0.125, z + wz_off);
+                let r = ridge(g.pp(w, 2.0, 20.0));
+                let s = g.pp(v3(x, y * 0.25, z), 436.0, 2.0);
+                let cr = threshold(r, 0.8, 0.1);
+                let e = if k < 0.0 {
+                    if 1.0 + k * 0.5 < r { -0.17 } else { 0.0 }
+                } else {
+                    cr * 0.1 * s * k
+                };
+                let value = extra + r * 0.05 * k + e;
+                let surf = if 1.0 - hn < WL - 0.1 || (cr > 0.6 && k > 0.1 && s > 0.5) { GLACIER } else { SNOW };
+                (value, surf, GLACIER)
+            }
+            ColBiome::Canyons { a1, base_value } => {
+                const LUT: [u8; 10] = [ROCK, MUD, SAND, SAND, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE];
+                let value = base_value + g.pp(pos, 2.0, 70.0) * 0.05;
+                let surf = if 1.0 - hn < WL + 0.015 || (0.0 < a1 && a1 < 1.0) { SAND } else { SANDSTONE };
+                let li = ((1.0 - g.hash(v3(1.0, y, 2.0))) * 10.0).ceil() as i64;
+                (value, surf, LUT[(li - 1).clamp(0, 9) as usize])
+            }
+            ColBiome::Lavascape => {
+                let q = v3(x, y * 0.25, z);
+                let wx = x + g.perlin(q, 21.0, 8.0) * 5.0;
+                let wy = y + g.perlin(q, 22.0, 8.0) * 5.0;
+                let wz = z + g.perlin(q, 23.0, 8.0) * 5.0;
+                let w1 = v3(wx, wy, wz);
+                let w2 = v3(wx + g.perlin(pos, 22.0, 30.0) * 30.0, wy, wz + g.perlin(pos, 24.0, 30.0) * 30.0);
+                let r1 = ridge(g.pp(w2, 2.0, 120.0));
+                let r2 = ridge(g.pp(w1, 3.0, 40.0)) * (0.75 + r1 * 0.25);
+                let r3 = ridge(g.pp(w1, 4.0, 20.0)) * (0.75 + r2 * 0.25);
+                let hills = threshold(g.pp(pos, 9.0, 40.0), 0.25, 0.5) * g.pp(pos, 10.0, 60.0);
+                let lava = (1.0 - threshold(r1, 0.975, 0.0) - threshold(r2, 0.925, 0.0) - threshold(r3, 0.9, 0.0)).max(0.0);
+                // CFrame.Angles(0.7, 0.7, 0) * w1 (Rx · Ry · Rz), hoisted in Gen.
+                let rp = g.lava_rot * glam::DVec3::new(w1.x, w1.y, w1.z);
+                let rock = threshold(g.pp(v3(rp.x / 40.0, rp.y / 300.0, rp.z / 30.0), 123.0, 1.0), 0.6, 0.4);
+                let value = WL + 0.02
+                    + lava * (0.5 + hills * 0.5) * 0.02
+                    + hills * 0.05
+                    + rock * 0.3
+                    + if WL + 0.01 < 1.0 - hn || rock > 0.0 { 0.04 } else { 0.0 };
+                let m = if rock > 0.0 {
+                    ROCK
+                } else if lava < 1.0 {
+                    CRACKED_LAVA
+                } else {
+                    BASALT
+                };
+                let s2 = if m == CRACKED_LAVA && 1.0 - hn < WL { BASALT } else { m };
+                (value, s2, m)
+            }
         }
     }
 }
@@ -482,6 +567,7 @@ struct Ctx<'a> {
     blend_inv: f64,
     bs: f64,
     slice_y: f64,
+    inv_slice_y_m1: f64,
     map_height: f64,
     caves: bool,
     lo: [i32; 3],
@@ -493,12 +579,13 @@ impl<'a> Ctx<'a> {
         let slice_y = size[1] as f64;
         let blend = o.blending.clamp(0.0, 1.0) as f64;
         Ctx {
-            g: Gen { seed: master_seed(&o.seed.to_string()) },
+            g: Gen::new(master_seed(&o.seed.to_string())),
             biomes: &o.biomes,
             blend,
             blend_inv: 1.0 - blend,
             bs: o.biome_size.max(BIOME_SIZE_MIN) as f64,
             slice_y,
+            inv_slice_y_m1: if slice_y > 1.0 { 1.0 / (slice_y - 1.0) } else { 0.0 },
             map_height: 0.5 / slice_y,
             caves: o.caves,
             lo,
@@ -511,68 +598,98 @@ impl<'a> Ctx<'a> {
     /// ProcessVoxel). Every row from `out`'s new length up is Air.
     fn column(&self, xi: i32, zi: i32, out: &mut Vec<(u8, f32)>) {
         let (g, biomes, blend, blend_inv, bs) = (&self.g, self.biomes, self.blend, self.blend_inv, self.bs);
-        let (slice_y, map_height) = (self.slice_y, self.map_height);
+        let (slice_y, inv_slice_y_m1, map_height) = (self.slice_y, self.inv_slice_y_m1, self.map_height);
         let (wx, wz) = ((self.lo[0] + xi) as f64, (self.lo[2] + zi) as f64);
-        let wp = v3(wx, 0.0, wz);
-        // Jittered-grid biome cells around the column.
-        let bx = wx / bs + g.pp(wp, 233.0, bs * 0.3) * 0.25 + g.pp(wp, 235.0, bs * 0.05) * 0.075;
-        let bz = wz / bs + g.pp(wp, 234.0, bs * 0.3) * 0.25 + g.pp(wp, 236.0, bs * 0.05) * 0.075;
-        let mut min_d = 1e7f64;
-        let mut points = [(0.0f64, 0.0f64); 9];
-        for i in -1..=1i32 {
-            for j in -1..=1i32 {
-                let cx = (bx + i as f64 + 0.5).floor();
-                let cz = (bz + j as f64 + 0.5).floor();
-                let px = cx + (g.hash(v3(cx, cz, 53.0)) - 0.5) * 0.75;
-                let pz = cz + (g.hash(v3(cx, cz, 73.0)) - 0.5) * 0.75;
-                let d2 = (px - bx).powi(2) + (pz - bz).powi(2);
-                if d2 < min_d {
-                    min_d = d2;
-                }
-                points[((i + 1) + (j + 1) * 3) as usize] = (d2, g.hash(v3(cx, cz, 0.0)));
-            }
-        }
-        let mut weights: Vec<(Biome, f64)> = Vec::with_capacity(4);
-        let mut total = 0.0;
-        for (d2, bn) in points {
-            let mut w = if d2 == min_d { 1.0 } else { (min_d.sqrt() / d2.sqrt() - blend_inv) / blend };
-            if w > 0.0 {
-                w = w.powf(2.1);
-                total += w;
-                let k = ((biomes.len() as f64 * (1.0 - bn)).ceil() as usize).clamp(1, biomes.len());
-                let b = biomes[k - 1];
-                match weights.iter_mut().find(|e| e.0 == b) {
-                    Some(e) => e.1 += w,
-                    None => weights.push((b, w)),
-                }
-            }
-        }
+        let mut weights = [(Biome::Plains, 0.0f64); 9];
+        let mut col_biomes = [ColBiome::Water; 9];
+        let mut n_weights = 0usize;
         let mut has_arctic = false;
-        for e in weights.iter_mut() {
-            e.1 /= total;
-            has_arctic |= e.0 == Biome::Arctic;
+        if biomes.len() == 1 {
+            let b = biomes[0];
+            weights[0] = (b, 1.0);
+            col_biomes[0] = ColBiome::prepare(g, b, wx, wz);
+            n_weights = 1;
+            has_arctic = b == Biome::Arctic;
+        } else {
+            let wp = v3(wx, 0.0, wz);
+            // Jittered-grid biome cells around the column.
+            let bx = wx / bs + g.pp(wp, 233.0, bs * 0.3) * 0.25 + g.pp(wp, 235.0, bs * 0.05) * 0.075;
+            let bz = wz / bs + g.pp(wp, 234.0, bs * 0.3) * 0.25 + g.pp(wp, 236.0, bs * 0.05) * 0.075;
+            let mut min_d = 1e7f64;
+            let mut points = [(0.0f64, 0.0f64); 9];
+            for i in -1..=1i32 {
+                for j in -1..=1i32 {
+                    let cx = (bx + i as f64 + 0.5).floor();
+                    let cz = (bz + j as f64 + 0.5).floor();
+                    let px = cx + (g.hash(v3(cx, cz, 53.0)) - 0.5) * 0.75;
+                    let pz = cz + (g.hash(v3(cx, cz, 73.0)) - 0.5) * 0.75;
+                    let dx = px - bx;
+                    let dz = pz - bz;
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < min_d {
+                        min_d = d2;
+                    }
+                    points[((i + 1) + (j + 1) * 3) as usize] = (d2, g.hash(v3(cx, cz, 0.0)));
+                }
+            }
+            let min_dist = min_d.sqrt();
+            let mut total = 0.0;
+            let n_biomes = biomes.len();
+            let n_biomes_f = n_biomes as f64;
+            for (d2, bn) in points {
+                let mut w = if d2 == min_d { 1.0 } else { (min_dist / d2.sqrt() - blend_inv) / blend };
+                if w > 0.0 {
+                    w = w.powf(2.1);
+                    total += w;
+                    let k = ((n_biomes_f * (1.0 - bn)).ceil() as usize).clamp(1, n_biomes);
+                    let b = biomes[k - 1];
+                    let mut found_idx = None;
+                    for idx in 0..n_weights {
+                        if weights[idx].0 == b {
+                            found_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    match found_idx {
+                        Some(idx) => weights[idx].1 += w,
+                        None => {
+                            weights[n_weights] = (b, w);
+                            n_weights += 1;
+                        }
+                    }
+                }
+            }
+            let inv_total = 1.0 / total;
+            for idx in 0..n_weights {
+                weights[idx].1 *= inv_total;
+                let b = weights[idx].0;
+                has_arctic |= b == Biome::Arctic;
+                col_biomes[idx] = ColBiome::prepare(g, b, wx, wz);
+            }
         }
-        let mut vals: Vec<(f64, u8, u8)> = Vec::with_capacity(weights.len());
+        let mut vals = [(0.0f64, 0u8, 0u8); 9];
+        let mut cave_surf_mask: Option<f64> = None;
         for yi in 1..=self.size[1] {
             let y = yi as f64;
             let pos = v3(wx, y, wz);
-            let h = if slice_y > 1.0 { 1.0 - (y - 1.0) / (slice_y - 1.0) } else { 1.0 };
+            let h = if slice_y > 1.0 { 1.0 - (y - 1.0) * inv_slice_y_m1 } else { 1.0 };
             let hn = h * 0.9 + 0.1 * g.pp(pos, 107.0, 15.0);
             let (mut value, mut surf, mut fill) = (0.0, CRACKED_LAVA, ROCK);
             if h > 0.65 || h < 0.1 {
                 value = 0.5;
-            } else if biomes.len() == 1 {
-                (value, surf, fill) = biome_value(g, biomes[0], pos, hn, map_height);
+            } else if n_weights == 1 {
+                (value, surf, fill) = col_biomes[0].eval(g, pos, hn, map_height);
             } else {
-                vals.clear();
                 let mut sum = 0.0;
-                for (b, wt) in &weights {
-                    let r = biome_value(g, *b, pos, hn, map_height);
-                    sum += r.0 * wt;
-                    vals.push(r);
+                for idx in 0..n_weights {
+                    let r = col_biomes[idx].eval(g, pos, hn, map_height);
+                    sum += r.0 * weights[idx].1;
+                    vals[idx] = r;
                 }
-                for ((b, wt), r) in weights.iter().zip(vals.iter()) {
-                    let t = transition(*b, *wt, r.0, sum);
+                for idx in 0..n_weights {
+                    let (b, wt) = weights[idx];
+                    let r = vals[idx];
+                    let t = transition(b, wt, r.0, sum);
                     if value < t {
                         (value, surf, fill) = (t, r.1, r.2);
                     }
@@ -586,10 +703,20 @@ impl<'a> Ctx<'a> {
             let not_high = !(is_surface && (1.0 - h) > WL + 0.58);
             if self.caves && caves_here && not_shallow && not_high {
                 let a = threshold(ridge(g.pp(pos, 4.0, 30.0)), 0.84, 0.01);
-                let b = threshold(ridge(g.pp(pos, 5.0, 30.0)), 0.84, 0.01);
-                let c = threshold(ridge(g.pp(pos, 6.0, 30.0)), 0.84, 0.01);
-                let m = if is_surface { threshold(g.pp(v3(pos.x, 0.0, pos.z), 143.0, 62.0), 0.35, 0.0) } else { 0.0 };
-                cave = (a * b * c - m).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    let b = threshold(ridge(g.pp(pos, 5.0, 30.0)), 0.84, 0.01);
+                    if b > 0.0 {
+                        let c = threshold(ridge(g.pp(pos, 6.0, 30.0)), 0.84, 0.01);
+                        if c > 0.0 {
+                            let m = if is_surface {
+                                *cave_surf_mask.get_or_insert_with(|| threshold(g.pp(v3(wx, 0.0, wz), 143.0, 62.0), 0.35, 0.0))
+                            } else {
+                                0.0
+                            };
+                            cave = (a * b * c - m).clamp(0.0, 1.0);
+                        }
+                    }
+                }
             }
             let mut occ = threshold(d - cave, 0.5, map_height);
             if (1.0 - h) < WL && d <= 0.5 && occ <= 0.0 {
@@ -672,7 +799,7 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
         drop(tx);
         // Air is only written over chunks that held terrain before (the
         // rest of the box is Air already); keys are voxel >> 5.
-        let mut held = std::collections::HashSet::new();
+        let mut held = rustc_hash::FxHashSet::default();
         if v.count() > 0 {
             for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
                 for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
@@ -684,36 +811,69 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
                 }
             }
         }
-        // Written here as the slabs come in, while the threads go on.
+        struct SlabIter<'a> {
+            lo: [i32; 3],
+            size: [i32; 3],
+            x0: i32,
+            nx: i32,
+            rows: Vec<u32>,
+            cells: std::vec::IntoIter<(u8, f32)>,
+            held: &'a rustc_hash::FxHashSet<[i32; 3]>,
+            xi: i32,
+            zi: i32,
+            col: usize,
+            yi: i32,
+            col_n: i32,
+        }
+        impl Iterator for SlabIter<'_> {
+            type Item = ([i32; 3], u8, f32);
+            fn next(&mut self) -> Option<Self::Item> {
+                loop {
+                    if self.yi < self.col_n {
+                        let y = self.lo[1] + self.yi;
+                        self.yi += 1;
+                        let (m, occ) = self.cells.next().expect("slab cells");
+                        return Some(([self.lo[0] + self.xi, y, self.lo[2] + self.zi], m, occ));
+                    }
+                    if !self.held.is_empty() {
+                        let x = self.lo[0] + self.xi;
+                        let z = self.lo[2] + self.zi;
+                        let cx = x >> 5;
+                        let cz = z >> 5;
+                        while self.yi < self.size[1] {
+                            let y = self.lo[1] + self.yi;
+                            let cy = y >> 5;
+                            if self.held.contains(&[cx, cy, cz]) {
+                                self.yi += 1;
+                                return Some(([x, y, z], AIR, 0.0));
+                            }
+                            self.yi = ((cy + 1) << 5) - self.lo[1];
+                        }
+                    }
+                    self.zi += 1;
+                    if self.zi >= self.size[2] {
+                        self.zi = 0;
+                        self.xi += 1;
+                        if self.xi >= self.x0 + self.nx {
+                            return None;
+                        }
+                    }
+                    self.col += 1;
+                    self.yi = 0;
+                    self.col_n = self.rows[self.col] as i32;
+                }
+            }
+        }
+        // Written here as the slabs come in, while the threads go on, with zero
+        // intermediate Vec allocation per slab.
         let held = &held;
         v.set_many(rx.into_iter().flat_map(|slab| {
             if let Some(d) = done {
                 d.fetch_add((slab.nx * size[2]) as usize, Ordering::Relaxed);
             }
             let Slab { x0, nx, rows, cells } = slab;
-            let mut cells = cells.into_iter();
-            let mut out = Vec::with_capacity(cells.len());
-            let mut col = 0;
-            for xi in x0..x0 + nx {
-                for zi in 0..size[2] {
-                    let n = rows[col] as i32;
-                    col += 1;
-                    let (x, z) = (lo[0] + xi, lo[2] + zi);
-                    for yi in 0..n {
-                        let (m, occ) = cells.next().expect("slab cells");
-                        out.push(([x, lo[1] + yi, z], m, occ));
-                    }
-                    if !held.is_empty() {
-                        for yi in n..size[1] {
-                            let at = [x, lo[1] + yi, z];
-                            if held.contains(&[x >> 5, at[1] >> 5, z >> 5]) {
-                                out.push((at, AIR, 0.0));
-                            }
-                        }
-                    }
-                }
-            }
-            out
+            let col_n = rows.first().copied().unwrap_or(0) as i32;
+            SlabIter { lo, size, x0, nx, rows, cells: cells.into_iter(), held, xi: x0, zi: 0, col: 0, yi: 0, col_n }
         }));
     });
 }
@@ -789,37 +949,74 @@ pub fn colormap_material(c: [u8; 3]) -> u8 {
 /// red channel gives (0 = bottom, 1 = top), the top voxel partly. The box
 /// is cleared first.
 pub fn import(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], hm: &Image, cm: Option<&Image>, default_material: u8) {
-    if hm.w == 0 || hm.h == 0 {
+    if hm.w == 0 || hm.h == 0 || size.iter().any(|s| *s < 1) {
         return;
     }
-    let mut writes = Vec::with_capacity((size[0] * size[1] * size[2]).max(0) as usize);
-    for xi in 0..size[0] {
-        for zi in 0..size[2] {
-            let (u, w) = ((xi as f32 + 0.5) / size[0] as f32, (zi as f32 + 0.5) / size[2] as f32);
-            let height = hm.red(u, w) * size[1] as f32;
-            let mat = match cm {
-                Some(c) if c.w > 0 && c.h > 0 => {
-                    let p = c.nearest(u, w);
-                    if p[3] < 128 {
-                        default_material
-                    } else {
-                        colormap_material([p[0], p[1], p[2]])
+    let mut held = rustc_hash::FxHashSet::default();
+    if v.count() > 0 {
+        for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
+            for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
+                for cz in lo[2] >> 5..=(lo[2] + size[2] - 1) >> 5 {
+                    if v.chunk_has_voxels([cx << 5, cy << 5, cz << 5]) {
+                        held.insert([cx, cy, cz]);
                     }
-                }
-                _ => default_material,
-            };
-            for yi in 0..size[1] {
-                let occ = (height - yi as f32).clamp(0.0, 1.0);
-                let at = [lo[0] + xi, lo[1] + yi, lo[2] + zi];
-                if occ > 0.0 {
-                    writes.push((at, mat, occ));
-                } else {
-                    writes.push((at, AIR, 0.0));
                 }
             }
         }
     }
-    v.edit(writes);
+    let inv_sx = 1.0 / size[0] as f32;
+    let inv_sz = 1.0 / size[2] as f32;
+    let mut writes = Vec::with_capacity((size[0] as usize) * (size[2] as usize) * 4);
+    for xi in 0..size[0] {
+        let u = (xi as f32 + 0.5) * inv_sx;
+        let x = lo[0] + xi;
+        let cx = x >> 5;
+        for zi in 0..size[2] {
+            let w = (zi as f32 + 0.5) * inv_sz;
+            let z = lo[2] + zi;
+            let cz = z >> 5;
+            let height = hm.red(u, w) * size[1] as f32;
+            let solid_end = (height.ceil() as i32).clamp(0, size[1]);
+            if solid_end > 0 {
+                let mat = match cm {
+                    Some(c) if c.w > 0 && c.h > 0 => {
+                        let p = c.nearest(u, w);
+                        if p[3] < 128 {
+                            default_material
+                        } else {
+                            colormap_material([p[0], p[1], p[2]])
+                        }
+                    }
+                    _ => default_material,
+                };
+                for yi in 0..solid_end {
+                    let occ = (height - yi as f32).clamp(0.0, 1.0);
+                    let at = [x, lo[1] + yi, z];
+                    if occ > 0.0 {
+                        writes.push((at, mat, occ));
+                    } else if held.contains(&[cx, at[1] >> 5, cz]) {
+                        writes.push((at, AIR, 0.0));
+                    }
+                }
+            }
+            if !held.is_empty() {
+                let mut yi = solid_end;
+                while yi < size[1] {
+                    let y = lo[1] + yi;
+                    let cy = y >> 5;
+                    if held.contains(&[cx, cy, cz]) {
+                        writes.push(([x, y, z], AIR, 0.0));
+                        yi += 1;
+                    } else {
+                        yi = ((cy + 1) << 5) - lo[1];
+                    }
+                }
+            }
+        }
+    }
+    if !writes.is_empty() {
+        v.edit(writes);
+    }
 }
 
 /// Sea Level: Create replaces Air with Water in the box, Evaporate Water

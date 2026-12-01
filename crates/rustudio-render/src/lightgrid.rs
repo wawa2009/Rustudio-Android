@@ -1087,7 +1087,7 @@ pub fn build_grid(
         _ => false,
     };
     let kept = kept.filter(|(st, _, l)| {
-        st.origin == origin && st.shadows == shadows && st.sun == sun_bits && same_terrain(&st.terrain) && l.origin == origin
+        st.origin == origin && st.shadows == shadows && st.sun == sun_bits && l.origin == origin
             && std::env::var_os("RUSTUDIO_LIGHTGRID_FULL").is_none()
     });
     if let Some((mut state, occ, mut locals)) = kept {
@@ -1115,8 +1115,39 @@ pub fn build_grid(
                 mark(*r);
             }
         }
-        let mut occ = std::sync::Arc::try_unwrap(occ).unwrap_or_else(|a| Occupancy { origin: a.origin, planes: a.planes.clone() });
         let [nx, ny, nz] = dims();
+        if !same_terrain(&state.terrain) {
+            let old_t = state.terrain.as_deref();
+            let new_t = terrain.as_deref();
+            for cy in 0..c[1] {
+                for cz in 0..c[2] {
+                    for cx in 0..c[0] {
+                        let ci = (cy * c[2] + cz) * c[0] + cx;
+                        if dirty[ci] {
+                            continue;
+                        }
+                        let x0 = cx * 32;
+                        let x1 = x0 + 32;
+                        'chunk: for y in cy * 16..cy * 16 + 16 {
+                            for z in cz * 32..cz * 32 + 32 {
+                                let row = (y * nz + z) * nx;
+                                let differs = match (old_t, new_t) {
+                                    (Some(a), Some(b)) => a[row + x0..row + x1] != b[row + x0..row + x1],
+                                    (None, Some(b)) => b[row + x0..row + x1].iter().any(|&v| v != 0),
+                                    (Some(a), None) => a[row + x0..row + x1].iter().any(|&v| v != 0),
+                                    (None, None) => false,
+                                };
+                                if differs {
+                                    dirty[ci] = true;
+                                    break 'chunk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut occ = std::sync::Arc::try_unwrap(occ).unwrap_or_else(|a| Occupancy { origin: a.origin, planes: a.planes.clone() });
         let mut changed = Changed { voxel: vec![false; nx * ny * nz], layers: vec![None; ny] };
         let mut changed_boxes: Vec<([usize; 3], [usize; 3])> = Vec::new();
         if dirty.iter().any(|d| *d) {
@@ -1168,6 +1199,7 @@ pub fn build_grid(
             }
         }
         state.prims = table;
+        state.terrain = terrain;
         let mut touched = None;
         skylight_update(&occ, &changed, &mut state.data, &mut state.sky_leave, &mut touched);
         if shadows {
@@ -1438,6 +1470,75 @@ mod tests {
             assert!(local == full.grid.local, "local step {step}");
             kept = Some((inc.state, inc.occ, inc.locals));
         }
+    }
+
+    #[test]
+    fn incremental_terrain_edit_equals_full_build() {
+        let origin = [-128, -32, -128];
+        let [nx, ny, nz] = dims();
+        let sun = Vec3::new(0.4, 0.8, -0.3).normalize();
+        let xf = Xform { pos: Vec3::new(16.0, 24.0, 16.0), rot: Mat3::IDENTITY };
+        let prims: Vec<GridPrim> = vec![(Prim::new(Kind::Block, Vec3::new(20.0, 12.0, 20.0), &xf, 0.0), None)];
+        let first = build_grid(origin, &prims, None, true, sun, &[], None);
+        assert!(!first.incremental);
+        let mut kept = Some((first.state, first.occ, first.locals));
+        let mut shown = first.grid.data.clone();
+
+        // Step 1: None -> Some terrain brush stroke
+        let mut t1 = vec![0u8; nx * ny * nz];
+        for y in 4..10 {
+            for z in 120..136 {
+                for x in 120..136 {
+                    t1[(y * nz + z) * nx + x] = 255;
+                }
+            }
+        }
+        let t1_arc = Some(std::sync::Arc::new(t1.clone()));
+        let inc1 = build_grid(origin, &prims, t1_arc.clone(), true, sun, &[], kept.take());
+        assert!(inc1.incremental);
+        let full1 = build_grid(origin, &prims, t1_arc, true, sun, &[], None);
+        assert_eq!(inc1.occ.planes, full1.occ.planes);
+        assert_eq!(inc1.grid.data, full1.grid.data);
+        for i in 0..nx * ny * nz {
+            if shown[2 * i..2 * i + 2] != inc1.grid.data[2 * i..2 * i + 2] {
+                let p = [i % nx, i / (nx * nz), (i / nx) % nz];
+                let (lo, hi) = inc1.changed.expect("changed box");
+                assert!((0..3).all(|k| lo[k] <= p[k] && p[k] <= hi[k]));
+            }
+        }
+        shown = inc1.grid.data.clone();
+        kept = Some((inc1.state, inc1.occ, inc1.locals));
+
+        // Step 2: Modify a small region (sculpt/erase)
+        let mut t2 = t1;
+        for y in 6..10 {
+            for z in 124..132 {
+                for x in 124..132 {
+                    t2[(y * nz + z) * nx + x] = 0;
+                }
+            }
+        }
+        let t2_arc = Some(std::sync::Arc::new(t2));
+        let inc2 = build_grid(origin, &prims, t2_arc.clone(), true, sun, &[], kept.take());
+        assert!(inc2.incremental);
+        let full2 = build_grid(origin, &prims, t2_arc, true, sun, &[], None);
+        assert_eq!(inc2.occ.planes, full2.occ.planes);
+        assert_eq!(inc2.grid.data, full2.grid.data);
+        for i in 0..nx * ny * nz {
+            if shown[2 * i..2 * i + 2] != inc2.grid.data[2 * i..2 * i + 2] {
+                let p = [i % nx, i / (nx * nz), (i / nx) % nz];
+                let (lo, hi) = inc2.changed.expect("changed box");
+                assert!((0..3).all(|k| lo[k] <= p[k] && p[k] <= hi[k]));
+            }
+        }
+        kept = Some((inc2.state, inc2.occ, inc2.locals));
+
+        // Step 3: Clear terrain (Some -> None)
+        let inc3 = build_grid(origin, &prims, None, true, sun, &[], kept.take());
+        assert!(inc3.incremental);
+        let full3 = build_grid(origin, &prims, None, true, sun, &[], None);
+        assert_eq!(inc3.occ.planes, full3.occ.planes);
+        assert_eq!(inc3.grid.data, full3.grid.data);
     }
 
     #[test]

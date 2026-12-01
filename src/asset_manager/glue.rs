@@ -190,7 +190,8 @@ impl Editor {
                     if let Some(a) = self.toolbox.player.audio.as_mut() {
                         a.stop_all();
                     }
-                    self.toolbox.player.playing = None;
+                    self.toolbox.player.stop();
+                    self.asset_manager.playing_audio = None;
                 }
                 Action::OpenUrl(url) => {
                     crate::toolbox::ui::open_url(&url);

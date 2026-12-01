@@ -315,7 +315,13 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<rustudio_core::assets::R1
             doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
         })
     };
-    let colour = |r: Ref| color_of(doc.prop(r, "Color")).or_else(|| color_of(doc.prop(r, "BrickColor")));
+    let colour = |r: Ref| {
+        doc.dom
+            .get_by_ref(r)
+            .and_then(|i| body_colors_color(doc, i).0)
+            .or_else(|| color_of(doc.prop(r, "Color")))
+            .or_else(|| color_of(doc.prop(r, "BrickColor")))
+    };
     let mut cell_colors = [[0u8; 3]; 5];
     for (k, group) in rustudio_core::assets::R15_CELL_GROUPS.iter().enumerate() {
         let parts: Vec<Ref> = group.iter().filter_map(|n| child(n)).collect();
@@ -479,6 +485,60 @@ fn color_of(v: Option<Variant>) -> Option<[u8; 3]> {
         }
         _ => None,
     }
+}
+
+fn body_color_props(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "Head" => Some(("HeadColor3", "HeadColor")),
+        "Torso" | "UpperTorso" | "LowerTorso" => Some(("TorsoColor3", "TorsoColor")),
+        "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => {
+            Some(("LeftArmColor3", "LeftArmColor"))
+        }
+        "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => {
+            Some(("RightArmColor3", "RightArmColor"))
+        }
+        "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => {
+            Some(("LeftLegColor3", "LeftLegColor"))
+        }
+        "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => {
+            Some(("RightLegColor3", "RightLegColor"))
+        }
+        _ => None,
+    }
+}
+
+/// Limb colour from a sibling `BodyColors` under the part's parent `Model` or `Folder`.
+fn body_colors_color(doc: &Document, inst: &Instance) -> (Option<[u8; 3]>, Option<Ref>) {
+    let Some((c3_prop, bc_prop)) = body_color_props(&inst.name) else {
+        return (None, None);
+    };
+    let Some(parent) = doc.dom.get_by_ref(inst.parent()) else {
+        return (None, None);
+    };
+    if !matches!(parent.class.as_str(), "Model" | "Folder") {
+        return (None, None);
+    }
+    let Some(bc_ref) = parent
+        .children()
+        .iter()
+        .copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "BodyColors"))
+    else {
+        return (None, None);
+    };
+    let rgb = color_of(doc.prop(bc_ref, c3_prop))
+        .or_else(|| color_of(doc.prop(bc_ref, bc_prop)))
+        .or_else(|| match doc.prop(bc_ref, bc_prop) {
+            Some(Variant::Int32(n)) => u16::try_from(n)
+                .ok()
+                .and_then(BrickColor::from_number)
+                .map(|b| {
+                    let c = b.to_color3uint8();
+                    [c.r, c.g, c.b]
+                }),
+            _ => None,
+        });
+    (rgb, Some(bc_ref))
 }
 
 // The property readers are core's (`doc`): physics reads them too.
@@ -773,7 +833,7 @@ impl Scene {
                             full.insert(parent);
                         }
                         let clothing = doc.class_of(r).is_some_and(|c| {
-                            matches!(c.as_str(), "Shirt" | "Pants" | "ShirtGraphic")
+                            matches!(c.as_str(), "Shirt" | "Pants" | "ShirtGraphic" | "BodyColors")
                         });
                         if clothing {
                             for c in doc
@@ -851,7 +911,9 @@ impl Scene {
                     && can_patch_light
                     && can_patch_mat
                 {
-                    let rgb = color_of(doc.prop(r, "Color"))
+                    let (body_rgb, _) = body_colors_color(doc, inst);
+                    let rgb = body_rgb
+                        .or_else(|| color_of(doc.prop(r, "Color")))
                         .or_else(|| color_of(doc.prop(r, "BrickColor")))
                         .unwrap_or(mech::NEW_PART_COLOR);
                     let modifier = f32_of(doc.prop(r, "LocalTransparencyModifier"))
@@ -1041,7 +1103,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
     let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-    let rgb = color_of(doc.prop(r, "Color"))
+    let (body_rgb, body_colors_ref) = body_colors_color(doc, inst);
+    let rgb = body_rgb
+        .or_else(|| color_of(doc.prop(r, "Color")))
         .or_else(|| color_of(doc.prop(r, "BrickColor")))
         .unwrap_or(mech::NEW_PART_COLOR);
     // LocalTransparencyModifier (client-side) fades the part further:
@@ -1091,6 +1155,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // Island's rear sail is a 0.47-stud part whose Brick mesh is scaled to 37 studs.
     let mut legacy_shape = false;
     let mut deps = Vec::new();
+    if let Some(bc) = body_colors_ref {
+        deps.push(bc);
+    }
 
     // A SpecialMesh child changes the drawn shape; file meshes become placeholders.
     let (sa_texture, mut decals) = surface_details(doc, inst);
@@ -1306,7 +1373,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         };
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
-                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
+                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0)),
                 "BlockMesh" => light_legacy = Some(false),
                 "CylinderMesh" => light_legacy = Some(true),
                 _ => {}
@@ -1344,7 +1411,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             }
         } else if child.class == "SpecialMesh" {
             let scale = vec3_of(doc.prop(*c, "Scale")).unwrap_or(Vec3::ONE);
-            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
+            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0);
             if mesh_type != 5 {
                 draw_offset = vec3_of(doc.prop(*c, "Offset")).unwrap_or(Vec3::ZERO);
                 draw_size = size * scale;

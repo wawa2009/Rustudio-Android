@@ -55,9 +55,10 @@ pub fn fetch_inventory_first_page(
     let mut cursors = HashMap::new();
     let mut first_err: Option<Failure> = None;
 
+    let modes: &[bool] = if group_id.is_some() { &[true] } else { &[true, false] };
     for &kind in &AssetKind::INVENTORY_KINDS {
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        for is_creation in [true, false] {
+        for &is_creation in modes {
             if cancel() {
                 return (items, cursors, Some(Failure::Cancelled));
             }

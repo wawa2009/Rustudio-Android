@@ -15,8 +15,35 @@ pub const DISCORD_APP_ID: u64 = 1576945794349662238;
 
 const CALLBACK_POLL_ACTIVE: Duration = Duration::from_millis(75);
 const CALLBACK_POLL_IDLE: Duration = Duration::from_millis(250);
-#[cfg(target_os = "android")]
+const REPAINT_INTERVAL_ACTIVE: Duration = Duration::from_millis(80);
+const REPAINT_INTERVAL_IDLE: Duration = Duration::from_millis(500);
 const RP_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// Re-broadcast cached Rich Presence periodically while Ready so Discord never
+/// drops presence after long idle windows or silent session resets.
+pub const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// If consecutive `tick()` calls are separated by at least this gap (e.g. Android
+/// backgrounding or Doze), treat it as an app resume and immediately re-push
+/// presence / wake any pending reconnect timer.
+pub const RESUME_GAP_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// Watchdog timeout for a stuck `Connecting` attempt (half-open TCP / NAT drop).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Watchdog timeout for a stuck `RefreshingToken` / `UpdatingToken` SDK call.
+pub const TOKEN_OP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How often to check token expiry while connected to proactively refresh before expiry.
+pub const TOKEN_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Consecutive `UpdateRichPresence` failures while SDK reports Ready before forcing
+/// a clean disconnect + reconnect (breaks zombie sessions).
+pub const MAX_CONSECUTIVE_RP_FAILURES: u32 = 3;
+
+/// Capped exponential backoff schedule (seconds) for auto-reconnect.
+/// Retries indefinitely at the cap (30s) while Discord RPC is enabled and tokens exist.
+pub const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 4, 8, 15, 30];
 
 /// Maximum time to wait in `AuthState::Authorizing` before assuming the user
 /// dismissed Custom Tabs / Discord without completing authorization.
@@ -100,6 +127,32 @@ pub fn compute_expires_at(now_secs: u64, expires_in: i32) -> u64 {
     }
 }
 
+/// Computes the capped exponential backoff delay for auto-reconnect attempt `attempt`
+/// (0-indexed: `2s -> 4s -> 8s -> 15s -> 30s`, capped at 30s indefinitely).
+pub fn reconnect_backoff(attempt: u32) -> Duration {
+    let idx = (attempt as usize).min(RECONNECT_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(RECONNECT_BACKOFF_SECS[idx])
+}
+
+/// Returns `true` when an OAuth / token error indicates permanently revoked or
+/// invalid credentials (requiring user re-authorization), as opposed to a transient
+/// network, DNS, TLS, timeout, or 5xx error where saved tokens must be preserved.
+pub fn is_permanent_token_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid_grant")
+        || lower.contains("invalid_token")
+        || lower.contains("unauthorized")
+        || lower.contains("revoked")
+        || lower.contains("invalid_client")
+        || lower.contains("invalid refresh")
+        || lower.contains("code 401")
+        || lower.contains("http 401")
+}
+
+fn has_saved_tokens(tokens: &rustudio_core::rustudio_settings::DiscordTokens) -> bool {
+    !tokens.discord_access_token.is_empty() || !tokens.discord_refresh_token.is_empty()
+}
+
 /// Formats a Discord username (and display name when distinct) for storage and UI.
 pub fn format_connected_user(username: &str, display_name: &str) -> Option<String> {
     let u = username.trim().trim_start_matches('@');
@@ -145,16 +198,42 @@ enum TokenExchangeOutcome {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SdkAction {
+    UpdateToken(String),
+    RefreshToken(String),
+    Connect,
+    Disconnect,
+    ExchangeCode {
+        code: String,
+        redirect_uri: String,
+        verifier: String,
+    },
+    PushPresence {
+        details: String,
+        state: String,
+        start_ms: u64,
+    },
+    QueryCurrentUser,
+}
+
+#[allow(dead_code)]
 #[derive(Default)]
 struct SharedState {
     #[cfg(target_os = "android")]
     result_fns: Option<ffi::ResultFns>,
     sdk_status: i32,
     last_sdk_error: Option<String>,
+    /// Set by `on_status_changed` whenever SDK status changes, so fast internal
+    /// reconnects between UI ticks still trigger an immediate Rich Presence re-push.
+    status_transitioned: bool,
+    /// Set by `on_status_changed` whenever SDK enters `STATUS_DISCONNECTED`.
+    saw_disconnected: bool,
     pending_auth: Option<Result<(String, String), String>>,
     pending_token: Option<TokenExchangeOutcome>,
     pending_update_token: Option<Result<(), String>>,
     rp_failed: bool,
+    rp_succeeded: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -564,7 +643,14 @@ mod ffi {
             "discord_rpc: status changed -> status={status} error={error} detail={error_detail}"
         );
         with_shared(user_data, |st| {
+            let prev = st.sdk_status;
             st.sdk_status = status;
+            if prev != status {
+                st.status_transitioned = true;
+            }
+            if status == super::STATUS_DISCONNECTED {
+                st.saw_disconnected = true;
+            }
             if error != 0 {
                 st.last_sdk_error = Some(format!("status error {error} (detail {error_detail})"));
             } else if status == super::STATUS_READY {
@@ -658,6 +744,8 @@ mod ffi {
             };
             if !result.is_null() && (rf.result_successful)(result) {
                 log::debug!("discord_rpc: Rich Presence updated");
+                st.rp_succeeded = true;
+                st.rp_failed = false;
             } else {
                 let err = rf.format_error(result);
                 log::warn!("discord_rpc: UpdateRichPresence failed: {err}");
@@ -682,24 +770,35 @@ pub struct DiscordRpc {
     user_queried: bool,
     #[allow(dead_code)]
     notified_connected: bool,
+    ever_connected: bool,
     auth_started_at: Option<Instant>,
+    state_entered_at: Instant,
     notices: VecDeque<(bool, String)>,
     #[allow(dead_code)]
     pending_code_verifier: Option<String>,
     #[allow(dead_code)]
     bootstrapped_tokens: bool,
     active: bool,
+    needs_presence_repush: bool,
     last_details: String,
     last_state: String,
     last_poll: Instant,
+    last_tick: Instant,
+    last_rp_sent: Option<Instant>,
     #[allow(dead_code)]
     last_rp_fail: Option<Instant>,
+    consecutive_rp_failures: u32,
+    reconnect_attempt: u32,
+    next_reconnect_at: Option<Instant>,
+    force_token_refresh: bool,
+    last_token_check: Instant,
     #[allow(dead_code)]
     session_start_ms: u64,
 }
 
 impl Default for DiscordRpc {
     fn default() -> Self {
+        let now = Instant::now();
         let start_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -716,15 +815,25 @@ impl Default for DiscordRpc {
             connected_user: None,
             user_queried: false,
             notified_connected: false,
+            ever_connected: false,
             auth_started_at: None,
+            state_entered_at: now,
             notices: VecDeque::new(),
             pending_code_verifier: None,
             bootstrapped_tokens: false,
             active: false,
+            needs_presence_repush: false,
             last_details: String::new(),
             last_state: String::new(),
-            last_poll: Instant::now(),
+            last_poll: now,
+            last_tick: now,
+            last_rp_sent: None,
             last_rp_fail: None,
+            consecutive_rp_failures: 0,
+            reconnect_attempt: 0,
+            next_reconnect_at: None,
+            force_token_refresh: false,
+            last_token_check: now,
             session_start_ms: start_ms,
         }
     }
@@ -789,11 +898,54 @@ impl DiscordRpc {
         self.push_notice(true, format!("Discord connection failed: {err}"));
     }
 
+    /// Returns how soon the UI loop should tick again to keep `Discord_RunCallbacks`,
+    /// reconnect backoff timers, and periodic Rich Presence refreshes alive even while
+    /// the editor viewport is idle.
+    pub fn next_repaint_interval(&self, enabled: bool) -> Option<Duration> {
+        if !enabled {
+            return None;
+        }
+        if self.state.is_busy() {
+            Some(REPAINT_INTERVAL_ACTIVE)
+        } else if self.state == AuthState::Connected || self.next_reconnect_at.is_some() {
+            Some(REPAINT_INTERVAL_IDLE)
+        } else {
+            None
+        }
+    }
+
+    fn schedule_reconnect(&mut self, now: Instant) {
+        let delay = reconnect_backoff(self.reconnect_attempt);
+        log::info!(
+            "discord_rpc: scheduling auto-reconnect attempt {} in {}s",
+            self.reconnect_attempt + 1,
+            delay.as_secs()
+        );
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        self.next_reconnect_at = Some(now + delay);
+        self.active = false;
+        self.needs_presence_repush = true;
+        self.state = AuthState::Connecting;
+        self.state_entered_at = now;
+        if let Ok(mut st) = self.shared.lock() {
+            st.saw_disconnected = false;
+        }
+    }
+
     fn check_auth_timeout(&mut self) {
+        self.check_auth_timeout_at(Instant::now());
+    }
+
+    fn check_auth_timeout_at(&mut self, now: Instant) {
         if self.state == AuthState::Authorizing
-            && self.auth_started_at.is_some_and(|t| t.elapsed() >= AUTH_TIMEOUT)
+            && self
+                .auth_started_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= AUTH_TIMEOUT)
         {
-            log::warn!("discord_rpc: authorization timed out after {}s", AUTH_TIMEOUT.as_secs());
+            log::warn!(
+                "discord_rpc: authorization timed out after {}s",
+                AUTH_TIMEOUT.as_secs()
+            );
             self.fail_auth("Authorization timed out or was cancelled".to_string());
         }
     }
@@ -848,7 +1000,13 @@ impl DiscordRpc {
                 self.bootstrapped_tokens = true;
                 self.user_queried = false;
                 self.notified_connected = false;
-                self.auth_started_at = Some(Instant::now());
+                self.reconnect_attempt = 0;
+                self.next_reconnect_at = None;
+                self.force_token_refresh = false;
+                self.consecutive_rp_failures = 0;
+                let now = Instant::now();
+                self.auth_started_at = Some(now);
+                self.state_entered_at = now;
                 self.state = AuthState::Authorizing;
 
                 let ud = ffi::clone_shared_raw(&self.shared);
@@ -871,7 +1029,13 @@ impl DiscordRpc {
         {
             self.user_queried = false;
             self.notified_connected = false;
-            self.auth_started_at = Some(Instant::now());
+            self.reconnect_attempt = 0;
+            self.next_reconnect_at = None;
+            self.force_token_refresh = false;
+            self.consecutive_rp_failures = 0;
+            let now = Instant::now();
+            self.auth_started_at = Some(now);
+            self.state_entered_at = now;
             self.state = AuthState::Authorizing;
         }
     }
@@ -1010,11 +1174,403 @@ impl DiscordRpc {
         }
     }
 
+    /// Core platform-independent reliability & auto-reconnect state machine.
+    ///
+    /// Handles token bootstrap, OAuth callbacks, transient vs. permanent error
+    /// classification, capped exponential-backoff auto-reconnect (`2s -> 4s -> 8s -> 15s -> 30s`
+    /// indefinitely while enabled with saved tokens), stalled-connection watchdogs,
+    /// zombie-session detection, Android background/resume gap recovery, proactive
+    /// token refresh before expiry, immediate presence re-broadcast after every
+    /// reconnect/status transition, and periodic Rich Presence refresh.
+    #[allow(dead_code)]
+    fn step_state_machine(
+        &mut self,
+        now: Instant,
+        now_unix_secs: u64,
+        sdk_status: i32,
+        details: &str,
+        state: &str,
+        tokens: &rustudio_core::rustudio_settings::DiscordTokens,
+    ) -> Vec<SdkAction> {
+        let mut actions = Vec::new();
+        let mut has_tokens = has_saved_tokens(tokens);
+
+        // Detect Android background/Doze resume gaps and wake immediately.
+        if now.saturating_duration_since(self.last_tick) >= RESUME_GAP_THRESHOLD {
+            log::info!("discord_rpc: detected resume gap; refreshing presence / waking reconnect");
+            self.needs_presence_repush = true;
+            if self.next_reconnect_at.is_some() {
+                self.reconnect_attempt = 0;
+                self.next_reconnect_at = Some(now);
+            }
+        }
+        self.last_tick = now;
+
+        // On first enabled tick, restore persisted OAuth tokens if present.
+        if !self.bootstrapped_tokens {
+            self.bootstrapped_tokens = true;
+            if !tokens.discord_username.is_empty() && self.connected_user.is_none() {
+                self.connected_user = Some(tokens.discord_username.clone());
+            }
+            if is_token_valid(
+                &tokens.discord_access_token,
+                tokens.discord_token_expires_at,
+                now_unix_secs,
+            ) {
+                log::info!("discord_rpc: using saved access token");
+                self.state = AuthState::UpdatingToken;
+                self.state_entered_at = now;
+                actions.push(SdkAction::UpdateToken(tokens.discord_access_token.clone()));
+            } else if !tokens.discord_refresh_token.is_empty() {
+                log::info!("discord_rpc: saved access token expired; refreshing");
+                self.state = AuthState::RefreshingToken;
+                self.state_entered_at = now;
+                actions.push(SdkAction::RefreshToken(tokens.discord_refresh_token.clone()));
+            }
+        }
+
+        // Drain callback outcomes pushed by SDK callbacks.
+        let (
+            pending_auth,
+            pending_token,
+            pending_update,
+            rp_failed,
+            rp_succeeded,
+            status_transitioned,
+            saw_disconnected,
+            last_sdk_err,
+        ) = match self.shared.lock() {
+            Ok(mut st) => (
+                st.pending_auth.take(),
+                st.pending_token.take(),
+                st.pending_update_token.take(),
+                std::mem::take(&mut st.rp_failed),
+                std::mem::take(&mut st.rp_succeeded),
+                std::mem::take(&mut st.status_transitioned),
+                std::mem::take(&mut st.saw_disconnected),
+                st.last_sdk_error.clone(),
+            ),
+            Err(_) => (None, None, None, false, false, false, false, None),
+        };
+
+        // Any SDK status transition (including fast Ready -> Reconnecting -> Ready
+        // between ticks) invalidates the remote presence state and requires an immediate re-push.
+        if status_transitioned {
+            self.active = false;
+            self.needs_presence_repush = true;
+        }
+        if rp_succeeded {
+            self.consecutive_rp_failures = 0;
+        }
+
+        if let Some(auth_res) = pending_auth {
+            self.auth_started_at = None;
+            match auth_res {
+                Ok((code, redirect_uri)) => {
+                    let verifier = self.pending_code_verifier.take().unwrap_or_default();
+                    self.state = AuthState::ExchangingToken;
+                    self.state_entered_at = now;
+                    actions.push(SdkAction::ExchangeCode {
+                        code,
+                        redirect_uri,
+                        verifier,
+                    });
+                }
+                Err(err) => {
+                    self.fail_auth(err);
+                }
+            }
+        }
+
+        self.check_auth_timeout_at(now);
+
+        if let Some(token_res) = pending_token {
+            match token_res {
+                TokenExchangeOutcome::Ok {
+                    access_token,
+                    refresh_token,
+                    expires_in,
+                } => {
+                    let expires_at = compute_expires_at(now_unix_secs, expires_in);
+                    rustudio_core::rustudio_settings::set_discord_tokens(
+                        &access_token,
+                        &refresh_token,
+                        expires_at,
+                    );
+                    self.force_token_refresh = false;
+                    self.state = AuthState::UpdatingToken;
+                    self.state_entered_at = now;
+                    actions.push(SdkAction::UpdateToken(access_token));
+                }
+                TokenExchangeOutcome::Err(err) => {
+                    if self.state == AuthState::RefreshingToken {
+                        if is_permanent_token_error(&err) {
+                            log::warn!(
+                                "discord_rpc: refresh token permanently rejected ({err}); clearing saved tokens"
+                            );
+                            rustudio_core::rustudio_settings::clear_discord_tokens();
+                            has_tokens = false;
+                            self.connected_user = None;
+                            self.next_reconnect_at = None;
+                            self.fail_auth(err);
+                        } else {
+                            log::warn!(
+                                "discord_rpc: transient token refresh error ({err}); keeping tokens and retrying"
+                            );
+                            self.schedule_reconnect(now);
+                        }
+                    } else {
+                        self.fail_auth(err);
+                    }
+                }
+            }
+        }
+
+        let mut just_initiated_connect = false;
+        if let Some(update_res) = pending_update {
+            match update_res {
+                Ok(()) => {
+                    self.force_token_refresh = false;
+                    if sdk_status == STATUS_READY {
+                        // Proactive token refresh while already connected.
+                        self.state = AuthState::Connected;
+                        self.state_entered_at = now;
+                        self.needs_presence_repush = true;
+                    } else {
+                        self.state = AuthState::Connecting;
+                        self.state_entered_at = now;
+                        self.next_reconnect_at = None;
+                        just_initiated_connect = true;
+                        actions.push(SdkAction::Connect);
+                    }
+                }
+                Err(err) => {
+                    if !tokens.discord_refresh_token.is_empty() {
+                        if is_permanent_token_error(&err) {
+                            self.force_token_refresh = true;
+                        }
+                        log::warn!(
+                            "discord_rpc: UpdateToken failed ({err}); scheduling reconnect"
+                        );
+                        self.schedule_reconnect(now);
+                    } else {
+                        self.fail_auth(err);
+                    }
+                }
+            }
+        }
+
+        if rp_failed {
+            self.active = false;
+            self.needs_presence_repush = true;
+            self.last_rp_fail = Some(now);
+            self.consecutive_rp_failures = self.consecutive_rp_failures.saturating_add(1);
+            if self.consecutive_rp_failures >= MAX_CONSECUTIVE_RP_FAILURES && has_tokens {
+                log::warn!(
+                    "discord_rpc: {} consecutive Rich Presence failures; forcing clean reconnect",
+                    self.consecutive_rp_failures
+                );
+                self.consecutive_rp_failures = 0;
+                actions.push(SdkAction::Disconnect);
+                self.schedule_reconnect(now);
+            }
+        }
+
+        let in_auth_or_token_op = matches!(
+            self.state,
+            AuthState::Authorizing
+                | AuthState::ExchangingToken
+                | AuthState::RefreshingToken
+                | AuthState::UpdatingToken
+        );
+
+        // Reconcile authoritative SDK status.
+        if sdk_status == STATUS_READY {
+            if !in_auth_or_token_op && self.next_reconnect_at.is_none() {
+                if self.state != AuthState::Connected {
+                    self.needs_presence_repush = true;
+                    self.state = AuthState::Connected;
+                    self.state_entered_at = now;
+                }
+                self.auth_started_at = None;
+                self.reconnect_attempt = 0;
+                self.next_reconnect_at = None;
+                if !self.user_queried {
+                    self.user_queried = true;
+                    actions.push(SdkAction::QueryCurrentUser);
+                }
+                if !self.notified_connected && !self.ever_connected {
+                    self.notified_connected = true;
+                    self.ever_connected = true;
+                    let msg = match self.connected_user.as_deref().filter(|s| !s.is_empty()) {
+                        Some(u) => format!("Connected to Discord as {}", format_user_mention(u)),
+                        None => "Connected to Discord".to_string(),
+                    };
+                    self.push_notice(false, msg);
+                }
+
+                // Proactively refresh the access token before expiry while connected.
+                if now.saturating_duration_since(self.last_token_check) >= TOKEN_CHECK_INTERVAL {
+                    self.last_token_check = now;
+                    if !is_token_valid(
+                        &tokens.discord_access_token,
+                        tokens.discord_token_expires_at,
+                        now_unix_secs,
+                    ) && !tokens.discord_refresh_token.is_empty()
+                    {
+                        log::info!("discord_rpc: access token nearing expiry; proactively refreshing");
+                        self.state = AuthState::RefreshingToken;
+                        self.state_entered_at = now;
+                        actions.push(SdkAction::RefreshToken(
+                            tokens.discord_refresh_token.clone(),
+                        ));
+                    }
+                }
+            }
+        } else if matches!(
+            sdk_status,
+            STATUS_CONNECTING | STATUS_CONNECTED | STATUS_RECONNECTING | STATUS_HTTP_WAIT
+        ) {
+            self.active = false;
+            self.needs_presence_repush = true;
+            if !in_auth_or_token_op && self.state != AuthState::Connecting {
+                self.state = AuthState::Connecting;
+                self.state_entered_at = now;
+            }
+        } else if matches!(sdk_status, STATUS_DISCONNECTED | STATUS_DISCONNECTING) {
+            if self.state == AuthState::Connected {
+                self.active = false;
+                self.needs_presence_repush = true;
+                if has_tokens {
+                    log::warn!("discord_rpc: disconnected while enabled; auto-reconnecting");
+                    self.schedule_reconnect(now);
+                } else {
+                    self.user_queried = false;
+                    self.notified_connected = false;
+                    match last_sdk_err {
+                        Some(err) => self.fail_auth(err),
+                        None => self.state = AuthState::NotConnected,
+                    }
+                }
+            } else if self.state == AuthState::Connecting
+                && self.next_reconnect_at.is_none()
+                && !just_initiated_connect
+                && saw_disconnected
+                && has_tokens
+            {
+                log::warn!("discord_rpc: connect attempt dropped to Disconnected; retrying");
+                self.schedule_reconnect(now);
+            } else if matches!(self.state, AuthState::NotConnected | AuthState::Error(_))
+                && self.next_reconnect_at.is_none()
+                && has_tokens
+            {
+                log::info!("discord_rpc: recovering from idle/error state with saved tokens");
+                self.schedule_reconnect(now);
+            }
+        }
+
+        // Watchdog for stalled active Connecting / RefreshingToken / UpdatingToken operations
+        // (e.g. half-open TCP socket or Android Doze freeze without a callback).
+        if self.next_reconnect_at.is_none() && has_tokens {
+            let elapsed = now.saturating_duration_since(self.state_entered_at);
+            if self.state == AuthState::Connecting
+                && sdk_status != STATUS_READY
+                && elapsed >= CONNECT_TIMEOUT
+            {
+                log::warn!(
+                    "discord_rpc: connect stalled for {}s; disconnecting and retrying",
+                    elapsed.as_secs()
+                );
+                actions.push(SdkAction::Disconnect);
+                self.schedule_reconnect(now);
+            } else if matches!(
+                self.state,
+                AuthState::RefreshingToken | AuthState::UpdatingToken
+            ) && elapsed >= TOKEN_OP_TIMEOUT
+            {
+                log::warn!(
+                    "discord_rpc: token operation ({:?}) stalled for {}s; disconnecting and retrying",
+                    self.state,
+                    elapsed.as_secs()
+                );
+                actions.push(SdkAction::Disconnect);
+                self.schedule_reconnect(now);
+            }
+        }
+
+        // Execute due scheduled reconnect (with capped exponential backoff, forever while enabled).
+        if let Some(due) = self.next_reconnect_at {
+            if now >= due && sdk_status != STATUS_READY {
+                self.next_reconnect_at = None;
+                if !has_tokens {
+                    self.state = AuthState::NotConnected;
+                } else if !self.force_token_refresh
+                    && is_token_valid(
+                        &tokens.discord_access_token,
+                        tokens.discord_token_expires_at,
+                        now_unix_secs,
+                    )
+                {
+                    log::info!("discord_rpc: reconnecting with valid saved access token");
+                    self.state = AuthState::UpdatingToken;
+                    self.state_entered_at = now;
+                    actions.push(SdkAction::UpdateToken(tokens.discord_access_token.clone()));
+                } else if !tokens.discord_refresh_token.is_empty() {
+                    log::info!("discord_rpc: refreshing access token for reconnect");
+                    self.force_token_refresh = false;
+                    self.state = AuthState::RefreshingToken;
+                    self.state_entered_at = now;
+                    actions.push(SdkAction::RefreshToken(
+                        tokens.discord_refresh_token.clone(),
+                    ));
+                } else {
+                    rustudio_core::rustudio_settings::clear_discord_tokens();
+                    self.connected_user = None;
+                    self.fail_auth("Discord session expired; please reconnect".to_string());
+                }
+            }
+        }
+
+        // Push Rich Presence once Ready, outside retry cooldown, and whenever:
+        // - not yet active
+        // - reconnect/status-transition/resume requested an immediate re-push
+        // - periodic refresh interval elapsed (60s)
+        // - details or state changed
+        let cooldown_ok = self
+            .last_rp_fail
+            .map_or(true, |t| now.saturating_duration_since(t) >= RP_RETRY_COOLDOWN);
+        let periodic_due = self
+            .last_rp_sent
+            .map_or(true, |t| now.saturating_duration_since(t) >= PRESENCE_REFRESH_INTERVAL);
+        if sdk_status == STATUS_READY && cooldown_ok && self.next_reconnect_at.is_none() {
+            if !self.active
+                || self.needs_presence_repush
+                || periodic_due
+                || self.last_details != details
+                || self.last_state != state
+            {
+                self.last_details = details.to_string();
+                self.last_state = state.to_string();
+                self.active = true;
+                self.needs_presence_repush = false;
+                self.last_rp_sent = Some(now);
+                actions.push(SdkAction::PushPresence {
+                    details: details.to_string(),
+                    state: state.to_string(),
+                    start_ms: self.session_start_ms,
+                });
+            }
+        }
+
+        actions
+    }
+
     /// Drives the OAuth2 PKCE + connection state machine, polls `Discord_RunCallbacks`,
     /// and pushes Rich Presence updates once `Discord_Client_GetStatus == 3 (Ready)`.
     pub fn tick(&mut self, enabled: bool, place_name: Option<&str>) {
         if !enabled {
-            if self.active || self.state != AuthState::NotConnected {
+            if self.active || self.state != AuthState::NotConnected || self.next_reconnect_at.is_some()
+            {
                 self.clear();
             }
             return;
@@ -1038,27 +1594,11 @@ impl DiscordRpc {
                 return;
             }
 
-            // On first enabled tick, restore persisted OAuth tokens if present.
-            if !self.bootstrapped_tokens {
-                self.bootstrapped_tokens = true;
-                let tokens = rustudio_core::rustudio_settings::discord_tokens();
-                if !tokens.discord_username.is_empty() && self.connected_user.is_none() {
-                    self.connected_user = Some(tokens.discord_username.clone());
-                }
-                let now = unix_now_secs();
-                if is_token_valid(&tokens.discord_access_token, tokens.discord_token_expires_at, now)
-                {
-                    log::info!("discord_rpc: using saved access token");
-                    self.call_update_token(&tokens.discord_access_token);
-                } else if !tokens.discord_refresh_token.is_empty() {
-                    log::info!("discord_rpc: saved access token expired; refreshing");
-                    self.call_refresh_token(&tokens.discord_refresh_token);
-                }
-            }
-
-            // Poll Discord_RunCallbacks frequently during auth/connect, ~250ms when ready/idle.
-            if self.last_poll.elapsed() >= self.state.poll_interval() {
-                self.last_poll = Instant::now();
+            let now = Instant::now();
+            // Poll Discord_RunCallbacks immediately after a resume gap or on schedule.
+            let resumed = now.saturating_duration_since(self.last_tick) >= RESUME_GAP_THRESHOLD;
+            if resumed || self.last_poll.elapsed() >= self.state.poll_interval() {
+                self.last_poll = now;
                 if let Some(lib) = self.lib.as_ref() {
                     unsafe {
                         (lib.run_callbacks)();
@@ -1066,32 +1606,53 @@ impl DiscordRpc {
                 }
             }
 
-            // Drain callback outcomes pushed by SDK callbacks.
-            let (pending_auth, pending_token, pending_update, rp_failed, last_sdk_err) = {
-                match self.shared.lock() {
-                    Ok(mut st) => (
-                        st.pending_auth.take(),
-                        st.pending_token.take(),
-                        st.pending_update_token.take(),
-                        std::mem::take(&mut st.rp_failed),
-                        st.last_sdk_error.clone(),
-                    ),
-                    Err(_) => (None, None, None, false, None),
-                }
+            let sdk_status = if let (Some(lib), Some(client)) =
+                (self.lib.as_ref(), self.client.as_mut())
+            {
+                unsafe { (lib.client_get_status)(client) }
+            } else {
+                STATUS_DISCONNECTED
             };
 
-            if let Some(auth_res) = pending_auth {
-                self.auth_started_at = None;
-                match auth_res {
-                    Ok((code, redirect_uri)) => {
-                        let verifier = self.pending_code_verifier.take().unwrap_or_default();
+            let tokens = rustudio_core::rustudio_settings::discord_tokens();
+            let actions =
+                self.step_state_machine(now, unix_now_secs(), sdk_status, &details, &state, &tokens);
+
+            for action in actions {
+                match action {
+                    SdkAction::UpdateToken(access_token) => {
+                        self.call_update_token(&access_token);
+                    }
+                    SdkAction::RefreshToken(refresh_token) => {
+                        self.call_refresh_token(&refresh_token);
+                    }
+                    SdkAction::Connect => {
+                        if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut())
+                        {
+                            unsafe {
+                                (lib.client_connect)(client);
+                            }
+                        }
+                    }
+                    SdkAction::Disconnect => {
+                        if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut())
+                        {
+                            unsafe {
+                                (lib.client_disconnect)(client);
+                            }
+                        }
+                    }
+                    SdkAction::ExchangeCode {
+                        code,
+                        redirect_uri,
+                        verifier,
+                    } => {
                         if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut())
                         {
                             let mut code_b = code.into_bytes();
                             let mut ver_b = verifier.into_bytes();
                             let mut redir_b = redirect_uri.into_bytes();
                             let ud = ffi::clone_shared_raw(&self.shared);
-                            self.state = AuthState::ExchangingToken;
                             unsafe {
                                 (lib.client_get_token)(
                                     client,
@@ -1106,142 +1667,51 @@ impl DiscordRpc {
                             }
                         }
                     }
-                    Err(err) => {
-                        self.fail_auth(err);
+                    SdkAction::QueryCurrentUser => {
+                        self.query_current_user();
                     }
-                }
-            }
-
-            self.check_auth_timeout();
-
-            if let Some(token_res) = pending_token {
-                match token_res {
-                    TokenExchangeOutcome::Ok {
-                        access_token,
-                        refresh_token,
-                        expires_in,
+                    SdkAction::PushPresence {
+                        details,
+                        state,
+                        start_ms,
                     } => {
-                        let expires_at = compute_expires_at(unix_now_secs(), expires_in);
-                        rustudio_core::rustudio_settings::set_discord_tokens(
-                            &access_token,
-                            &refresh_token,
-                            expires_at,
-                        );
-                        self.call_update_token(&access_token);
-                    }
-                    TokenExchangeOutcome::Err(err) => {
-                        if self.state == AuthState::RefreshingToken {
-                            rustudio_core::rustudio_settings::clear_discord_tokens();
-                            self.connected_user = None;
-                        }
-                        self.fail_auth(err);
-                    }
-                }
-            }
-
-            if let Some(update_res) = pending_update {
-                match update_res {
-                    Ok(()) => {
                         if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut())
                         {
-                            self.state = AuthState::Connecting;
                             unsafe {
-                                (lib.client_connect)(client);
+                                let mut act = ffi::DiscordActivity {
+                                    opaque: std::ptr::null_mut(),
+                                };
+                                (lib.activity_init)(&mut act);
+                                (lib.activity_set_type)(&mut act, ffi::ACTIVITY_TYPE_PLAYING);
+
+                                let mut details_bytes = details.into_bytes();
+                                let mut details_str =
+                                    ffi::DiscordString::from_bytes(&mut details_bytes);
+                                (lib.activity_set_details)(&mut act, &mut details_str);
+
+                                let mut state_bytes = state.into_bytes();
+                                let mut state_str =
+                                    ffi::DiscordString::from_bytes(&mut state_bytes);
+                                (lib.activity_set_state)(&mut act, &mut state_str);
+
+                                let mut ts = ffi::DiscordActivityTimestamps {
+                                    opaque: std::ptr::null_mut(),
+                                };
+                                (lib.timestamps_init)(&mut ts);
+                                (lib.timestamps_set_start)(&mut ts, start_ms);
+                                (lib.activity_set_timestamps)(&mut act, &mut ts);
+                                (lib.timestamps_drop)(&mut ts);
+
+                                let ud = ffi::clone_shared_raw(&self.shared);
+                                (lib.client_update_rp)(
+                                    client,
+                                    &mut act,
+                                    Some(ffi::on_update_rp),
+                                    Some(ffi::free_shared_arc),
+                                    ud,
+                                );
+                                (lib.activity_drop)(&mut act);
                             }
-                        }
-                    }
-                    Err(err) => {
-                        self.fail_auth(err);
-                    }
-                }
-            }
-
-            if rp_failed {
-                self.active = false;
-                self.last_details.clear();
-                self.last_state.clear();
-                self.last_rp_fail = Some(Instant::now());
-            }
-
-            // Query authoritative SDK status.
-            let sdk_status = if let (Some(lib), Some(client)) =
-                (self.lib.as_ref(), self.client.as_mut())
-            {
-                unsafe { (lib.client_get_status)(client) }
-            } else {
-                STATUS_DISCONNECTED
-            };
-
-            if sdk_status == STATUS_READY {
-                self.state = AuthState::Connected;
-                self.auth_started_at = None;
-                if !self.user_queried {
-                    self.query_current_user();
-                }
-                if !self.notified_connected {
-                    self.notified_connected = true;
-                    let msg = match self.connected_user.as_deref().filter(|s| !s.is_empty()) {
-                        Some(u) => format!("Connected to Discord as {}", format_user_mention(u)),
-                        None => "Connected to Discord".to_string(),
-                    };
-                    self.push_notice(false, msg);
-                }
-            } else if matches!(sdk_status, STATUS_CONNECTING | STATUS_CONNECTED | STATUS_RECONNECTING | STATUS_HTTP_WAIT)
-                && !matches!(self.state, AuthState::Authorizing | AuthState::ExchangingToken | AuthState::RefreshingToken | AuthState::UpdatingToken)
-            {
-                self.state = AuthState::Connecting;
-            } else if sdk_status == STATUS_DISCONNECTED && self.state == AuthState::Connected {
-                self.active = false;
-                self.user_queried = false;
-                self.notified_connected = false;
-                match last_sdk_err {
-                    Some(err) => self.fail_auth(err),
-                    None => self.state = AuthState::NotConnected,
-                }
-            }
-
-            // Only push Rich Presence once status == 3 (Ready) and outside any retry cooldown.
-            let cooldown_ok = self
-                .last_rp_fail
-                .map_or(true, |t| t.elapsed() >= RP_RETRY_COOLDOWN);
-            if sdk_status == STATUS_READY && cooldown_ok {
-                if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut()) {
-                    if !self.active || self.last_details != details || self.last_state != state {
-                        self.last_details = details.clone();
-                        self.last_state = state.clone();
-                        self.active = true;
-                        unsafe {
-                            let mut act = ffi::DiscordActivity {
-                                opaque: std::ptr::null_mut(),
-                            };
-                            (lib.activity_init)(&mut act);
-                            (lib.activity_set_type)(&mut act, ffi::ACTIVITY_TYPE_PLAYING);
-
-                            let mut details_bytes = details.into_bytes();
-                            let mut details_str = ffi::DiscordString::from_bytes(&mut details_bytes);
-                            (lib.activity_set_details)(&mut act, &mut details_str);
-
-                            let mut state_bytes = state.into_bytes();
-                            let mut state_str = ffi::DiscordString::from_bytes(&mut state_bytes);
-                            (lib.activity_set_state)(&mut act, &mut state_str);
-
-                            let mut ts = ffi::DiscordActivityTimestamps {
-                                opaque: std::ptr::null_mut(),
-                            };
-                            (lib.timestamps_init)(&mut ts);
-                            (lib.timestamps_set_start)(&mut ts, self.session_start_ms);
-                            (lib.activity_set_timestamps)(&mut act, &mut ts);
-                            (lib.timestamps_drop)(&mut ts);
-
-                            let ud = ffi::clone_shared_raw(&self.shared);
-                            (lib.client_update_rp)(
-                                client,
-                                &mut act,
-                                Some(ffi::on_update_rp),
-                                Some(ffi::free_shared_arc),
-                                ud,
-                            );
-                            (lib.activity_drop)(&mut act);
                         }
                     }
                 }
@@ -1264,19 +1734,31 @@ impl DiscordRpc {
 
     pub fn clear(&mut self) {
         self.active = false;
+        self.needs_presence_repush = false;
         self.last_details.clear();
         self.last_state.clear();
+        self.last_rp_sent = None;
+        self.last_rp_fail = None;
+        self.consecutive_rp_failures = 0;
+        self.reconnect_attempt = 0;
+        self.next_reconnect_at = None;
+        self.force_token_refresh = false;
         self.bootstrapped_tokens = false;
         self.pending_code_verifier = None;
         self.user_queried = false;
         self.notified_connected = false;
+        self.ever_connected = false;
         self.auth_started_at = None;
         self.state = AuthState::NotConnected;
+        self.state_entered_at = Instant::now();
         if let Ok(mut st) = self.shared.lock() {
             st.pending_auth = None;
             st.pending_token = None;
             st.pending_update_token = None;
             st.rp_failed = false;
+            st.rp_succeeded = false;
+            st.status_transitioned = false;
+            st.saw_disconnected = false;
             st.last_sdk_error = None;
         }
         #[cfg(target_os = "android")]
@@ -1441,5 +1923,491 @@ mod tests {
             rustudio_core::rustudio_settings::discord_tokens(),
             rustudio_core::rustudio_settings::DiscordTokens::default()
         );
+    }
+
+    fn valid_tokens(now_unix: u64) -> rustudio_core::rustudio_settings::DiscordTokens {
+        rustudio_core::rustudio_settings::DiscordTokens {
+            discord_access_token: "access_ok".to_string(),
+            discord_refresh_token: "refresh_ok".to_string(),
+            discord_token_expires_at: now_unix + 3600,
+            discord_username: "alice".to_string(),
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_is_exponential_and_capped_indefinitely() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(8));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(15));
+        assert_eq!(reconnect_backoff(4), Duration::from_secs(30));
+        assert_eq!(reconnect_backoff(10), Duration::from_secs(30));
+        assert_eq!(reconnect_backoff(1000), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn disconnect_triggers_auto_reconnect_and_re_broadcasts_cached_presence() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+
+        // Bootstrap with valid token -> UpdateToken.
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(actions, vec![SdkAction::UpdateToken("access_ok".to_string())]);
+        assert_eq!(rpc.state, AuthState::UpdatingToken);
+
+        // UpdateToken succeeds -> Connect.
+        rpc.shared.lock().unwrap().pending_update_token = Some(Ok(()));
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_millis(50),
+            unix0,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(actions, vec![SdkAction::Connect]);
+        assert_eq!(rpc.state, AuthState::Connecting);
+
+        // SDK becomes Ready -> QueryCurrentUser + PushPresence, one-shot connected notice.
+        let t_ready = t0 + Duration::from_millis(200);
+        let actions = rpc.step_state_machine(
+            t_ready,
+            unix0,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connected);
+        assert!(actions.contains(&SdkAction::QueryCurrentUser));
+        assert!(actions.contains(&SdkAction::PushPresence {
+            details: "Editing Baseplate".to_string(),
+            state: "RustudioAndroid".to_string(),
+            start_ms: rpc.session_start_ms,
+        }));
+        assert!(rpc.take_notice().is_some());
+
+        // Network drops -> STATUS_DISCONNECTED. Must schedule reconnect with 2s backoff
+        // and NOT emit an error notice or drop tokens.
+        let t_drop = t_ready + Duration::from_secs(5);
+        let actions = rpc.step_state_machine(
+            t_drop,
+            unix0 + 5,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert_eq!(rpc.reconnect_attempt, 1);
+        assert_eq!(rpc.next_reconnect_at, Some(t_drop + Duration::from_secs(2)));
+        assert!(rpc.take_notice().is_none());
+
+        // Before backoff elapses -> still waiting.
+        let actions = rpc.step_state_machine(
+            t_drop + Duration::from_secs(1),
+            unix0 + 6,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.is_empty());
+
+        // Backoff elapses -> immediately retries UpdateToken -> Connect.
+        let t_retry = t_drop + Duration::from_secs(2);
+        let actions = rpc.step_state_machine(
+            t_retry,
+            unix0 + 7,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(actions, vec![SdkAction::UpdateToken("access_ok".to_string())]);
+
+        // Reconnect succeeds -> STATUS_READY resets backoff and IMMEDIATELY re-pushes
+        // cached presence with original session_start_ms, without spamming notices.
+        rpc.shared.lock().unwrap().pending_update_token = Some(Ok(()));
+        let _ = rpc.step_state_machine(
+            t_retry + Duration::from_millis(50),
+            unix0 + 7,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        let actions = rpc.step_state_machine(
+            t_retry + Duration::from_millis(200),
+            unix0 + 7,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connected);
+        assert_eq!(rpc.reconnect_attempt, 0);
+        assert_eq!(rpc.next_reconnect_at, None);
+        assert!(actions.contains(&SdkAction::PushPresence {
+            details: "Editing Baseplate".to_string(),
+            state: "RustudioAndroid".to_string(),
+            start_ms: rpc.session_start_ms,
+        }));
+        assert!(rpc.take_notice().is_none());
+    }
+
+    #[test]
+    fn fast_internal_sdk_reconnect_and_periodic_refresh_repush_presence() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Initial Ready push.
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Obby",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+
+        // Steady tick 1s later -> no redundant push.
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_secs(1),
+            unix0 + 1,
+            STATUS_READY,
+            "Editing Obby",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(!actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+
+        // Fast internal SDK reconnect (Ready -> Reconnecting -> Ready between ticks):
+        // status_transitioned flag MUST force immediate re-broadcast of unchanged presence.
+        rpc.shared.lock().unwrap().status_transitioned = true;
+        let t_reconn = t0 + Duration::from_secs(2);
+        let actions = rpc.step_state_machine(
+            t_reconn,
+            unix0 + 2,
+            STATUS_READY,
+            "Editing Obby",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(
+            actions,
+            vec![SdkAction::PushPresence {
+                details: "Editing Obby".to_string(),
+                state: "RustudioAndroid".to_string(),
+                start_ms: rpc.session_start_ms,
+            }]
+        );
+
+        // Periodic refresh after PRESENCE_REFRESH_INTERVAL (60s) -> re-broadcasts presence.
+        // Keep last_tick advancing in 5s steps so resume-gap detection does not trigger.
+        for step in 1..12 {
+            let cur = t_reconn + Duration::from_secs(step * 5);
+            let a = rpc.step_state_machine(
+                cur,
+                unix0 + 2 + step * 5,
+                STATUS_READY,
+                "Editing Obby",
+                "RustudioAndroid",
+                &toks,
+            );
+            assert!(!a.iter().any(|x| matches!(x, SdkAction::PushPresence { .. })));
+        }
+        let t_periodic = t_reconn + PRESENCE_REFRESH_INTERVAL;
+        let actions = rpc.step_state_machine(
+            t_periodic,
+            unix0 + 2 + PRESENCE_REFRESH_INTERVAL.as_secs(),
+            STATUS_READY,
+            "Editing Obby",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(
+            actions,
+            vec![SdkAction::PushPresence {
+                details: "Editing Obby".to_string(),
+                state: "RustudioAndroid".to_string(),
+                start_ms: rpc.session_start_ms,
+            }]
+        );
+    }
+
+    #[test]
+    fn zombie_session_rp_failures_and_stalled_connect_watchdog_force_reconnect() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Connected & Ready.
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Arena",
+            "RustudioAndroid",
+            &toks,
+        );
+
+        // Simulate MAX_CONSECUTIVE_RP_FAILURES consecutive UpdateRichPresence failures
+        // while SDK still claims STATUS_READY (zombie socket).
+        let mut now = t0;
+        for i in 1..MAX_CONSECUTIVE_RP_FAILURES {
+            now += RP_RETRY_COOLDOWN;
+            rpc.shared.lock().unwrap().rp_failed = true;
+            let actions = rpc.step_state_machine(
+                now,
+                unix0 + (i as u64) * 3,
+                STATUS_READY,
+                "Editing Arena",
+                "RustudioAndroid",
+                &toks,
+            );
+            assert!(!actions.contains(&SdkAction::Disconnect));
+        }
+
+        // The 3rd consecutive failure forces Disconnect + backoff reconnect.
+        now += RP_RETRY_COOLDOWN;
+        rpc.shared.lock().unwrap().rp_failed = true;
+        let actions = rpc.step_state_machine(
+            now,
+            unix0 + 12,
+            STATUS_READY,
+            "Editing Arena",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.contains(&SdkAction::Disconnect));
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert!(rpc.next_reconnect_at.is_some());
+
+        // Now test stalled Connecting watchdog (CONNECT_TIMEOUT).
+        let mut rpc2 = DiscordRpc::default();
+        rpc2.bootstrapped_tokens = true;
+        rpc2.state = AuthState::Connecting;
+        rpc2.state_entered_at = t0;
+        rpc2.last_tick = t0 + CONNECT_TIMEOUT - Duration::from_secs(1);
+        let actions = rpc2.step_state_machine(
+            t0 + CONNECT_TIMEOUT,
+            unix0 + CONNECT_TIMEOUT.as_secs(),
+            STATUS_CONNECTING,
+            "Editing Arena",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(actions, vec![SdkAction::Disconnect]);
+        assert!(rpc2.next_reconnect_at.is_some());
+    }
+
+    #[test]
+    fn transient_refresh_error_preserves_tokens_while_permanent_error_clears_them() {
+        rustudio_core::rustudio_settings::set_discord_tokens("old_acc", "old_ref", 100);
+        let unix0 = 1_700_000_000u64;
+        let expired_toks = rustudio_core::rustudio_settings::DiscordTokens {
+            discord_access_token: "old_acc".to_string(),
+            discord_refresh_token: "old_ref".to_string(),
+            discord_token_expires_at: 100,
+            discord_username: "alice".to_string(),
+        };
+
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        // Bootstrap sees expired access token -> RefreshToken.
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_DISCONNECTED,
+            "Editing Map",
+            "RustudioAndroid",
+            &expired_toks,
+        );
+        assert_eq!(actions, vec![SdkAction::RefreshToken("old_ref".to_string())]);
+        assert_eq!(rpc.state, AuthState::RefreshingToken);
+
+        // Transient network error (DNS/timeout): tokens MUST NOT be cleared; backoff scheduled.
+        rpc.shared.lock().unwrap().pending_token =
+            Some(TokenExchangeOutcome::Err("network timeout (code 503)".to_string()));
+        let t1 = t0 + Duration::from_secs(1);
+        let _ = rpc.step_state_machine(
+            t1,
+            unix0 + 1,
+            STATUS_DISCONNECTED,
+            "Editing Map",
+            "RustudioAndroid",
+            &expired_toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert!(rpc.next_reconnect_at.is_some());
+        assert_eq!(
+            rustudio_core::rustudio_settings::discord_tokens().discord_refresh_token,
+            "old_ref"
+        );
+        assert!(!rpc.auth_failed_without_tokens());
+
+        // Permanent revocation error (invalid_grant): tokens MUST be cleared and auth failed.
+        rpc.next_reconnect_at = None;
+        rpc.state = AuthState::RefreshingToken;
+        rpc.shared.lock().unwrap().pending_token =
+            Some(TokenExchangeOutcome::Err("invalid_grant (code 400)".to_string()));
+        let t2 = t1 + Duration::from_secs(1);
+        let _ = rpc.step_state_machine(
+            t2,
+            unix0 + 2,
+            STATUS_DISCONNECTED,
+            "Editing Map",
+            "RustudioAndroid",
+            &expired_toks,
+        );
+        assert!(matches!(rpc.state, AuthState::Error(_)));
+        assert!(rpc.auth_failed_without_tokens());
+        assert!(rustudio_core::rustudio_settings::discord_tokens()
+            .discord_refresh_token
+            .is_empty());
+    }
+
+    #[test]
+    fn resume_gap_wakes_backoff_and_re_broadcasts_and_repaint_interval_stays_alive() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Connected -> idle repaint interval must stay alive (500ms) when enabled.
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing City",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.next_repaint_interval(true), Some(REPAINT_INTERVAL_IDLE));
+        assert_eq!(rpc.next_repaint_interval(false), None);
+
+        // Simulate Android background/Doze sleep > RESUME_GAP_THRESHOLD while still Ready.
+        let t_resume = t0 + RESUME_GAP_THRESHOLD + Duration::from_secs(5);
+        let actions = rpc.step_state_machine(
+            t_resume,
+            unix0 + 15,
+            STATUS_READY,
+            "Editing City",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(
+            actions,
+            vec![SdkAction::PushPresence {
+                details: "Editing City".to_string(),
+                state: "RustudioAndroid".to_string(),
+                start_ms: rpc.session_start_ms,
+            }]
+        );
+
+        // Simulate waiting in long 30s backoff then resuming from background -> wakes immediately.
+        rpc.state = AuthState::Connecting;
+        rpc.reconnect_attempt = 5;
+        rpc.next_reconnect_at = Some(t_resume + Duration::from_secs(30));
+        rpc.last_tick = t_resume;
+        let t_resume2 = t_resume + RESUME_GAP_THRESHOLD + Duration::from_secs(2);
+        let actions = rpc.step_state_machine(
+            t_resume2,
+            unix0 + 27,
+            STATUS_DISCONNECTED,
+            "Editing City",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.reconnect_attempt, 0);
+        assert_eq!(actions, vec![SdkAction::UpdateToken("access_ok".to_string())]);
+    }
+
+    #[test]
+    fn proactive_token_refresh_while_connected_updates_token_without_dropping() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Initial connection.
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Game",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connected);
+
+        // Advance time so token is inside TOKEN_EXPIRY_MARGIN_SECS and TOKEN_CHECK_INTERVAL elapsed.
+        let nearing_expiry_toks = rustudio_core::rustudio_settings::DiscordTokens {
+            discord_access_token: "access_ok".to_string(),
+            discord_refresh_token: "refresh_ok".to_string(),
+            discord_token_expires_at: unix0 + 30 + TOKEN_EXPIRY_MARGIN_SECS - 5,
+            discord_username: "alice".to_string(),
+        };
+        rpc.last_tick = t0 + TOKEN_CHECK_INTERVAL - Duration::from_secs(1);
+        let t_check = t0 + TOKEN_CHECK_INTERVAL;
+        let actions = rpc.step_state_machine(
+            t_check,
+            unix0 + 30,
+            STATUS_READY,
+            "Editing Game",
+            "RustudioAndroid",
+            &nearing_expiry_toks,
+        );
+        assert_eq!(actions, vec![SdkAction::RefreshToken("refresh_ok".to_string())]);
+        assert_eq!(rpc.state, AuthState::RefreshingToken);
+
+        // Refresh succeeds -> UpdateToken.
+        rpc.shared.lock().unwrap().pending_token = Some(TokenExchangeOutcome::Ok {
+            access_token: "fresh_acc".to_string(),
+            refresh_token: "fresh_ref".to_string(),
+            expires_in: 604_800,
+        });
+        let actions = rpc.step_state_machine(
+            t_check + Duration::from_millis(100),
+            unix0 + 30,
+            STATUS_READY,
+            "Editing Game",
+            "RustudioAndroid",
+            &nearing_expiry_toks,
+        );
+        assert_eq!(actions, vec![SdkAction::UpdateToken("fresh_acc".to_string())]);
+
+        // UpdateToken succeeds while still STATUS_READY -> stays Connected and re-pushes presence.
+        rpc.shared.lock().unwrap().pending_update_token = Some(Ok(()));
+        let actions = rpc.step_state_machine(
+            t_check + Duration::from_millis(200),
+            unix0 + 30,
+            STATUS_READY,
+            "Editing Game",
+            "RustudioAndroid",
+            &nearing_expiry_toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connected);
+        assert!(actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+        rustudio_core::rustudio_settings::clear_discord_tokens();
     }
 }

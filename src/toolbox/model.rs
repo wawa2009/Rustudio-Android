@@ -386,6 +386,7 @@ pub fn parse_develop(v: &Value) -> Vec<Asset> {
                 created: s(e, "created"),
                 updated: s(e, "updated"),
                 price: Price::Free,
+                detailed: true,
                 ..Default::default()
             })
         })

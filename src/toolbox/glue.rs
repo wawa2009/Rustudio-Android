@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use glam::Vec3;
-use rbx_dom_weak::types::{Ref, UDim, UDim2, Variant};
+use rbx_dom_weak::types::{Content, Ref, UDim, UDim2, Variant};
 use rbx_dom_weak::InstanceBuilder;
 
 use super::categories::Kind;
@@ -208,17 +208,21 @@ impl Editor {
             }
             Prepared::Sound => {
                 let parent = explicit.or(sel_first).unwrap_or(ws);
+                let uri = format!("rbxassetid://{id}");
                 let b = InstanceBuilder::new("Sound")
                     .with_name(name.clone())
-                    .with_property("SoundId", Variant::ContentId(format!("rbxassetid://{id}").into()))
+                    .with_property("SoundId", Variant::ContentId(uri.clone().into()))
+                    .with_property("AudioContent", Variant::Content(Content::from_uri(uri)))
                     .with_property("SourceAssetId", source_id);
                 self.toolbox_insert_built(vec![(b, parent)], &label)
             }
             Prepared::Video => {
                 let parent = explicit.or(sel_first).unwrap_or(ws);
+                let uri = format!("rbxassetid://{id}");
                 let b = InstanceBuilder::new("VideoFrame")
                     .with_name(name.clone())
-                    .with_property("Video", Variant::ContentId(format!("rbxassetid://{id}").into()))
+                    .with_property("Video", Variant::ContentId(uri.clone().into()))
+                    .with_property("VideoContent", Variant::Content(Content::from_uri(uri)))
                     .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))))
                     .with_property("SourceAssetId", source_id);
                 self.toolbox_insert_built(vec![(b, parent)], &label)
@@ -247,24 +251,75 @@ impl Editor {
                             }
                         }
                     }
-                    let bytes = match insert::encode(&dom, &roots) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.error(format!("Toolbox failed to encode asset {id}: {e}"));
-                            self.toolbox.harness.insert(format!("insert_{id}"), serde_json::json!({"ok": false, "error": e}));
-                            return;
-                        }
-                    };
-                    let refs = self.game.doc.paste_groups(vec![(bytes, parent)], &label);
+                    let refs = self.game.doc.paste_dom_groups(dom, vec![(roots, parent)], &label);
                     self.select(refs.clone());
                     refs
                 } else {
+                    let is_anim_asset = kind == Kind::Animation
+                        || (!roots.is_empty()
+                            && roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                })
+                            })
+                            && !roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    rustudio_core::doc::is_a(d.class.as_str(), "BasePart")
+                                })
+                            }));
+                    if is_anim_asset && explicit.is_none() && tool_parent.is_none() {
+                        // When a rig Model (or any part inside it) is selected, place the
+                        // animation into its AnimSaves folder (creating AnimSaves in one undo step).
+                        let selected_rig = sel_first.and_then(|start| {
+                            let mut cur = start;
+                            while cur.is_some() {
+                                if crate::studio_panels::anim_editor::is_rig_model_ref(&self.game.doc, cur) {
+                                    return Some(cur);
+                                }
+                                cur = self.game.doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+                            }
+                            None
+                        });
+                        let (paste_roots, target_parent) = if let Some(rig_r) = selected_rig {
+                            let existing_saves = self.game.doc.dom.get_by_ref(rig_r).and_then(|i| {
+                                i.children().iter().copied().find(|&c| {
+                                    self.game.doc.dom.get_by_ref(c).is_some_and(|ci| ci.name == "AnimSaves")
+                                })
+                            });
+                            if let Some(saves_r) = existing_saves {
+                                (roots, saves_r)
+                            } else {
+                                let dom_root = dom.root_ref();
+                                let saves_in_dom = dom.insert(dom_root, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+                                for r in &roots {
+                                    dom.transfer_within(*r, saves_in_dom);
+                                }
+                                (vec![saves_in_dom], rig_r)
+                            }
+                        } else {
+                            (roots, ws)
+                        };
+                        let refs = self.game.doc.paste_dom_groups(dom, vec![(paste_roots, target_parent)], &label);
+                        if !refs.is_empty() {
+                            self.select(refs.clone());
+                            // Auto-load into the Animation Editor if a KeyframeSequence/CurveAnimation was inserted.
+                            let clip_r = refs.iter().find_map(|&r| {
+                                self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                        .then_some(d.referent())
+                                })
+                            });
+                            if let Some(cr) = clip_r {
+                                self.select_imported_clip(cr);
+                            }
+                        }
+                        refs
+                    } else {
                     let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
                     let terrain = self.game.doc.workspace().and_then(|w| self.game.doc.find_child(w, "Terrain"));
                     let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
                     let world_parent = tool_parent.or(explicit).unwrap_or(ws);
                     let mut world = Vec::new();
-                    let mut groups: Vec<(Vec<u8>, Ref)> = Vec::new();
                     let mut light = Vec::new();
                     let mut terr = Vec::new();
                     let mut mats = Vec::new();
@@ -305,46 +360,66 @@ impl Editor {
                             _ => world.push(*r),
                         }
                     }
-                    // Placement: only what goes into Workspace, and not when it
-                    // was dropped on an Explorer row (Studio keeps the
-                    // model's own position there).
+                    // Placement: only what goes into Workspace (excluding non-Workspace
+                    // service containers like ReplicatedStorage/ServerStorage/StarterGui),
+                    // and not when dropped on an Explorer row (Studio keeps the model's
+                    // own position there).
                     let in_world = explicit.is_none() && tool_parent.is_none_or(|p| p == ws);
                     if in_world && !world.is_empty() {
-                        if let Some((lo, hi)) = insert::aabb(&dom, &world) {
-                            let to = match target {
-                                Target::Drop { at: Some(p), .. } => {
-                                    if self.game.snap_move { insert::snap(p, self.game.move_inc) } else { p }
-                                }
-                                Target::Drop { at: None, ray_origin, ray_dir, .. } => ray_origin + ray_dir * 64.0,
-                                _ => self.toolbox_insert_point(),
-                            };
-                            let boxes = self.world_boxes();
-                            let d = insert::move_to(lo, hi, to, &boxes);
-                            insert::translate(&mut dom, &world, d);
-                        }
-                    }
-                    for (refs_group, target_parent) in [
-                        (&world, world_parent),
-                        (&light, lighting.unwrap_or(ws)),
-                        (&terr, terrain.unwrap_or(ws)),
-                        (&mats, material.unwrap_or(ws)),
-                    ] {
-                        if !refs_group.is_empty() {
-                            match insert::encode(&dom, refs_group) {
-                                Ok(b) => groups.push((b, target_parent)),
-                                Err(e) => {
-                                    self.error(format!("Toolbox failed to encode asset {id}: {e}"));
-                                    self.toolbox.harness.insert(format!("insert_{id}"), serde_json::json!({"ok": false, "error": e}));
-                                    return;
-                                }
+                        let placeable: Vec<Ref> = world
+                            .iter()
+                            .copied()
+                            .filter(|r| {
+                                dom.get_by_ref(*r).is_some_and(|i| {
+                                    let class = i.class.as_str();
+                                    !rustudio_core::doc::is_service(class) || class == "Workspace"
+                                })
+                            })
+                            .collect();
+                        if !placeable.is_empty() {
+                            if let Some((lo, hi)) = insert::aabb(&dom, &placeable) {
+                                let to = match target {
+                                    Target::Drop { at: Some(p), .. } => {
+                                        if self.game.snap_move { insert::snap(p, self.game.move_inc) } else { p }
+                                    }
+                                    Target::Drop { at: None, ray_origin, ray_dir, .. } => ray_origin + ray_dir * 64.0,
+                                    _ => self.toolbox_insert_point(),
+                                };
+                                let boxes = self.world_boxes();
+                                let d = insert::move_to(lo, hi, to, &boxes);
+                                insert::translate(&mut dom, &placeable, d);
                             }
                         }
                     }
-                    let refs = self.game.doc.paste_groups(groups, &label);
+                    let mut groups: Vec<(Vec<Ref>, Ref)> = Vec::new();
+                    for (refs_group, target_parent) in [
+                        (world, world_parent),
+                        (light, lighting.unwrap_or(ws)),
+                        (terr, terrain.unwrap_or(ws)),
+                        (mats, material.unwrap_or(ws)),
+                    ] {
+                        if !refs_group.is_empty() {
+                            groups.push((refs_group, target_parent));
+                        }
+                    }
+                    let refs = self.game.doc.paste_dom_groups(dom, groups, &label);
                     if !refs.is_empty() {
                         self.select(refs.clone());
+                        // Auto-load into the Animation Editor whenever an inserted Toolbox asset
+                        // contains a KeyframeSequence or CurveAnimation (including Rig+Animation
+                        // bundles like "Best Walk Animation R6" / "Best Run Animation R6").
+                        let clip_r = refs.iter().find_map(|&r| {
+                            self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                    .then_some(d.referent())
+                            })
+                        });
+                        if let Some(cr) = clip_r {
+                            self.select_imported_clip(cr);
+                        }
                     }
                     refs
+                    }
                 }
             }
         };
@@ -400,20 +475,14 @@ impl Editor {
     }
 
     fn toolbox_insert_built(&mut self, items: Vec<(InstanceBuilder, Ref)>, label: &str) -> Vec<Ref> {
-        let mut groups = Vec::new();
+        let mut tmp = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = tmp.root_ref();
+        let mut groups = Vec::with_capacity(items.len());
         for (b, parent) in items {
-            let mut tmp = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
-            let root = tmp.root_ref();
             let r = tmp.insert(root, b);
-            match insert::encode(&tmp, &[r]) {
-                Ok(bytes) => groups.push((bytes, parent)),
-                Err(e) => {
-                    self.error(format!("Toolbox failed to encode built asset: {e}"));
-                    return Vec::new();
-                }
-            }
+            groups.push((vec![r], parent));
         }
-        let refs = self.game.doc.paste_groups(groups, label);
+        let refs = self.game.doc.paste_dom_groups(tmp, groups, label);
         self.select(refs.clone());
         refs
     }
@@ -828,7 +897,7 @@ impl Editor {
             return;
         }
         let Some(payload) = egui::DragAndDrop::payload::<ToolboxDrag>(ui.ctx()) else { return };
-        let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) else { return };
+        let Some(p) = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_latest_pos()).filter(|p| rect.contains(*p)) else { return };
         let ray = self.game.cam.ray(rect, p);
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);
@@ -875,7 +944,7 @@ impl Editor {
     fn toolbox_drag_in(&mut self, ui: &egui::Ui, rect: egui::Rect) -> bool {
         let ctx = ui.ctx();
         let payload = egui::DragAndDrop::payload::<ToolboxDrag>(ctx).map(|p| p.0);
-        let pointer = ctx.pointer_hover_pos();
+        let pointer = ctx.pointer_hover_pos().or_else(|| ctx.pointer_latest_pos());
         let inside = pointer.is_some_and(|p| rect.contains(p));
         let released = ctx.input(|i| i.pointer.any_released()) || !ctx.input(|i| i.pointer.primary_down());
         let Some(d) = self.toolbox.drag_in.clone() else {
@@ -916,11 +985,13 @@ impl Editor {
             // (a job still loading lands as a plain drop); outside, it goes.
             // (outside the view the panel under the pointer may take it: an
             // Explorer row inserts it there)
-            if released && inside && payload == Some(d.id) {
+            let release_pos = pointer.or_else(|| if released { d.at.map(|[x, y]| egui::pos2(x, y)) } else { None });
+            let release_inside = release_pos.is_some_and(|p| rect.contains(p));
+            if released && release_inside && payload == Some(d.id) {
                 egui::DragAndDrop::clear_payload(ctx);
             }
-            if inside {
-                if let Some(p) = pointer {
+            if release_inside {
+                if let Some(p) = release_pos {
                     self.toolbox_dragger_move(rect, p);
                 }
                 self.toolbox_dragger_end();
@@ -1007,8 +1078,13 @@ impl Editor {
             let delta = insert::move_to(lo, hi, to, &boxes);
             if delta.length_squared() > 1e-8 && delta.is_finite() {
                 let mut edits: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
-                for r in world.iter().flat_map(|r| std::iter::once(*r).chain(self.game.doc.dom.descendants_of(*r).map(|i| i.referent()))) {
+                let mut stack = world.clone();
+                while let Some(r) = stack.pop() {
                     let Some(i) = self.game.doc.dom.get_by_ref(r) else { continue };
+                    if matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                        continue;
+                    }
+                    stack.extend_from_slice(i.children());
                     let part = rustudio_core::doc::is_a(i.class.as_str(), "BasePart");
                     for key in ["CFrame", "WorldPivotData", "WorldPivot"] {
                         let name = rbx_dom_weak::ustr(key);

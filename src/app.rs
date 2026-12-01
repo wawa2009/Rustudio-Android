@@ -1552,7 +1552,7 @@ impl Editor {
             }
         }
         if rustudio_core::mesh::parse(bytes).is_ok() {
-            return "obj";
+            return "mesh";
         }
         ""
     }
@@ -1588,17 +1588,29 @@ impl Editor {
                 } else {
                     target
                 };
-                let refs = self.game.doc.paste(&bytes, parent, "Insert from file");
-                if refs.is_empty() {
-                    self.error(format!("Could not decode Roblox model {}", path.display()));
-                } else {
-                    self.explorer.expanded.insert(parent);
-                    self.info(format!(
-                        "Inserted {} object(s) from {}",
-                        refs.len(),
-                        path.display()
-                    ));
-                    self.select(refs);
+                match Document::decode(&bytes) {
+                    Ok(dom) => {
+                        let roots = dom.root().children().to_vec();
+                        let refs = self.game.doc.paste_dom_groups(
+                            dom,
+                            vec![(roots, parent)],
+                            "Insert from file",
+                        );
+                        if refs.is_empty() {
+                            self.error(format!("Model {} contained no insertable objects", path.display()));
+                        } else {
+                            self.explorer.expanded.insert(parent);
+                            self.info(format!(
+                                "Inserted {} object(s) from {}",
+                                refs.len(),
+                                path.display()
+                            ));
+                            self.select(refs);
+                        }
+                    }
+                    Err(e) => {
+                        self.error(format!("Could not decode Roblox model {}: {e}", path.display()));
+                    }
                 }
             }
             Err(e) => self.error(format!("{}: {e}", path.display())),
@@ -1772,6 +1784,11 @@ impl Editor {
                         rustudio_core::assets::register_generated(&mesh_id, v2);
                         let part_name = if parts.len() == 1 { stem.clone() } else { part.name.clone() };
                         let color = part.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                        let color_u8 = Color3uint8::new(
+                            (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        );
                         let mut builder = InstanceBuilder::new("MeshPart")
                             .with_name(part_name)
                             .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
@@ -1783,7 +1800,7 @@ impl Editor {
                                 "CFrame",
                                 CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
                             )
-                            .with_property("Color", Color3::new(color[0], color[1], color[2]))
+                            .with_property("Color", color_u8)
                             .with_property("Anchored", import_anchored);
                         if part.transparency > 0.001 {
                             builder = builder.with_property("Transparency", part.transparency.clamp(0.0, 1.0));
@@ -1994,12 +2011,6 @@ impl Editor {
                                 mesh_bytes,
                             );
                         }
-                        if let Some((_, tex)) = &node.texture {
-                            rustudio_core::assets::register_generated(
-                                &format!("rbxtemp://rustudio/import/fbx/{seq}/{i}.tex"),
-                                tex.clone(),
-                            );
-                        }
                     }
                     if mesh_count == 0 || !min_all.is_finite() || !max_all.is_finite() {
                         self.error(format!("FBX file {} contains no visible geometry", path.display()));
@@ -2057,6 +2068,11 @@ impl Editor {
                                 let centre = (hi + lo) * 0.5;
                                 let pos = centre * import_scale + offset;
                                 let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                                let color_u8 = Color3uint8::new(
+                                    (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                );
                                 let mesh_id = format!("rbxtemp://rustudio/import/fbx/{seq}/{i}");
                                 let mut b = InstanceBuilder::new("MeshPart")
                                     .with_name(n.name.clone())
@@ -2069,7 +2085,7 @@ impl Editor {
                                         "CFrame",
                                         CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
                                     )
-                                    .with_property("Color", Color3::new(color[0], color[1], color[2]))
+                                    .with_property("Color", color_u8)
                                     .with_property("Anchored", import_anchored);
                                 let mut color_tex_id: Option<String> = None;
                                 if let Some((_, tex_bytes)) = &n.texture {
@@ -2117,37 +2133,72 @@ impl Editor {
                                     let _ = self.game.doc.insert(part_ref, sa);
                                 }
                                 if let Some(skin) = &n.skin {
-                                    let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
-                                    for bone in &skin.bones {
-                                        let b_parent = bone
-                                            .parent
-                                            .and_then(|pi| bone_refs.get(pi).copied())
-                                            .unwrap_or(part_ref);
-                                        let (lrot, lpos) = if let Some(pi) = bone.parent {
-                                            if let Some(pb) = skin.bones.get(pi) {
+                                    let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
+                                    let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
+                                    while !remaining.is_empty() {
+                                        let mut progressed = false;
+                                        let mut next_rem = Vec::new();
+                                        for idx in remaining {
+                                            let bone = &skin.bones[idx];
+                                            let ready = match bone.parent {
+                                                Some(pi) if pi < skin.bones.len() && pi != idx => bone_refs[pi].is_some(),
+                                                _ => true,
+                                            };
+                                            if !ready {
+                                                next_rem.push(idx);
+                                                continue;
+                                            }
+                                            progressed = true;
+                                            let b_parent = bone
+                                                .parent
+                                                .and_then(|pi| bone_refs.get(pi).and_then(|o| *o))
+                                                .unwrap_or(part_ref);
+                                            let (lrot, lpos) = if let Some(pi) = bone.parent.filter(|&pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
+                                                let pb = &skin.bones[pi];
                                                 let inv = pb.rot.transpose();
                                                 (inv * bone.rot, inv * (bone.pos - pb.pos) * import_scale)
                                             } else {
                                                 (bone.rot, (bone.pos - centre) * import_scale)
+                                            };
+                                            let cf = CFrame::new(
+                                                Vector3::new(lpos.x, lpos.y, lpos.z),
+                                                Matrix3::new(
+                                                    Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                                    Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                                    Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                                                ),
+                                            );
+                                            let br = self.game.doc.insert(
+                                                b_parent,
+                                                InstanceBuilder::new("Bone")
+                                                    .with_name(bone.name.clone())
+                                                    .with_property("CFrame", cf),
+                                            );
+                                            bone_refs[idx] = Some(br);
+                                        }
+                                        if !progressed {
+                                            for idx in next_rem {
+                                                let bone = &skin.bones[idx];
+                                                let lpos = (bone.pos - centre) * import_scale;
+                                                let cf = CFrame::new(
+                                                    Vector3::new(lpos.x, lpos.y, lpos.z),
+                                                    Matrix3::new(
+                                                        Vector3::new(bone.rot.x_axis.x, bone.rot.y_axis.x, bone.rot.z_axis.x),
+                                                        Vector3::new(bone.rot.x_axis.y, bone.rot.y_axis.y, bone.rot.z_axis.y),
+                                                        Vector3::new(bone.rot.x_axis.z, bone.rot.y_axis.z, bone.rot.z_axis.z),
+                                                    ),
+                                                );
+                                                let br = self.game.doc.insert(
+                                                    part_ref,
+                                                    InstanceBuilder::new("Bone")
+                                                        .with_name(bone.name.clone())
+                                                        .with_property("CFrame", cf),
+                                                );
+                                                bone_refs[idx] = Some(br);
                                             }
-                                        } else {
-                                            (bone.rot, (bone.pos - centre) * import_scale)
-                                        };
-                                        let cf = CFrame::new(
-                                            Vector3::new(lpos.x, lpos.y, lpos.z),
-                                            Matrix3::new(
-                                                Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
-                                                Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
-                                                Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
-                                            ),
-                                        );
-                                        let br = self.game.doc.insert(
-                                            b_parent,
-                                            InstanceBuilder::new("Bone")
-                                                .with_name(bone.name.clone())
-                                                .with_property("CFrame", cf),
-                                        );
-                                        bone_refs.push(br);
+                                            break;
+                                        }
+                                        remaining = next_rem;
                                     }
                                 }
                                 Some(part_ref)
@@ -4904,15 +4955,8 @@ impl RustudioApp {
                     },
                 );
             }
-            if matches!(
-                self.discord_rpc.auth_state(),
-                crate::discord_rpc::AuthState::Authorizing
-                    | crate::discord_rpc::AuthState::ExchangingToken
-                    | crate::discord_rpc::AuthState::RefreshingToken
-                    | crate::discord_rpc::AuthState::UpdatingToken
-                    | crate::discord_rpc::AuthState::Connecting
-            ) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            if let Some(interval) = self.discord_rpc.next_repaint_interval(rpc_enabled) {
+                ctx.request_repaint_after(interval);
             }
             #[cfg(target_os = "android")]
             let ready_for_discord_prompt = !self.bootstrapper.is_active()
@@ -6140,6 +6184,10 @@ impl RustudioApp {
         // (the dock's 3D view tab is the one drawn here: the same state)
         ed.sync_orientation(false);
         self.ed.ui.viewport_hidden = false;
+        self.ed.mobile_window_rects.clear();
+        let modal_open = self.is_modal_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+        rustudio_engine::touch_input::set_modal_open(modal_open);
         let ed = &mut self.ed;
         let mut stop = false;
         let mut dock = false;
@@ -6227,6 +6275,11 @@ impl RustudioApp {
                 eprintln!("--action {a}: no editor in --no-ui");
             }
         }
+        self.ed.mobile_window_rects.clear();
+        let modal_open = self.is_modal_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+        rustudio_engine::touch_input::set_modal_open(modal_open);
+        let ed = &mut self.ed;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| {

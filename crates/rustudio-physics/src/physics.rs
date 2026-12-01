@@ -1327,9 +1327,10 @@ pub struct Physics {
     /// Bodies driven by an unlimited LinearVelocity, for its friction
     /// make-up (see `track_velocity_constraints`).
     lv_track: HashMap<rp::RigidBodyHandle, LvTrack>,
-    /// Workspace.Terrain and its fixed triangle-mesh colliders.
+    /// Workspace.Terrain and its fixed triangle-mesh colliders, keyed by 32³ chunk
+    /// so terrain edits only rebuild touched chunks.
     terrain: Option<Ref>,
-    terrain_colliders: Vec<rp::ColliderHandle>,
+    terrain_chunk_colliders: HashMap<[i32; 3], (Vec<rp::ColliderHandle>, usize)>,
     terrain_tris: usize,
     /// The terrain's voxels, kept for water (Humanoid swimming).
     voxels: Option<terrain::Voxels>,
@@ -1540,7 +1541,7 @@ impl Physics {
             pushed_last: HashMap::default(),
             lv_track: HashMap::default(),
             terrain: None,
-            terrain_colliders: Vec::new(),
+            terrain_chunk_colliders: HashMap::default(),
             terrain_tris: 0,
             voxels: None,
             groups: rustudio_core::collision_groups::shared(),
@@ -1612,7 +1613,7 @@ impl Physics {
         self.live_joints.clear();
         self.ground = None;
         self.pushed.clear();
-        self.terrain_colliders.clear();
+        self.terrain_chunk_colliders.clear();
         self.terrain_tris = 0;
         self.terrain = None;
         // The world is new: characters' bodies are built again by their owner.
@@ -2442,8 +2443,79 @@ impl Physics {
         self.terrain_tris
     }
 
+    fn chunk_has_solid(v: &terrain::Voxels, key: [i32; 3]) -> bool {
+        v.chunk_bytes(key)
+            .is_some_and(|(mat, _)| mat.iter().any(|&m| m != 0 && m != terrain::WATER))
+    }
+
+    /// Whether chunk `key` can own any solid surface edge (edges span `key` and
+    /// its `+1` axial neighbours). Skips empty, air-only, and water-only chunks.
+    fn chunk_may_have_solid_surface(v: &terrain::Voxels, key: [i32; 3]) -> bool {
+        Self::chunk_has_solid(v, key)
+            || Self::chunk_has_solid(v, [key[0] + 1, key[1], key[2]])
+            || Self::chunk_has_solid(v, [key[0], key[1] + 1, key[2]])
+            || Self::chunk_has_solid(v, [key[0], key[1], key[2] + 1])
+    }
+
+    fn chunk_solid_eq(a: Option<(&[u8], &[u8])>, b: Option<(&[u8], &[u8])>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some((am, ao)), Some((bm, bo))) => {
+                if am == bm && ao == bo {
+                    return true;
+                }
+                am.iter()
+                    .zip(ao.iter())
+                    .zip(bm.iter().zip(bo.iter()))
+                    .all(|((&ma, &oa), (&mb, &ob))| {
+                        let sa = ma != 0 && ma != terrain::WATER;
+                        let sb = mb != 0 && mb != terrain::WATER;
+                        if !sa && !sb { true } else { sa == sb && oa == ob }
+                    })
+            }
+            (Some((m, _)), None) | (None, Some((m, _))) => {
+                !m.iter().any(|&x| x != 0 && x != terrain::WATER)
+            }
+        }
+    }
+
+    fn build_bucket_trimesh(bucket: &[[[f32; 3]; 3]]) -> Option<(rp::ColliderBuilder, usize)> {
+        let build_vf = || -> (Vec<rp::Vector>, Vec<[u32; 3]>) {
+            let mut remap: HashMap<[u32; 3], u32> = HashMap::default();
+            let mut verts: Vec<rp::Vector> = Vec::with_capacity(bucket.len());
+            let mut faces: Vec<[u32; 3]> = Vec::with_capacity(bucket.len());
+            for tri in bucket {
+                let f = [0, 1, 2].map(|k| {
+                    let p = tri[k];
+                    let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+                    *remap.entry(key).or_insert_with(|| {
+                        verts.push(rv(Vec3::from(p)));
+                        verts.len() as u32 - 1
+                    })
+                });
+                faces.push(f);
+            }
+            (verts, faces)
+        };
+        let (verts, faces) = build_vf();
+        let n = faces.len();
+        // Fixing internal edges stops balls catching on triangle seams; only
+        // rebuild vertices/faces on the rare fallback to avoid cloning on the
+        // hot path.
+        let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
+            | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+        let b = rp::ColliderBuilder::trimesh_with_flags(verts, faces, flags)
+            .or_else(|_| {
+                let (verts, faces) = build_vf();
+                rp::ColliderBuilder::trimesh(verts, faces)
+            })
+            .ok()?;
+        Some((b, n))
+    }
+
     /// (Re)builds Workspace.Terrain's colliders: its non-water surface as fixed
-    /// triangle meshes, one per TERRAIN_COLLIDER_CELL cube so each stays small.
+    /// triangle meshes, incrementally per 32³ chunk and bucketed per
+    /// TERRAIN_COLLIDER_CELL cube so each stays small.
     fn build_terrain(&mut self, doc: &Document) {
         let terrain = Self::workspace_of(doc).and_then(|ws| doc.find_child(ws, "Terrain"));
         let voxels = {
@@ -2471,80 +2543,142 @@ impl Physics {
                 sv.region_changed(Vec3::from(lo), Vec3::from(hi));
             }
         }
-        for c in self.terrain_colliders.drain(..) {
-            self.by_collider.remove(&c);
-            self.world.remove_collider(c);
-        }
-        self.terrain_tris = 0;
-        self.voxels = None;
-        self.terrain = terrain;
-        let (Some(t), Some(voxels)) = (terrain, voxels) else { return };
-        if voxels.count() == 0 {
+        let incremental = terrain == self.terrain
+            && terrain.is_some()
+            && self.voxels.is_some()
+            && voxels.as_ref().is_some_and(|v| v.count() > 0);
+        let (t, voxels, mut to_mesh) = if incremental {
+            let t = terrain.unwrap();
+            let voxels = voxels.unwrap();
+            let old = self.voxels.as_ref().unwrap();
+            let mut dirty: HashSet<[i32; 3]> = HashSet::default();
+            for k in voxels.chunk_keys() {
+                if !Self::chunk_solid_eq(old.chunk_bytes(k), voxels.chunk_bytes(k)) {
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                dirty.insert([k[0] + dx, k[1] + dy, k[2] + dz]);
+                            }
+                        }
+                    }
+                }
+            }
+            for k in old.chunk_keys() {
+                if voxels.chunk_bytes(k).is_none() && Self::chunk_has_solid(old, k) {
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                dirty.insert([k[0] + dx, k[1] + dy, k[2] + dz]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut to_mesh: Vec<[i32; 3]> = Vec::new();
+            for dk in dirty {
+                if let Some((handles, tris)) = self.terrain_chunk_colliders.remove(&dk) {
+                    for c in handles {
+                        self.by_collider.remove(&c);
+                        self.world.remove_collider(c);
+                    }
+                    self.terrain_tris = self.terrain_tris.saturating_sub(tris);
+                }
+                if Self::chunk_may_have_solid_surface(&voxels, dk) {
+                    to_mesh.push(dk);
+                }
+            }
+            (t, voxels, to_mesh)
+        } else {
+            for (_, (handles, _)) in self.terrain_chunk_colliders.drain() {
+                for c in handles {
+                    self.by_collider.remove(&c);
+                    self.world.remove_collider(c);
+                }
+            }
+            self.terrain_tris = 0;
+            self.voxels = None;
+            self.terrain = terrain;
+            let (Some(t), Some(voxels)) = (terrain, voxels) else { return };
+            if voxels.count() == 0 {
+                return;
+            }
+            let mut keys: Vec<[i32; 3]> = Vec::new();
+            for k in voxels.chunk_keys() {
+                if Self::chunk_has_solid(&voxels, k) {
+                    keys.push(k);
+                    for a in 0..3 {
+                        let mut n = k;
+                        n[a] -= 1;
+                        keys.push(n);
+                    }
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            (t, voxels, keys)
+        };
+        to_mesh.sort_unstable();
+        if to_mesh.is_empty() {
+            self.voxels = Some(voxels);
             return;
         }
-        let mesh_scope = rustudio_core::bench::scope("pt_mesh");
-        let (pos, idx) = terrain::collision_mesh(&terrain::build_solid_meshes(&voxels));
-        drop(mesh_scope);
-        let _col = rustudio_core::bench::scope("pt_colliders");
-        self.voxels = Some(voxels);
-        // Bucket triangles by the cell holding their centroid.
         let cell = mech::TERRAIN_COLLIDER_CELL.max(terrain::VOXEL);
-        let mut buckets: HashMap<[i32; 3], Vec<u32>> = HashMap::default();
-        for tri in idx.chunks_exact(3) {
-            let p = [0, 1, 2].map(|k| Vec3::from(pos[tri[k] as usize]));
-            let c = (p[0] + p[1] + p[2]) / 3.0;
-            let key = (c / cell).floor();
-            buckets
-                .entry([key.x as i32, key.y as i32, key.z as i32])
-                .or_default()
-                .extend_from_slice(tri);
-        }
-        let groups: Vec<Vec<u32>> = buckets.into_values().collect();
         use rapier3d::rayon::prelude::*;
-        // (On the shared pool: a thread that steps physics is a one-worker pool of
-        // its own, `with_inline_pool`.)
-        let build = || -> Vec<(rp::ColliderBuilder, usize)> { groups
-            .par_iter()
-            .filter_map(|tris| {
-                let mut remap: HashMap<u32, u32> = HashMap::default();
-                let mut verts: Vec<rp::Vector> = Vec::new();
-                let mut faces: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
-                for t in tris.chunks_exact(3) {
-                    let f = [0, 1, 2].map(|k| {
-                        *remap.entry(t[k]).or_insert_with(|| {
-                            verts.push(rv(Vec3::from(pos[t[k] as usize])));
-                            verts.len() as u32 - 1
-                        })
-                    });
-                    faces.push(f);
-                }
-                let n = faces.len();
-                // Fixing internal edges stops balls catching on triangle
-                // seams; fall back to a plain mesh if the topology is odd.
-                let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
-                    | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
-                let b =
-                    rp::ColliderBuilder::trimesh_with_flags(verts.clone(), faces.clone(), flags)
-                        .or_else(|_| rp::ColliderBuilder::trimesh(verts, faces))
-                        .ok()?;
-                Some((b, n))
-            })
-            .collect() };
+        let _col = rustudio_core::bench::scope("pt_colliders");
+        // Mesh and build Rapier trimesh colliders per dirty chunk in parallel on
+        // the shared pool, dropping intermediate TerrainVertex buffers immediately
+        // per chunk to keep peak RAM low.
+        let build = || -> Vec<([i32; 3], Vec<(rp::ColliderBuilder, usize)>)> {
+            to_mesh
+                .par_iter()
+                .filter_map(|&key| {
+                    let verts = terrain::chunk_triangles(&voxels, key, &|_| false);
+                    if verts.is_empty() {
+                        return None;
+                    }
+                    let mut buckets: HashMap<[i32; 3], Vec<[[f32; 3]; 3]>> = HashMap::default();
+                    for tri in verts.chunks_exact(3) {
+                        let p = [tri[0].pos, tri[1].pos, tri[2].pos];
+                        let c = (Vec3::from(p[0]) + Vec3::from(p[1]) + Vec3::from(p[2])) / 3.0;
+                        let bkey = (c / cell).floor();
+                        buckets
+                            .entry([bkey.x as i32, bkey.y as i32, bkey.z as i32])
+                            .or_default()
+                            .push(p);
+                    }
+                    let mut sorted_buckets: Vec<([i32; 3], Vec<[[f32; 3]; 3]>)> =
+                        buckets.into_iter().collect();
+                    sorted_buckets.sort_unstable_by_key(|(k, _)| *k);
+                    let built: Vec<(rp::ColliderBuilder, usize)> = sorted_buckets
+                        .into_iter()
+                        .filter_map(|(_, tris)| Self::build_bucket_trimesh(&tris))
+                        .collect();
+                    if built.is_empty() { None } else { Some((key, built)) }
+                })
+                .collect()
+        };
         let built = match par_pool() {
             Some(pool) => pool.install(build),
             None => build(),
         };
+        self.voxels = Some(voxels);
         let terrain_groups = self.part_groups(doc, t);
-        for (b, n) in built {
-            let b = b
-                .friction(mech::TERRAIN_FRICTION)
-                .restitution(mech::TERRAIN_ELASTICITY)
-                .collision_groups(terrain_groups)
-                .active_events(rp::ActiveEvents::COLLISION_EVENTS);
-            let c = self.world.insert_collider(b, None);
-            self.register_collider(c, t);
-            self.terrain_colliders.push(c);
-            self.terrain_tris += n;
+        for (key, chunk_builders) in built {
+            let mut handles = Vec::with_capacity(chunk_builders.len());
+            let mut chunk_tris = 0usize;
+            for (b, n) in chunk_builders {
+                let b = b
+                    .friction(mech::TERRAIN_FRICTION)
+                    .restitution(mech::TERRAIN_ELASTICITY)
+                    .collision_groups(terrain_groups)
+                    .active_events(rp::ActiveEvents::COLLISION_EVENTS);
+                let c = self.world.insert_collider(b, None);
+                self.register_collider(c, t);
+                handles.push(c);
+                chunk_tris += n;
+            }
+            self.terrain_tris += chunk_tris;
+            self.terrain_chunk_colliders.insert(key, (handles, chunk_tris));
         }
     }
 
@@ -4279,8 +4413,10 @@ impl Physics {
             }
         }
         if let Some(t) = self.terrain {
-            for &c in &self.terrain_colliders {
-                all.push((t, c));
+            for (handles, _) in self.terrain_chunk_colliders.values() {
+                for &c in handles {
+                    all.push((t, c));
+                }
             }
         }
         for (r, c) in all {
@@ -6785,10 +6921,11 @@ mod tests {
         set_smooth_grid(&mut doc, rbx_dom_weak::types::BinaryString::from(b));
         let t = std::time::Instant::now();
         let p = Physics::new(&mut doc);
+        let collider_count: usize = p.terrain_chunk_colliders.values().map(|(v, _)| v.len()).sum();
         println!(
             "{} terrain triangles in {} colliders: {:?}",
             p.terrain_triangles(),
-            p.terrain_colliders.len(),
+            collider_count,
             t.elapsed()
         );
     }

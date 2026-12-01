@@ -89,9 +89,15 @@ fn grid_box(v: &Voxels) -> Option<([i32; 3], [i32; 3])> {
 
 impl PartialEq for Region {
     fn eq(&self, o: &Region) -> bool {
+        if self.size != o.size {
+            return false;
+        }
+        if self.at == o.at && self.n == o.n {
+            return self.cells == o.cells;
+        }
         let lo = [0, 1, 2].map(|k| self.at[k].min(o.at[k]));
         let hi = [0, 1, 2].map(|k| (self.at[k] + self.n[k]).max(o.at[k] + o.n[k]));
-        self.size == o.size && each(lo, [0, 1, 2].map(|k| hi[k] - lo[k])).all(|p| self.get(p) == o.get(p))
+        each(lo, [0, 1, 2].map(|k| hi[k] - lo[k])).all(|p| self.get(p) == o.get(p))
     }
 }
 
@@ -137,32 +143,27 @@ impl Region {
         };
         let at = [0, 1, 2].map(|k| wlo[k] - lo[k]);
         let mut r = Region::stored(size, at, n);
-        for p in each(at, n) {
-            let c = v.get_raw(add(lo, p));
-            if c.0 != 0 {
-                r.set(p, c);
-            }
-        }
+        v.copy_raw_box(wlo, n, &mut r.cells);
         r
     }
 
     /// Terrain:PasteRegion: writes the cells with their first corner at
     /// `corner`; empty cells clear what is there only with `paste_empty`.
     pub fn paste(&self, v: &mut Voxels, corner: [i32; 3], paste_empty: bool) {
-        let mut cells: Vec<([i32; 3], Cell)> = Vec::new();
-        if paste_empty {
+        let clear_box = if paste_empty {
             // The whole box is cleared first (only where there is terrain).
-            if let Some((lo, n)) = grid_box(v).and_then(|g| overlap((corner, self.size), g)) {
-                cells.extend(each(lo, n).map(|w| (w, AIR)));
-            }
-        }
-        for p in each(self.at, self.n) {
-            let c = self.get(p);
-            if c.0 != 0 {
-                cells.push((add(corner, p), c));
-            }
-        }
-        v.set_raw_many(cells);
+            grid_box(v).and_then(|g| overlap((corner, self.size), g))
+        } else {
+            None
+        };
+        let clear_iter = clear_box
+            .into_iter()
+            .flat_map(|(lo, n)| each(lo, n).map(|w| (w, AIR)));
+        let base = add(corner, self.at);
+        let paste_iter = each(base, self.n)
+            .zip(self.cells.iter().copied())
+            .filter(|&(_, c)| c.0 != 0);
+        v.set_raw_many(clear_iter.chain(paste_iter));
     }
 
     /// The region turned by `r` about its centre (whole cells, nothing lost).
@@ -179,8 +180,7 @@ impl Region {
         let (a, b) = (turn(self.at), turn(add(self.at, self.n.map(|n| n - 1))));
         let at = [0, 1, 2].map(|k| a[k].min(b[k]));
         let mut out = Region::stored(size, at, [0, 1, 2].map(|k| (a[k] - b[k]).abs() + 1));
-        for p in each(self.at, self.n) {
-            let c = self.get(p);
+        for (p, c) in each(self.at, self.n).zip(self.cells.iter().copied()) {
             if c.0 != 0 {
                 out.set(turn(p), c);
             }
@@ -197,11 +197,35 @@ impl Region {
             return Region::empty(size);
         }
         let mut out = Region::stored(size, [0; 3], size);
-        for p in each([0; 3], out.size) {
-            let s = [0, 1, 2].map(|k| ((2 * p[k] + 1) * self.size[k] / (2 * out.size[k])).min(self.size[k] - 1));
-            let c = self.get(s);
-            if c.0 != 0 {
-                out.set(p, c);
+        let (ox_n, oy_n, oz_n) = (out.size[0], out.size[1], out.size[2]);
+        let (sx_n, sy_n, sz_n) = (self.size[0], self.size[1], self.size[2]);
+        let (at_x, at_y, at_z) = (self.at[0], self.at[1], self.at[2]);
+        let (n_x, n_y, n_z) = (self.n[0], self.n[1], self.n[2]);
+        let mut out_idx = 0usize;
+        for pz in 0..oz_n {
+            let sz = ((2 * pz + 1) * sz_n / (2 * oz_n)).min(sz_n - 1) - at_z;
+            if sz < 0 || sz >= n_z {
+                out_idx += (ox_n * oy_n) as usize;
+                continue;
+            }
+            let src_z = (sz * n_y) as usize;
+            for py in 0..oy_n {
+                let sy = ((2 * py + 1) * sy_n / (2 * oy_n)).min(sy_n - 1) - at_y;
+                if sy < 0 || sy >= n_y {
+                    out_idx += ox_n as usize;
+                    continue;
+                }
+                let src_zy = (src_z + sy as usize) * (n_x as usize);
+                for px in 0..ox_n {
+                    let sx = ((2 * px + 1) * sx_n / (2 * ox_n)).min(sx_n - 1) - at_x;
+                    if sx >= 0 && sx < n_x {
+                        let c = self.cells[src_zy + sx as usize];
+                        if c.0 != 0 {
+                            out.cells[out_idx] = c;
+                        }
+                    }
+                    out_idx += 1;
+                }
             }
         }
         out
@@ -241,26 +265,41 @@ impl Region {
         let inv_rot = rot.transpose();
         let full_half = glam::Vec3::new(full_size[0] as f32, full_size[1] as f32, full_size[2] as f32) * 0.5;
         let src_size = glam::Vec3::new(self.size[0] as f32, self.size[1] as f32, self.size[2] as f32);
+        let inv_size_studs = glam::Vec3::ONE / size_studs;
+        let scale_to_src = inv_size_studs * src_size;
+        let half_lim = half + glam::Vec3::splat(1e-3);
+        let max_sx = self.size[0] - 1;
+        let max_sy = self.size[1] - 1;
+        let max_sz = self.size[2] - 1;
+        let (at_x, at_y, at_z) = (self.at[0], self.at[1], self.at[2]);
+        let (n_x, n_y, n_z) = (self.n[0], self.n[1], self.n[2]);
         let mut out = Region::stored(sub_size, [0; 3], sub_size);
+        let mut out_idx = 0usize;
         for oz in 0..sub_size[2] {
+            let pz = ((sub_lo[2] + oz) as f32 + 0.5 - full_half.z) * voxel;
+            let local_z = inv_rot.z_axis * pz;
             for oy in 0..sub_size[1] {
+                let py = ((sub_lo[1] + oy) as f32 + 0.5 - full_half.y) * voxel;
+                let local_yz = local_z + inv_rot.y_axis * py;
                 for ox in 0..sub_size[0] {
-                    let gx = sub_lo[0] + ox;
-                    let gy = sub_lo[1] + oy;
-                    let gz = sub_lo[2] + oz;
-                    let p_out = (glam::Vec3::new(gx as f32 + 0.5, gy as f32 + 0.5, gz as f32 + 0.5) - full_half) * voxel;
-                    let local = inv_rot * p_out;
-                    if local.x.abs() > half.x + 1e-3 || local.y.abs() > half.y + 1e-3 || local.z.abs() > half.z + 1e-3 {
-                        continue;
+                    let px = ((sub_lo[0] + ox) as f32 + 0.5 - full_half.x) * voxel;
+                    let local = local_yz + inv_rot.x_axis * px;
+                    if local.x.abs() <= half_lim.x
+                        && local.y.abs() <= half_lim.y
+                        && local.z.abs() <= half_lim.z
+                    {
+                        let sf = (local + half) * scale_to_src;
+                        let sx = (sf.x.floor() as i32).clamp(0, max_sx) - at_x;
+                        let sy = (sf.y.floor() as i32).clamp(0, max_sy) - at_y;
+                        let sz = (sf.z.floor() as i32).clamp(0, max_sz) - at_z;
+                        if sx >= 0 && sx < n_x && sy >= 0 && sy < n_y && sz >= 0 && sz < n_z {
+                            let c = self.cells[(sx + n_x * (sy + n_y * sz)) as usize];
+                            if c.0 != 0 {
+                                out.cells[out_idx] = c;
+                            }
+                        }
                     }
-                    let u = (local + half) / size_studs;
-                    let sx = ((u.x * src_size.x).floor() as i32).clamp(0, self.size[0] - 1);
-                    let sy = ((u.y * src_size.y).floor() as i32).clamp(0, self.size[1] - 1);
-                    let sz = ((u.z * src_size.z).floor() as i32).clamp(0, self.size[2] - 1);
-                    let c = self.get([sx, sy, sz]);
-                    if c.0 != 0 {
-                        out.set([ox, oy, oz], c);
-                    }
+                    out_idx += 1;
                 }
             }
         }
@@ -299,19 +338,13 @@ impl Region {
 /// occupancy (Air clears them): Studio's Fill / Delete on a region.
 pub fn set_box(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], mat: u8) {
     let cell = if mat == 0 { AIR } else { (mat, 255, 0) };
-    v.set_raw_many(each(lo, size).map(|w| (w, cell)).collect::<Vec<_>>());
+    v.set_raw_many(each(lo, size).map(|w| (w, cell)));
 }
 
 /// `from` becomes `to` in the box; Air as `from` fills the empty cells,
 /// Air as `to` clears (the Fill tool's Replace mode).
 pub fn replace_box(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], from: u8, to: u8) {
-    let cells: Vec<_> = each(lo, size)
-        .filter_map(|w| {
-            let c = v.get_raw(w);
-            (c.0 == from).then(|| (w, if to == 0 { AIR } else if from == 0 { (to, 255, 0) } else { (to, c.1, c.2) }))
-        })
-        .collect();
-    v.set_raw_many(cells);
+    v.replace_raw_box(lo, size, from, to);
 }
 
 #[cfg(test)]

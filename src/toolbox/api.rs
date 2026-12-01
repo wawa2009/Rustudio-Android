@@ -331,8 +331,15 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             // Animations (and anything else the v2 search refuses): the v1 marketplace route.
             let mut u = format!("{tb}/v1/marketplace/{}?keyword={q}&limit={PAGE_SIZE}&sortType={}&includeOnlyVerifiedCreators={}",
                 r.kind.asset_type(), if f.sort == Sort::Ratings { "Ratings" } else { "Relevance" }, !f.include_unverified);
-            if let Source::Creator { id, group } = &r.source {
-                u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
+            match &r.source {
+                Source::Creator { id, group } => {
+                    u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
+                }
+                _ => {
+                    if f.creators == CreatorFilter::Roblox {
+                        u.push_str("&creatorTargetId=1&creatorType=1");
+                    }
+                }
             }
             push_cursor(&mut u, cursor);
             u
@@ -636,8 +643,10 @@ pub mod tests {
         r.category_path = Some("3d__nature".into());
         let u = list_url(&r, 1, Some("abc="));
         assert!(u.contains("&sortCategory=Ratings&includeOnlyVerifiedCreators=false&categoryPath=3d__nature&facets=pine&maxPriceCents=0&pageToken=abc%3D"), "{u}");
-        let a = ListReq::store(Kind::Animation, "walk");
+        let mut a = ListReq::store(Kind::Animation, "walk");
         assert!(list_url(&a, 1, None).starts_with("https://apis.roblox.com/toolbox-service/v1/marketplace/24?keyword=walk&limit=30"));
+        a.filters.creators = CreatorFilter::Roblox;
+        assert!(list_url(&a, 1, None).contains("&creatorTargetId=1&creatorType=1"));
         let inv = ListReq { source: Source::Inventory { group: None }, ..ListReq::store(Kind::Audio, "") };
         assert!(list_url(&inv, 77, Some("c")).starts_with("https://apis.roblox.com/toolbox-service/v1/inventory/user/77/audio?keyword=&sortType=Relevance&limit=30"));
         assert!(list_url(&inv, 77, Some("c")).ends_with("&cursor=c"));

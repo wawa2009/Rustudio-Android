@@ -45,6 +45,8 @@ pub enum Nav {
     /// Results: a category key ("models" from Home), the query, and the
     /// audio tile it came from if any.
     Results { cat: String, query: String, tile: Option<String> },
+    /// Results filtered to a specific creator ("More From <creator>" See All).
+    Creator { cat: String, id: u64, group: bool, name: String },
     /// The asset detail page.
     Asset(u64),
 }
@@ -128,7 +130,14 @@ pub enum Msg {
     Insert(Result<insert::Ready, (u64, u64, Failure)>),
     PreviewModel { id: u64, result: Result<rbx_dom_weak::WeakDom, Failure> },
     AudioBytes { id: u64, result: Result<Arc<Vec<u8>>, Failure> },
-    Sent { what: String, result: Result<(), Failure> },
+    Sent { what: String, result: Result<(), Failure>, rollback: MutationRollback },
+}
+
+/// Previous state to restore if an optimistic vote/favorite mutation fails.
+pub enum MutationRollback {
+    None,
+    Vote { id: u64, prev: model::Votes },
+    Favorite { id: u64, prev: Option<(Option<u64>, Option<bool>)> },
 }
 
 type Task = Box<dyn FnOnce(&dyn Http) -> Option<Msg> + Send>;
@@ -254,16 +263,35 @@ pub struct Player {
 }
 
 impl Player {
+    pub const MAX_CACHED_AUDIO: usize = 12;
+
     pub fn position(&self, id: u64) -> f64 {
         match (&self.audio, self.playing) {
             (Some(a), Some(p)) if p == id => a.position(id),
             _ => 0.0,
         }
     }
+    pub fn cache_bytes(&mut self, id: u64, b: Arc<Vec<u8>>) {
+        self.bytes.insert(id, b);
+        while self.bytes.len() > Self::MAX_CACHED_AUDIO {
+            let victim = self
+                .bytes
+                .keys()
+                .copied()
+                .find(|&k| k != id && self.playing != Some(k) && self.loading != Some(k));
+            match victim {
+                Some(k) => {
+                    self.bytes.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
     pub fn stop(&mut self) {
         if let (Some(a), Some(p)) = (self.audio.as_mut(), self.playing.take()) {
             a.stop(p);
         }
+        self.loading = None;
         self.paused = false;
     }
 }
@@ -577,6 +605,10 @@ impl Toolbox {
     /// Account-changing buttons (vote, favorite): built exactly; sent only
     /// when not a dry run.
     pub fn mutate(&mut self, m: api::Mutation, what: &str) {
+        self.mutate_with_rollback(m, what, MutationRollback::None);
+    }
+
+    pub fn mutate_with_rollback(&mut self, m: api::Mutation, what: &str, rollback: MutationRollback) {
         self.sent.push(m.clone());
         if self.dry_run {
             self.log.push((false, format!("Toolbox: {what} not sent (dry run): {} {}", m.method, m.url)));
@@ -590,8 +622,54 @@ impl Toolbox {
                 Ok((st, t)) => Err(Failure::from_status(st, &t)),
                 Err(e) => Err(Failure::Offline(e)),
             };
-            Some(Msg::Sent { what, result })
+            Some(Msg::Sent { what, result, rollback })
         });
+    }
+
+    /// Optimistically applies a vote/unvote to `assets[id].votes` and rolls back if the request fails.
+    pub fn vote(&mut self, id: u64, up: Option<bool>) {
+        let entry = self.assets.entry(id).or_insert_with(|| Asset { id, ..Default::default() });
+        let prev = entry.votes.clone();
+        let v = &mut entry.votes;
+        match up {
+            Some(true) => {
+                v.show = true;
+                if !v.has_voted {
+                    v.up = v.up.saturating_add(1);
+                    v.count = v.count.saturating_add(1);
+                }
+                v.has_voted = true;
+            }
+            None => {
+                if v.has_voted {
+                    v.up = v.up.saturating_sub(1);
+                    v.count = v.count.saturating_sub(1);
+                }
+                v.has_voted = false;
+            }
+            Some(false) => {
+                v.show = true;
+                if v.has_voted {
+                    v.up = v.up.saturating_sub(1);
+                    v.has_voted = false;
+                } else {
+                    v.count = v.count.saturating_add(1);
+                }
+                v.down = v.down.saturating_add(1);
+            }
+        }
+        v.percent = (v.count > 0).then(|| (v.up * 100 + v.count / 2) / v.count);
+        self.mutate_with_rollback(api::vote_request(id, up), "vote", MutationRollback::Vote { id, prev });
+    }
+
+    /// Optimistically applies a favorite toggle to `favorites[id]` and rolls back if the request fails.
+    pub fn favorite(&mut self, id: u64, on: bool) {
+        let prev = self.favorites.get(&id).copied();
+        let (prev_count, _) = prev.unwrap_or((None, None));
+        let new_count = prev_count.map(|c| if on { c.saturating_add(1) } else { c.saturating_sub(1) });
+        self.favorites.insert(id, (new_count, Some(on)));
+        let uid = self.user_id;
+        self.mutate_with_rollback(api::favorite_request(uid, id, on), "save", MutationRollback::Favorite { id, prev });
     }
 
     /// Starts an insert: details + download + decode on a worker.
@@ -733,20 +811,43 @@ impl Toolbox {
                 Msg::Insert(r) => ready.push(r),
                 Msg::PreviewModel { id, result } => self.preview.loaded(id, result),
                 Msg::AudioBytes { id, result } => {
-                    if self.player.loading == Some(id) {
+                    let was_loading = self.player.loading == Some(id);
+                    if was_loading {
                         self.player.loading = None;
                     }
                     match result {
                         Ok(b) => {
-                            self.player.bytes.insert(id, b);
-                            self.play(id);
+                            self.player.cache_bytes(id, b);
+                            if was_loading {
+                                self.play(id);
+                            }
                         }
-                        Err(e) => self.player.error = Some((id, e.describe())),
+                        Err(e) => {
+                            if was_loading {
+                                self.player.error = Some((id, e.describe()));
+                            }
+                        }
                     }
                 }
-                Msg::Sent { what, result } => {
+                Msg::Sent { what, result, rollback } => {
                     if let Err(e) = result {
                         self.log.push((true, format!("Toolbox: {what} failed: {}", e.describe())));
+                        match rollback {
+                            MutationRollback::None => {}
+                            MutationRollback::Vote { id, prev } => {
+                                if let Some(a) = self.assets.get_mut(&id) {
+                                    a.votes = prev;
+                                }
+                            }
+                            MutationRollback::Favorite { id, prev } => match prev {
+                                Some(v) => {
+                                    self.favorites.insert(id, v);
+                                }
+                                None => {
+                                    self.favorites.remove(&id);
+                                }
+                            },
+                        }
                     }
                 }
             }
@@ -761,6 +862,9 @@ impl Toolbox {
                 a.resume(id);
             }
             self.player.paused = false;
+            return;
+        }
+        if self.player.loading == Some(id) && !self.player.bytes.contains_key(&id) {
             return;
         }
         self.player.stop();
@@ -840,7 +944,11 @@ impl Toolbox {
             r.filters.artist.clear();
             r.filters.album.clear();
         }
-        if let Some(t) = tile.and_then(audio_tile) {
+        if let Some(sec_type) = tile.and_then(|k| k.strip_prefix("section:")) {
+            if r.filters.audio_type.is_none() {
+                r.filters.audio_type = Some(sec_type.to_string());
+            }
+        } else if let Some(t) = tile.and_then(audio_tile) {
             if r.query.is_empty() {
                 r.query = t.keyword.to_string();
             }
@@ -851,6 +959,13 @@ impl Toolbox {
                 r.filters.sort = api::Sort::Newest;
             }
         }
+        r
+    }
+
+    /// Results filtered to a specific creator ("More From <creator>" See All).
+    pub fn creator_req(&self, cat_key: &str, id: u64, group: bool) -> ListReq {
+        let mut r = self.store_req(cat_key, "", None);
+        r.source = Source::Creator { id, group };
         r
     }
 
@@ -912,7 +1027,7 @@ impl Toolbox {
     pub fn current_cat(&self) -> Option<String> {
         for n in self.st.nav.iter().rev() {
             match n {
-                Nav::Results { cat, .. } => return Some(cat.clone()),
+                Nav::Results { cat, .. } | Nav::Creator { cat, .. } => return Some(cat.clone()),
                 Nav::Category(c) => return Some(c.clone()),
                 _ => {}
             }
@@ -1237,5 +1352,56 @@ mod tests {
         assert_eq!(r.filters.audio_type.as_deref(), Some("SoundEffect"));
         let r = tb.store_req("3d__vehicles", "tree", None);
         assert_eq!(r.category_path.as_deref(), Some("3d__vehicles"));
+        let r = tb.store_req("audio", "", Some("section:SoundEffect"));
+        assert_eq!(r.query, "");
+        assert_eq!(r.filters.audio_type.as_deref(), Some("SoundEffect"));
+        let r = tb.creator_req("models", 42, false);
+        assert_eq!(r.source, Source::Creator { id: 42, group: false });
+    }
+
+    #[test]
+    fn vote_and_favorite_optimistic_and_rollback() {
+        let mut tb = Toolbox::default();
+        tb.dry_run = false;
+        tb.set_http(Arc::new(api::OfflineHttp(7)));
+        tb.assets.insert(
+            99,
+            Asset {
+                id: 99,
+                votes: model::Votes { show: true, up: 10, down: 0, percent: Some(100), count: 10, has_voted: false, can_vote: true },
+                ..Default::default()
+            },
+        );
+        tb.favorites.insert(99, (Some(5), Some(false)));
+
+        // Optimistic vote up -> immediately reflected
+        tb.vote(99, Some(true));
+        assert!(tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 11);
+        assert_eq!(tb.assets[&99].votes.count, 11);
+
+        // Optimistic favorite -> immediately reflected
+        tb.favorite(99, true);
+        assert_eq!(tb.favorites[&99], (Some(6), Some(true)));
+
+        // OfflineHttp fails both -> poll() rolls both back
+        for _ in 0..200 {
+            tb.poll();
+            if !tb.assets[&99].votes.has_voted && tb.favorites[&99] == (Some(5), Some(false)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 10);
+        assert_eq!(tb.favorites[&99], (Some(5), Some(false)));
+
+        // Dry run unvote toggle
+        tb.dry_run = true;
+        tb.vote(99, Some(true));
+        assert!(tb.assets[&99].votes.has_voted);
+        tb.vote(99, None);
+        assert!(!tb.assets[&99].votes.has_voted);
+        assert_eq!(tb.assets[&99].votes.up, 10);
     }
 }

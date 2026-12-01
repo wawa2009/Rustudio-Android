@@ -1139,17 +1139,42 @@ impl Gui {
     }
 
     /// Active screen rect for `StarterGui` / `PlayerGui`.
-    /// Returns `rect` verbatim in Play mode and normal Edit mode (no permanent letterbox
-    /// or vertical line). When the user explicitly enables the Device Emulator in Edit mode,
-    /// returns the aspect-fitted simulated screen rect inset inside the physical device bezel
-    /// below the compact emulator top bar.
+    /// - In Play mode (`playing == true`), always returns `rect` verbatim.
+    /// - In Edit mode with the Device Emulator enabled, returns the aspect-fitted
+    ///   simulated screen rect inset inside the physical device bezel below the
+    ///   compact emulator top bar.
+    /// - In normal Edit mode (Device Emulator OFF), returns `rect` verbatim for
+    ///   standard viewport aspect ratios (`0.45 <= w/h <= 2.0`), and smoothly clamps
+    ///   extreme ultra-wide strips (e.g. ~4.5:1 on landscape Android when side panels
+    ///   are minimized) or ultra-narrow vertical strips into a centered sub-rect so
+    ///   `UDim2` Scale-based `StarterGui` elements never stretch horizontally or squash
+    ///   vertically — without drawing any permanent phone/PC frame or letterbox border.
     pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
         if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
             return rect;
         }
-        Self::device_emulator_frame_rects(rect)
-            .map(|(screen, _)| screen)
-            .unwrap_or(rect)
+        if let Some((screen, _)) = Self::device_emulator_frame_rects(rect) {
+            return screen;
+        }
+        // 2:1 (18:9) sits cleanly between 16:9 desktop (1.78) and 20:9 phone (2.22),
+        // keeping standard desktop viewports untouched while preventing 2x-3x horizontal
+        // stretching on ultra-wide Android edit strips. 0.45 matches 9:20 portrait phones.
+        const MAX_EDIT_ASPECT: f32 = 2.0;
+        const MIN_EDIT_ASPECT: f32 = 0.45;
+        let w = rect.width();
+        let h = rect.height();
+        let aspect = w / h;
+        if aspect > MAX_EDIT_ASPECT {
+            let target_w = (h * MAX_EDIT_ASPECT).round().clamp(1.0, w);
+            let left = rect.left() + ((w - target_w) * 0.5).round();
+            Rect::from_min_size(Pos2::new(left, rect.top()), egui::vec2(target_w, h))
+        } else if aspect < MIN_EDIT_ASPECT {
+            let target_h = (w / MIN_EDIT_ASPECT).round().clamp(1.0, h);
+            let top = rect.top() + ((h - target_h) * 0.5).round();
+            Rect::from_min_size(Pos2::new(rect.left(), top), egui::vec2(w, target_h))
+        } else {
+            rect
+        }
     }
 
     pub(crate) fn screen_root(
@@ -4665,6 +4690,46 @@ mod device_emulator_tests {
         Gui::set_device_emulator_enabled(false);
         assert_eq!(Gui::active_screen_rect(vp, false), vp);
         assert!(Gui::device_emulator_frame_rects(vp).is_none());
+    }
+
+    #[test]
+    fn ultrawide_edit_viewport_clamps_starter_gui_aspect_without_emulator() {
+        Gui::set_device_emulator_enabled(false);
+        // Ultra-wide landscape Android edit strip (~4.5:1) when side panels are minimized.
+        let strip = Rect::from_min_size(Pos2::new(12.0, 140.0), egui::vec2(950.0, 210.0));
+        let fitted = Gui::active_screen_rect(strip, false);
+        assert!(fitted.left() > strip.left() && fitted.right() < strip.right());
+        assert_eq!(fitted.top(), strip.top());
+        assert_eq!(fitted.bottom(), strip.bottom());
+        let aspect = fitted.width() / fitted.height();
+        assert!((aspect - 2.0).abs() < 0.02, "expected ~2.0 aspect, got {aspect:.3}");
+        assert!((fitted.center().x - strip.center().x).abs() <= 1.0);
+        // Playtest mode always uses the full viewport verbatim.
+        assert_eq!(Gui::active_screen_rect(strip, true), strip);
+        // Ultra-narrow vertical strip also clamps cleanly.
+        let narrow = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(120.0, 500.0));
+        let fitted_v = Gui::active_screen_rect(narrow, false);
+        assert_eq!(fitted_v.left(), narrow.left());
+        assert_eq!(fitted_v.right(), narrow.right());
+        assert!(fitted_v.top() > narrow.top() && fitted_v.bottom() < narrow.bottom());
+        let aspect_v = fitted_v.width() / fitted_v.height();
+        assert!((aspect_v - 0.45).abs() < 0.02, "expected ~0.45 aspect, got {aspect_v:.3}");
+        assert_eq!(Gui::active_screen_rect(narrow, true), narrow);
+    }
+
+    #[test]
+    fn scale_based_circle_button_stays_square_on_ultrawide_edit_strip() {
+        Gui::set_device_emulator_enabled(false);
+        // Mobile HUD circular ImageButton sized with pure UDim2 Scale (0.08 x 0.16 = 1:1 at 2:1).
+        let strip = Rect::from_min_size(Pos2::new(0.0, 140.0), egui::vec2(950.0, 210.0));
+        let gui = Gui::default();
+        let (_target, canvas, _off) = gui.screen_root(strip, Some(0), 0.0, [0.0; 4], false);
+        let btn_w = 0.08 * canvas[0];
+        let btn_h = 0.16 * canvas[1];
+        assert!(
+            (btn_w / btn_h - 1.0).abs() < 0.02,
+            "expected circular button (~1:1), got {btn_w:.1}x{btn_h:.1} on canvas {canvas:?}"
+        );
     }
 
     #[test]

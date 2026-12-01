@@ -258,7 +258,9 @@ impl Editor {
         let tb = &mut self.toolbox;
         match c {
             Cmd::Insert(id) => {
-                self.toolbox_insert(id, Target::Click);
+                if !self.toolbox.inserts.iter().any(|j| j.id == id) {
+                    self.toolbox_insert(id, Target::Click);
+                }
             }
             Cmd::Open(id) => {
                 tb.want_details(vec![id]);
@@ -284,11 +286,8 @@ impl Editor {
             Cmd::SignIn => self.game.account.open = true,
             Cmd::Play(id) => tb.play(id),
             Cmd::Pause(id) => tb.pause(id),
-            Cmd::Vote(id, v) => tb.mutate(super::api::vote_request(id, v), "vote"),
-            Cmd::Favorite(id, on) => {
-                let uid = tb.user_id;
-                tb.mutate(super::api::favorite_request(uid, id, on), "save");
-            }
+            Cmd::Vote(id, v) => tb.vote(id, v),
+            Cmd::Favorite(id, on) => tb.favorite(id, on),
             Cmd::Copy(t) => ctx.copy_text(t),
             Cmd::Url(u) => open_url(&u),
             Cmd::Answer(a, b) => self.toolbox_answer(a, b),
@@ -395,6 +394,7 @@ impl Editor {
             Nav::Home => self.store_home(ui, cmds),
             Nav::Category(k) => self.store_category(ui, &k, cmds),
             Nav::Results { cat, query, tile } => self.store_results(ui, &cat, &query, tile.as_deref(), cmds),
+            Nav::Creator { cat, id, group, name } => self.store_creator_results(ui, &cat, id, group, &name, cmds),
             Nav::Asset(id) => self.store_asset(ui, id, cmds),
         }
         // Over the body: suggestions, the category tree, the filter sheet.
@@ -557,38 +557,40 @@ impl Editor {
     }
 
     fn swimlane(&mut self, ui: &mut egui::Ui, title: &str, r: &ListReq, see_all: Nav, cmds: &mut Vec<Cmd>) {
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(PAD);
-            let resp = ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(theme::TEXT)).sense(Sense::click()));
-            if resp.clicked() {
-                cmds.push(Cmd::Nav(see_all));
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(title).font(bold(14.0)).color(theme::TEXT)).truncate());
-            });
-        });
-        let l = self.toolbox.ensure(r).clone();
-        let w = ui.available_width() - PAD;
-        let (n, cell) = lane_cards(w);
-        self.toolbox.ui.layout.lane_cards = n;
-        let ids: Vec<u64> = l.ids.iter().copied().take(n).collect();
-        ui.horizontal(|ui| {
-            if ids.is_empty() {
-                if let Some(e) = &l.error {
-                    ui.colored_label(theme::ERROR, e.describe());
-                } else if l.loading {
-                    for _ in 0..n {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, cell + 44.0), Sense::hover());
-                        skeleton(ui, Rect::from_min_size(r.min, Vec2::splat(cell)));
-                    }
-                } else {
-                    ui.colored_label(theme::TEXT_DIM, "Nothing here yet.");
+        ui.push_id(title, |ui| {
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(PAD);
+                let resp = ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(theme::TEXT)).sense(Sense::click()));
+                if resp.clicked() {
+                    cmds.push(Cmd::Nav(see_all));
                 }
-            }
-            for id in ids {
-                self.card(ui, id, cell, true, cmds);
-            }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(title).font(bold(14.0)).color(theme::TEXT)).truncate());
+                });
+            });
+            let l = self.toolbox.ensure(r).clone();
+            let w = ui.available_width() - PAD;
+            let (n, cell) = lane_cards(w);
+            self.toolbox.ui.layout.lane_cards = n;
+            let ids: Vec<u64> = l.ids.iter().copied().take(n).collect();
+            ui.horizontal(|ui| {
+                if ids.is_empty() {
+                    if let Some(e) = &l.error {
+                        ui.colored_label(theme::ERROR, e.describe());
+                    } else if l.loading {
+                        for _ in 0..n {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(cell, cell + 44.0), Sense::hover());
+                            skeleton(ui, Rect::from_min_size(r.min, Vec2::splat(cell)));
+                        }
+                    } else {
+                        ui.colored_label(theme::TEXT_DIM, "Nothing here yet.");
+                    }
+                }
+                for id in ids {
+                    self.card(ui, id, cell, true, cmds);
+                }
+            });
         });
     }
 
@@ -639,7 +641,9 @@ impl Editor {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(PAD);
                     if ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(theme::TEXT)).sense(Sense::click())).clicked() {
-                        cmds.push(Cmd::Nav(Nav::Results { cat: "audio".into(), query: String::new(), tile: tiles.first().map(|t| t.key.to_string()) }));
+                        let atype = if title.starts_with("SFX") { "SoundEffect" } else { "Music" };
+                        self.toolbox.st.filters.audio_type = Some(atype.to_string());
+                        cmds.push(Cmd::Nav(Nav::Results { cat: "audio".into(), query: String::new(), tile: Some(format!("section:{atype}")) }));
                     }
                 });
             });
@@ -686,7 +690,9 @@ impl Editor {
                 if c.key != top.key {
                     crumbs.push(c.label.into());
                 }
-                if let Some(t) = tile.and_then(super::audio_tile) {
+                if let Some(sec) = tile.and_then(|k| k.strip_prefix("section:")) {
+                    crumbs.push(if sec == "SoundEffect" { "Sound Effects".into() } else { sec.into() });
+                } else if let Some(t) = tile.and_then(super::audio_tile) {
                     crumbs.push(t.label.into());
                 }
             }
@@ -742,11 +748,38 @@ impl Editor {
         }
     }
 
+    fn store_creator_results(&mut self, ui: &mut egui::Ui, cat: &str, creator_id: u64, group: bool, creator_name: &str, cmds: &mut Vec<Cmd>) {
+        let req = self.toolbox.creator_req(cat, creator_id, group);
+        self.toolbox.ensure(&req);
+        let c = categories::find(cat);
+        let kind = c.as_ref().map(|c| c.kind).unwrap_or(Kind::Model);
+        let near_end = self.scroll_view(ui, |ed, ui, vp| {
+            let mut crumbs: Vec<String> = vec!["Home".into()];
+            if let Some(c) = &c {
+                crumbs.push(c.label.into());
+            }
+            crumbs.push(format!("More From {creator_name}"));
+            let crumb_refs: Vec<&str> = crumbs.iter().map(String::as_str).collect();
+            breadcrumb(ui, &crumb_refs, cmds);
+            ed.filter_pills(ui, kind);
+            let l = ed.toolbox.list(&req).cloned().unwrap_or_default();
+            ed.results_grid(ui, &req, &l, kind, vp, cmds);
+        });
+        if near_end {
+            if let Some(l) = self.toolbox.list(&req) {
+                if l.can_load_more() && l.pages > 0 {
+                    cmds.push(Cmd::LoadMore(req));
+                }
+            }
+        }
+    }
+
     fn filter_pills(&mut self, ui: &mut egui::Ui, kind: Kind) {
         let f = &self.toolbox.st.filters;
         let sort = match f.sort {
             Sort::Relevance => "Relevance",
             Sort::Ratings => "Rating",
+            Sort::Newest if kind == Kind::Animation => "Relevance",
             Sort::Newest => "Newest",
         };
         let price = if f.free_only {
@@ -826,7 +859,7 @@ impl Editor {
                         }
                     });
                 }
-            } else {
+            } else if kind != Kind::Animation {
                 let p = pill(ui, &format!("Price: {price}"), open == Some("price"), true);
                 if p.clicked() {
                     open = if open == Some("price") { None } else { Some("price") };
@@ -947,17 +980,22 @@ impl Editor {
         // (Studio's decal / video / font cards show no price line)
         let price = if matches!(Kind::from_asset_type(a.type_id), Some(Kind::Decal | Kind::Video | Kind::Font)) { String::new() } else { a.price.label(true) };
         ui.painter().text(Pos2::new(r.min.x + 2.0, y), Align2::LEFT_TOP, &price, FontId::proportional(11.5), theme::TEXT);
-        if hovered && !small {
-            // Studio's hover: a border, the magnifier, creator and votes.
-            ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
-            let mr = Rect::from_min_size(Pos2::new(thumb_r.max.x - 26.0, thumb_r.min.y + 2.0), Vec2::splat(24.0));
-            let m = ui.interact(mr, ui.id().with(("tbmag", id)), Sense::click());
-            ui.painter().rect_filled(mr, 4.0, if m.hovered() { theme::SELECT_BG } else { Color32::from_black_alpha(140) });
-            icon(ui.painter(), mr.shrink(4.0), "zoom-in", Color32::WHITE);
+        let show_touch_info = cfg!(target_os = "android");
+        if show_touch_info || (hovered && !small) {
+            let btn_sz = if small { 20.0 } else { 24.0 };
+            let mr = Rect::from_min_size(Pos2::new(thumb_r.max.x - btn_sz - 2.0, thumb_r.min.y + 2.0), Vec2::splat(btn_sz));
+            let m = ui.interact(mr, ui.id().with(("tbmag", id, small)), Sense::click());
+            let bg = if m.hovered() { theme::SELECT_BG } else { Color32::from_black_alpha(if show_touch_info { 125 } else { 140 }) };
+            ui.painter().rect_filled(mr, 4.0, bg);
+            icon(ui.painter(), mr.shrink(if small { 3.5 } else { 4.0 }), "zoom-in", Color32::WHITE);
             if m.clicked() {
                 cmds.push(Cmd::Open(id));
                 return;
             }
+        }
+        if hovered && !small {
+            // Studio's hover: a border, creator and votes.
+            ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
             // creator + votes drawn on a panel below the card
             let extra = Rect::from_min_size(Pos2::new(r.min.x - 2.0, r.max.y + 2.0), Vec2::new(cell + 4.0, 36.0));
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with(("tbhover", id))));
@@ -1031,7 +1069,7 @@ impl Editor {
         if resp.drag_started() {
             egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(id));
         }
-        if resp.clicked() && !pb.hovered() {
+        if resp.clicked() && !pb.clicked() && !pb.hovered() {
             cmds.push(Cmd::Insert(id));
         }
         if resp.secondary_clicked() {
@@ -1059,7 +1097,7 @@ impl Editor {
     fn store_asset(&mut self, ui: &mut egui::Ui, id: u64, cmds: &mut Vec<Cmd>) {
         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
         let kind = Kind::from_asset_type(a.type_id).unwrap_or(Kind::Model);
-        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0;
+        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0 && a.type_id != 4;
         if three_d && self.toolbox.preview.wants(id) {
             self.toolbox.preview.start(id);
             self.toolbox.pool.run(move |h| {
@@ -1115,8 +1153,8 @@ impl Editor {
                     if icon_button(ui, "thumb-down", 26.0, false, "Vote down").clicked() {
                         cmds.push(Cmd::Vote(id, Some(false)));
                     }
-                    if icon_button(ui, "thumb-up", 26.0, a.votes.has_voted, "Vote up").clicked() {
-                        cmds.push(Cmd::Vote(id, Some(true)));
+                    if icon_button(ui, "thumb-up", 26.0, a.votes.has_voted, if a.votes.has_voted { "Remove vote" } else { "Vote up" }).clicked() {
+                        cmds.push(Cmd::Vote(id, if a.votes.has_voted { None } else { Some(true) }));
                     }
                 });
             });
@@ -1211,7 +1249,8 @@ impl Editor {
             }
             if a.creator.id != 0 {
                 let more = ListReq { source: Source::Creator { id: a.creator.id, group: a.creator.kind == 2 }, ..ListReq::store(kind, "") };
-                ed.swimlane(ui, &format!("More From {}", a.creator.name), &more, Nav::Results { cat: kind_cat(kind).into(), query: String::new(), tile: None }, cmds);
+                let see_all = Nav::Creator { cat: kind_cat(kind).into(), id: a.creator.id, group: a.creator.kind == 2, name: a.creator.name.clone() };
+                ed.swimlane(ui, &format!("More From {}", a.creator.name), &more, see_all, cmds);
             }
             ui.add_space(8.0);
         });
@@ -1491,11 +1530,11 @@ impl Editor {
                         let resp = ui.interact(r, ui.id().with(("tbsmall", id)), Sense::click_and_drag());
                         let tr = Rect::from_min_size(r.min, Vec2::splat(cell));
                         ui.painter().rect_filled(tr, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
+                        self.paint_thumb(ui, id, tr.shrink(3.0), thumbs::SIZE);
                         if kind == Kind::Model && a.has_scripts {
-                            ui.painter().circle_filled(tr.center(), cell * 0.33, Color32::from_rgb(30, 31, 36));
-                            icon(ui.painter(), Rect::from_center_size(tr.center(), Vec2::splat(cell * 0.36)), "code", Color32::WHITE);
-                        } else {
-                            self.paint_thumb(ui, id, tr.shrink(3.0), thumbs::SIZE);
+                            let br = Rect::from_min_size(tr.left_bottom() + Vec2::new(4.0, -20.0), Vec2::splat(16.0));
+                            ui.painter().rect_filled(br, 3.0, Color32::from_black_alpha(170));
+                            icon(ui.painter(), br.shrink(2.0), "code", Color32::WHITE);
                         }
                         let g = clipped(ui, if a.name.is_empty() { "…" } else { &a.name }, FontId::proportional(12.0), LINK, cell, 2);
                         let gh = g.size().y;
@@ -1620,7 +1659,7 @@ impl Editor {
                         ui.add(egui::TextEdit::singleline(&mut f.artist).hint_text("Artist").desired_width(f32::INFINITY));
                         ui.label(egui::RichText::new("Album").font(bold(13.0)).color(theme::TEXT));
                         ui.add(egui::TextEdit::singleline(&mut f.album).hint_text("Album").desired_width(f32::INFINITY));
-                    } else {
+                    } else if kind != Kind::Animation {
                         ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::TEXT));
                         price_editor(ui, &mut f);
                         ui.add_space(6.0);

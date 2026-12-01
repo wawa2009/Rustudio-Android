@@ -213,6 +213,14 @@ fn is_animatable_joint_class(class: &str) -> bool {
     matches!(class, "Motor6D" | "AnimationConstraint")
 }
 
+fn is_anim_clip_class(class: &str) -> bool {
+    matches!(class, "KeyframeSequence" | "CurveAnimation")
+}
+
+pub(crate) fn is_rig_model_ref(doc: &Document, r: Ref) -> bool {
+    is_rig_model(doc, r)
+}
+
 fn is_rig_model(doc: &Document, r: Ref) -> bool {
     let Some(inst) = doc.dom.get_by_ref(r) else {
         return false;
@@ -278,15 +286,15 @@ fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
     let mut seen = std::collections::HashSet::new();
     if let Some(rig_r) = rig {
         for inst in doc.dom.descendants_of(rig_r) {
-            if inst.class == "KeyframeSequence" && seen.insert(inst.referent()) {
+            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
                 out.push((inst.referent(), inst.name.clone()));
             }
         }
-        // Also check siblings of rig (e.g. parent model containing rig + AnimSaves)
+        // Also check siblings of rig (e.g. parent model/folder containing rig + AnimSaves)
         if let Some(parent) = doc.dom.get_by_ref(rig_r).map(|i| i.parent()) {
             if parent.is_some() && doc.workspace() != Some(parent) {
                 for inst in doc.dom.descendants_of(parent) {
-                    if inst.class == "KeyframeSequence" && seen.insert(inst.referent()) {
+                    if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
                         out.push((inst.referent(), inst.name.clone()));
                     }
                 }
@@ -295,8 +303,30 @@ fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
     }
     if let Some(ws) = doc.workspace() {
         for inst in doc.dom.descendants_of(ws) {
-            if inst.class == "KeyframeSequence" && seen.insert(inst.referent()) {
+            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
                 out.push((inst.referent(), format!("{} (Workspace)", inst.name)));
+            }
+        }
+    }
+    // Also discover clips in ReplicatedStorage / ServerStorage (where File > Import Animation places clips when no rig is selected).
+    let root = doc.dom.root_ref();
+    for svc_name in ["ReplicatedStorage", "ServerStorage"] {
+        if let Some(svc) = doc.find_child(root, svc_name) {
+            for inst in doc.dom.descendants_of(svc) {
+                if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
+                    out.push((inst.referent(), format!("{} ({svc_name})", inst.name)));
+                }
+            }
+        }
+    }
+    // Also discover clips under currently selected instances.
+    for &sel in &doc.selection {
+        if !doc.exists(sel) {
+            continue;
+        }
+        for inst in doc.dom.descendants_of(sel) {
+            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
+                out.push((inst.referent(), inst.name.clone()));
             }
         }
     }
@@ -310,11 +340,13 @@ struct RigJointInfo {
     motor_name: String,
     part0_name: String,
     part1_name: String,
+    is_bone: bool,
 }
 
 fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
     let rig = Rig::read(doc, rig_r);
     let mut out = Vec::new();
+    let mut seen_refs = std::collections::HashSet::new();
     for j in &rig.joints {
         if !doc
             .class_of(j.motor)
@@ -332,18 +364,20 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             .get_by_ref(j.part1)
             .map(|i| i.name.clone())
             .unwrap_or_else(|| j.name.clone());
+        seen_refs.insert(j.motor);
         out.push(RigJointInfo {
             motor: j.motor,
             part1: j.part1,
             motor_name: j.name.clone(),
             part0_name: p0,
             part1_name: p1,
+            is_bone: false,
         });
     }
     if out.is_empty() {
         // Fallback: list Motor6D / AnimationConstraint descendants even if root is missing
         for inst in doc.dom.descendants_of(rig_r) {
-            if is_animatable_joint_class(inst.class.as_str()) {
+            if is_animatable_joint_class(inst.class.as_str()) && seen_refs.insert(inst.referent()) {
                 let p0 = match doc.prop(inst.referent(), "Part0") {
                     Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
                     _ => String::new(),
@@ -363,7 +397,44 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                     motor_name: inst.name.clone(),
                     part0_name: p0,
                     part1_name: p1,
+                    is_bone: false,
                 });
+            }
+        }
+    }
+    // Also discover skinned Bone hierarchy (glTF/GLB/FBX skinned meshes & facial rigs),
+    // traversing in parent-before-child order and stopping at nested rig controller boundaries.
+    if let Some(root_inst) = doc.dom.get_by_ref(rig_r) {
+        let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = doc.dom.get_by_ref(cur) else {
+                continue;
+            };
+            if inst.class == "Model"
+                && doc
+                    .dom
+                    .descendants_of(cur)
+                    .any(|sub| sub.referent() != cur && is_rig_controller_class(sub.class.as_str()))
+            {
+                continue;
+            }
+            if inst.class == "Bone" && seen_refs.insert(cur) {
+                let p0 = doc
+                    .dom
+                    .get_by_ref(inst.parent())
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                out.push(RigJointInfo {
+                    motor: cur,
+                    part1: cur,
+                    motor_name: inst.name.clone(),
+                    part0_name: p0,
+                    part1_name: inst.name.clone(),
+                    is_bone: true,
+                });
+            }
+            for &ch in inst.children().iter().rev() {
+                stack.push(ch);
             }
         }
     }
@@ -549,10 +620,508 @@ struct KeyframeData {
     markers: Vec<KeyframeMarkerData>,
 }
 
+fn normalize_joint_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn strip_rig_prefix_key(s: &str) -> String {
+    let mut t = s.trim();
+    if let Some((_, tail)) = t.rsplit_once(':') {
+        t = tail;
+    }
+    if let Some((_, tail)) = t.rsplit_once('|') {
+        t = tail;
+    }
+    for prefix in [
+        "DEF-",
+        "ORG-",
+        "MCH-",
+        "mixamorig_",
+        "mixamorig",
+        "ValveBiped.Bip01_",
+        "Bip01_",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest;
+            break;
+        }
+    }
+    normalize_joint_key(t)
+}
+
+/// Resolves a joint entry in a pose/evaluated map by `part1_name` (e.g. `"Right Arm"`),
+/// falling back to `motor_name` (e.g. `"Right Shoulder"`), then case/whitespace-insensitive
+/// match, then common Mixamo/Blender prefix-stripped match.
+fn lookup_joint_value<'a, T>(
+    map: &'a HashMap<String, T>,
+    part1_name: &str,
+    motor_name: Option<&str>,
+) -> Option<&'a T> {
+    if let Some(v) = map.get(part1_name) {
+        return Some(v);
+    }
+    if let Some(m) = motor_name {
+        if let Some(v) = map.get(m) {
+            return Some(v);
+        }
+    }
+    let p1_norm = normalize_joint_key(part1_name);
+    let m_norm = motor_name.map(normalize_joint_key);
+    if let Some((_, v)) = map.iter().find(|(k, _)| {
+        let kn = normalize_joint_key(k);
+        kn == p1_norm || m_norm.as_deref() == Some(kn.as_str())
+    }) {
+        return Some(v);
+    }
+    let p1_stripped = strip_rig_prefix_key(part1_name);
+    let m_stripped = motor_name.map(strip_rig_prefix_key);
+    if p1_stripped.is_empty() {
+        return None;
+    }
+    map.iter()
+        .find(|(k, _)| {
+            let ks = strip_rig_prefix_key(k);
+            !ks.is_empty() && (ks == p1_stripped || m_stripped.as_deref() == Some(ks.as_str()))
+        })
+        .map(|(_, v)| v)
+}
+
+fn read_f32_prop(doc: &Document, r: Ref, name: &str, default: f32) -> f32 {
+    match doc.prop(r, name) {
+        Some(Variant::Float32(v)) => v,
+        Some(Variant::Float64(v)) => v as f32,
+        Some(Variant::Int32(v)) => v as f32,
+        Some(Variant::Int64(v)) => v as f32,
+        _ => default,
+    }
+}
+
+fn curve_values_and_times(doc: &Document, r: Ref) -> Option<Vec<u8>> {
+    match doc.prop(r, "ValuesAndTimes") {
+        Some(Variant::BinaryString(b)) => Some(AsRef::<[u8]>::as_ref(&b).to_vec()),
+        Some(Variant::SharedString(s)) => Some(s.data().to_vec()),
+        Some(Variant::String(s)) => Some(s.into_bytes()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CurveFloatKey {
+    tick: i32,
+    t: f32,
+    mode: u8,
+    v: f32,
+    lt: f32,
+    rt: f32,
+}
+
+fn decode_float_curve(data: &[u8]) -> Vec<CurveFloatKey> {
+    if data.len() < 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if version != 1 && version != 2 {
+        return Vec::new();
+    }
+    let n = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let times_off = match n.checked_mul(14).and_then(|x| x.checked_add(8)) {
+        Some(o) => o,
+        None => return Vec::new(),
+    };
+    let end = match n.checked_mul(4).and_then(|x| x.checked_add(times_off + 8)) {
+        Some(e) if e <= data.len() => e,
+        _ => return Vec::new(),
+    };
+    let _ = end;
+    let t_ver = u32::from_le_bytes([
+        data[times_off],
+        data[times_off + 1],
+        data[times_off + 2],
+        data[times_off + 3],
+    ]);
+    let t_n = u32::from_le_bytes([
+        data[times_off + 4],
+        data[times_off + 5],
+        data[times_off + 6],
+        data[times_off + 7],
+    ]) as usize;
+    if t_ver != 1 || t_n != n {
+        return Vec::new();
+    }
+    let mut keys = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = 8 + i * 14;
+        let word = u16::from_le_bytes([data[off], data[off + 1]]);
+        let mode = (word & 0xff) as u8;
+        let v = f32::from_le_bytes([data[off + 2], data[off + 3], data[off + 4], data[off + 5]]);
+        let lt = f32::from_le_bytes([data[off + 6], data[off + 7], data[off + 8], data[off + 9]]);
+        let rt = f32::from_le_bytes([data[off + 10], data[off + 11], data[off + 12], data[off + 13]]);
+        let toff = times_off + 8 + i * 4;
+        let tick = i32::from_le_bytes([data[toff], data[toff + 1], data[toff + 2], data[toff + 3]]);
+        keys.push(CurveFloatKey {
+            tick,
+            t: tick as f32 / 2400.0,
+            mode,
+            v,
+            lt,
+            rt,
+        });
+    }
+    keys.sort_by_key(|k| k.tick);
+    keys
+}
+
+fn eval_float_curve(keys: &[CurveFloatKey], t: f32) -> f32 {
+    let Some(first) = keys.first() else {
+        return 0.0;
+    };
+    if t <= first.t {
+        return first.v;
+    }
+    let last = keys.last().unwrap();
+    if t >= last.t {
+        return last.v;
+    }
+    let next = keys.partition_point(|k| k.t <= t);
+    let b = &keys[next.min(keys.len() - 1)];
+    let a = &keys[next.saturating_sub(1)];
+    if a.mode == 0 || b.t <= a.t {
+        return a.v;
+    }
+    let dt = b.t - a.t;
+    let u = (t - a.t) / dt;
+    if a.mode == 1 {
+        return a.v + (b.v - a.v) * u;
+    }
+    let rt = if a.rt.is_finite() { a.rt } else { 0.0 };
+    let lt = if b.lt.is_finite() { b.lt } else { 0.0 };
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let res = (2.0 * u3 - 3.0 * u2 + 1.0) * a.v
+        + (u3 - 2.0 * u2 + u) * dt * rt
+        + (-2.0 * u3 + 3.0 * u2) * b.v
+        + (u3 - u2) * dt * lt;
+    if res.is_finite() { res } else { a.v + (b.v - a.v) * u }
+}
+
+#[derive(Clone, Copy)]
+struct CurveRotKey {
+    tick: i32,
+    t: f32,
+    mode: u8,
+    q: Quat,
+}
+
+fn decode_rotation_curve(data: &[u8]) -> Vec<CurveRotKey> {
+    if data.len() < 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if version != 1 && version != 2 {
+        return Vec::new();
+    }
+    let n = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let times_off = match n.checked_mul(25).and_then(|x| x.checked_add(8)) {
+        Some(o) => o,
+        None => return Vec::new(),
+    };
+    if n.checked_mul(4).and_then(|x| x.checked_add(times_off + 8)).is_none_or(|e| e > data.len()) {
+        return Vec::new();
+    }
+    let t_ver = u32::from_le_bytes([
+        data[times_off],
+        data[times_off + 1],
+        data[times_off + 2],
+        data[times_off + 3],
+    ]);
+    let t_n = u32::from_le_bytes([
+        data[times_off + 4],
+        data[times_off + 5],
+        data[times_off + 6],
+        data[times_off + 7],
+    ]) as usize;
+    if t_ver != 1 || t_n != n {
+        return Vec::new();
+    }
+    let mut keys = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = 8 + i * 25;
+        let mode = data[off] & 3;
+        let x = f32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]);
+        let y = f32::from_le_bytes([data[off + 5], data[off + 6], data[off + 7], data[off + 8]]);
+        let z = f32::from_le_bytes([data[off + 9], data[off + 10], data[off + 11], data[off + 12]]);
+        let w = f32::from_le_bytes([data[off + 13], data[off + 14], data[off + 15], data[off + 16]]);
+        let q = Quat::from_xyzw(x, y, z, w);
+        let q = if q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
+        let toff = times_off + 8 + i * 4;
+        let tick = i32::from_le_bytes([data[toff], data[toff + 1], data[toff + 2], data[toff + 3]]);
+        keys.push(CurveRotKey {
+            tick,
+            t: tick as f32 / 2400.0,
+            mode,
+            q,
+        });
+    }
+    keys.sort_by_key(|k| k.tick);
+    keys
+}
+
+fn eval_rotation_curve(keys: &[CurveRotKey], t: f32) -> Mat3 {
+    let Some(first) = keys.first() else {
+        return Mat3::IDENTITY;
+    };
+    if t <= first.t {
+        return Mat3::from_quat(first.q);
+    }
+    let last = keys.last().unwrap();
+    if t >= last.t {
+        return Mat3::from_quat(last.q);
+    }
+    let next = keys.partition_point(|k| k.t <= t);
+    let b = &keys[next.min(keys.len() - 1)];
+    let a = &keys[next.saturating_sub(1)];
+    if a.mode == 0 || b.t <= a.t {
+        return Mat3::from_quat(a.q);
+    }
+    let u = ((t - a.t) / (b.t - a.t)).clamp(0.0, 1.0);
+    let mut qb = b.q;
+    if a.q.dot(qb) < 0.0 {
+        qb = -qb;
+    }
+    Mat3::from_quat(a.q.slerp(qb, u).normalize())
+}
+
+fn decode_marker_curve(data: &[u8]) -> Vec<(i32, String)> {
+    if data.len() < 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if version != 1 && version != 2 {
+        return Vec::new();
+    }
+    let n = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if n > data.len() {
+        return Vec::new();
+    }
+    let mut values = Vec::with_capacity(n);
+    let mut pos = 8usize;
+    for _ in 0..n {
+        let Some(rel_nul) = data[pos..].iter().position(|&b| b == 0) else {
+            return Vec::new();
+        };
+        values.push(String::from_utf8_lossy(&data[pos..pos + rel_nul]).into_owned());
+        pos += rel_nul + 1;
+    }
+    if n.checked_mul(4).and_then(|x| x.checked_add(pos + 8)).is_none_or(|e| e > data.len()) {
+        return Vec::new();
+    }
+    let t_ver = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    let t_n = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+    if t_ver != 1 || t_n != n {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, val) in values.into_iter().enumerate() {
+        let toff = pos + 8 + i * 4;
+        let tick = i32::from_le_bytes([data[toff], data[toff + 1], data[toff + 2], data[toff + 3]]);
+        out.push((tick, val));
+    }
+    out
+}
+
+fn euler_mat_for_order(order_code: u32, xyz: [f32; 3]) -> Mat3 {
+    let order = match order_code {
+        1 => "XZY",
+        2 => "YZX",
+        3 => "YXZ",
+        4 => "ZXY",
+        5 => "ZYX",
+        _ => "XYZ",
+    };
+    order.chars().fold(Mat3::IDENTITY, |m, c| {
+        m * match c {
+            'X' => Mat3::from_rotation_x(xyz[0]),
+            'Y' => Mat3::from_rotation_y(xyz[1]),
+            _ => Mat3::from_rotation_z(xyz[2]),
+        }
+    })
+}
+
+fn read_axis_curves(doc: &Document, curve_r: Ref) -> [Vec<CurveFloatKey>; 3] {
+    let mut axes: [Vec<CurveFloatKey>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let Some(inst) = doc.dom.get_by_ref(curve_r) else {
+        return axes;
+    };
+    for &ch in inst.children() {
+        let Some(ci) = doc.dom.get_by_ref(ch) else {
+            continue;
+        };
+        if ci.class != "FloatCurve" {
+            continue;
+        }
+        let idx = match ci.name.as_str() {
+            "X" => 0,
+            "Y" => 1,
+            "Z" => 2,
+            _ => continue,
+        };
+        if let Some(bytes) = curve_values_and_times(doc, ch) {
+            axes[idx] = decode_float_curve(&bytes);
+        }
+    }
+    axes
+}
+
+struct CurveJointChannels {
+    pos: Option<[Vec<CurveFloatKey>; 3]>,
+    euler: Option<(u32, [Vec<CurveFloatKey>; 3])>,
+    quat: Option<Vec<CurveRotKey>>,
+}
+
+fn read_curve_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
+    let mut joint_channels: Vec<(String, CurveJointChannels)> = Vec::new();
+    let mut ticks: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut marker_map: HashMap<i32, Vec<KeyframeMarkerData>> = HashMap::new();
+
+    for desc in doc.dom.descendants_of(clip_r) {
+        let r = desc.referent();
+        if r == clip_r {
+            continue;
+        }
+        if desc.class == "MarkerCurve" {
+            if let Some(bytes) = curve_values_and_times(doc, r) {
+                for (tick, val) in decode_marker_curve(&bytes) {
+                    ticks.insert(tick);
+                    if desc.name != "NamedKeyframeEvent" {
+                        marker_map.entry(tick).or_default().push(KeyframeMarkerData {
+                            marker_ref: r,
+                            name: desc.name.clone(),
+                            value: val,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if desc.class != "Folder" || desc.name == "FaceControls" {
+            continue;
+        }
+        let mut pos = None;
+        let mut euler = None;
+        let mut quat = None;
+        for &ch in desc.children() {
+            let Some(ci) = doc.dom.get_by_ref(ch) else {
+                continue;
+            };
+            match ci.class.as_str() {
+                "Vector3Curve" => {
+                    let axes = read_axis_curves(doc, ch);
+                    for ax in &axes {
+                        for k in ax {
+                            ticks.insert(k.tick);
+                        }
+                    }
+                    if axes.iter().any(|a| !a.is_empty()) {
+                        pos = Some(axes);
+                    }
+                }
+                "EulerRotationCurve" => {
+                    let axes = read_axis_curves(doc, ch);
+                    for ax in &axes {
+                        for k in ax {
+                            ticks.insert(k.tick);
+                        }
+                    }
+                    let order = match doc.prop(ch, "RotationOrder") {
+                        Some(Variant::Enum(e)) => e.to_u32(),
+                        Some(Variant::EnumItem(e)) => e.value,
+                        _ => 0,
+                    };
+                    if axes.iter().any(|a| !a.is_empty()) {
+                        euler = Some((order, axes));
+                    }
+                }
+                "RotationCurve" => {
+                    if let Some(bytes) = curve_values_and_times(doc, ch) {
+                        let keys = decode_rotation_curve(&bytes);
+                        for k in &keys {
+                            ticks.insert(k.tick);
+                        }
+                        if !keys.is_empty() {
+                            quat = Some(keys);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pos.is_some() || euler.is_some() || quat.is_some() {
+            joint_channels.push((
+                desc.name.clone(),
+                CurveJointChannels { pos, euler, quat },
+            ));
+        }
+    }
+
+    let mut kfs = Vec::with_capacity(ticks.len());
+    for tick in ticks {
+        let time = tick as f32 / 2400.0;
+        let mut poses = HashMap::new();
+        for (name, ch) in &joint_channels {
+            let p = match &ch.pos {
+                Some(axes) => Vec3::new(
+                    eval_float_curve(&axes[0], time),
+                    eval_float_curve(&axes[1], time),
+                    eval_float_curve(&axes[2], time),
+                ),
+                None => Vec3::ZERO,
+            };
+            let rot = if let Some(qkeys) = &ch.quat {
+                eval_rotation_curve(qkeys, time)
+            } else if let Some((order, axes)) = &ch.euler {
+                euler_mat_for_order(
+                    *order,
+                    [
+                        eval_float_curve(&axes[0], time),
+                        eval_float_curve(&axes[1], time),
+                        eval_float_curve(&axes[2], time),
+                    ],
+                )
+            } else {
+                Mat3::IDENTITY
+            };
+            poses.insert(
+                name.clone(),
+                PoseData {
+                    pose_ref: Ref::none(),
+                    xform: Xform { pos: p, rot },
+                    weight: 1.0,
+                    easing_style: PoseEasingStyle::Linear,
+                    easing_dir: PoseEasingDirection::In,
+                },
+            );
+        }
+        let markers = marker_map.remove(&tick).unwrap_or_default();
+        kfs.push(KeyframeData {
+            kf_ref: Ref::none(),
+            time,
+            poses,
+            markers,
+        });
+    }
+    kfs
+}
+
 fn read_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
     let Some(clip) = doc.dom.get_by_ref(clip_r) else {
         return Vec::new();
     };
+    if clip.class == "CurveAnimation" {
+        return read_curve_keyframes(doc, clip_r);
+    }
     let mut kfs = Vec::new();
     for &child in clip.children() {
         let Some(kf_inst) = doc.dom.get_by_ref(child) else {
@@ -561,39 +1130,45 @@ fn read_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
         if kf_inst.class != "Keyframe" {
             continue;
         }
-        let time = match doc.prop(child, "Time") {
-            Some(Variant::Float32(t)) => t,
-            Some(Variant::Float64(t)) => t as f32,
-            _ => 0.0,
-        };
-        let mut poses = HashMap::new();
+        let time = read_f32_prop(doc, child, "Time", 0.0);
+        let mut poses: HashMap<String, PoseData> = HashMap::new();
         for desc in doc.dom.descendants_of(child) {
             if desc.class == "Pose" {
                 let pr = desc.referent();
                 let xf = match doc.prop(pr, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    Some(Variant::CFrame(cf)) => {
+                        let raw = Xform::from_cframe(&cf);
+                        Xform {
+                            pos: if raw.pos.is_finite() { raw.pos } else { Vec3::ZERO },
+                            rot: if raw.rot.is_finite() { raw.rot } else { Mat3::IDENTITY },
+                        }
+                    }
                     _ => Xform {
                         pos: Vec3::ZERO,
                         rot: Mat3::IDENTITY,
                     },
                 };
-                let weight = match doc.prop(pr, "Weight") {
-                    Some(Variant::Float32(w)) => w,
-                    Some(Variant::Float64(w)) => w as f32,
-                    _ => 1.0,
-                };
+                // Roblox Pose.Weight defaults to 1.0 when omitted.
+                let weight = read_f32_prop(doc, pr, "Weight", 1.0);
                 let easing_style = PoseEasingStyle::from_variant(doc.prop(pr, "EasingStyle"));
                 let easing_dir = PoseEasingDirection::from_variant(doc.prop(pr, "EasingDirection"));
-                poses.insert(
-                    desc.name.clone(),
-                    PoseData {
-                        pose_ref: pr,
-                        xform: xf,
-                        weight,
-                        easing_style,
-                        easing_dir,
-                    },
-                );
+                // Never clobber an active (weight > 0) pose with a zero-weight structural pose of the same name.
+                let should_insert = match poses.get(&desc.name) {
+                    Some(existing) => weight > 0.0 || existing.weight <= 0.0,
+                    None => true,
+                };
+                if should_insert {
+                    poses.insert(
+                        desc.name.clone(),
+                        PoseData {
+                            pose_ref: pr,
+                            xform: xf,
+                            weight,
+                            easing_style,
+                            easing_dir,
+                        },
+                    );
+                }
             }
         }
         let mut markers = Vec::new();
@@ -665,10 +1240,24 @@ fn clip_duration(kfs: &[KeyframeData]) -> f32 {
     kfs.iter().map(|k| k.time).fold(0.0f32, f32::max)
 }
 
+fn safe_quat_from_mat3(m: &Mat3) -> Quat {
+    if !m.is_finite() {
+        return Quat::IDENTITY;
+    }
+    let q = Quat::from_mat3(m);
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 fn slerp_xform(a: Xform, b: Xform, alpha: f32) -> Xform {
-    let pos = a.pos.lerp(b.pos, alpha);
-    let qa = Quat::from_mat3(&a.rot).normalize();
-    let mut qb = Quat::from_mat3(&b.rot).normalize();
+    let a_pos = if a.pos.is_finite() { a.pos } else { Vec3::ZERO };
+    let b_pos = if b.pos.is_finite() { b.pos } else { Vec3::ZERO };
+    let pos = a_pos.lerp(b_pos, alpha);
+    let qa = safe_quat_from_mat3(&a.rot);
+    let mut qb = safe_quat_from_mat3(&b.rot);
     if qa.dot(qb) < 0.0 {
         qb = -qb;
     }
@@ -679,8 +1268,13 @@ fn slerp_xform(a: Xform, b: Xform, alpha: f32) -> Xform {
         let (axis, angle) = delta.to_axis_angle();
         (qa * Quat::from_axis_angle(axis, angle * alpha)).normalize()
     };
+    let q = if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
     Xform {
-        pos,
+        pos: if pos.is_finite() { pos } else { Vec3::ZERO },
         rot: Mat3::from_quat(q),
     }
 }
@@ -814,6 +1408,7 @@ impl Editor {
                 let clips = find_clips(&self.game.doc, Some(rig_r));
                 if let Some((c, _)) = clips.first() {
                     self.ui.anim.clip_ref = Some(*c);
+                    self.sync_timeline_to_clip(*c);
                     if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
                         self.ui.anim.looping = l;
                     }
@@ -962,6 +1557,9 @@ impl Editor {
         self.game
             .doc
             .set_prop_live(motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+        if self.game.doc.class_of(motor).as_deref() == Some("Bone") {
+            return;
+        }
         let rig = Rig::read(&self.game.doc, rig_r);
         let mut transforms: HashMap<Ref, Xform> = HashMap::new();
         for j in &rig.joints {
@@ -1016,7 +1614,75 @@ impl Editor {
         self.apply_live_pose(rig_r, clip_r);
     }
 
-    /// Evaluates the active clip at `self.ui.anim.time` and poses the rig live in the 3D viewport.
+    /// Fits the timeline length to `clip_r`'s actual duration (so short 0.60s loops
+    /// don't stay stretched to 2.00s and freeze at the end).
+    fn sync_timeline_to_clip(&mut self, clip_r: Ref) {
+        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let dur = clip_duration(&kfs);
+        self.ui.anim.timeline_length = if dur > 0.01 {
+            dur.clamp(0.1, 120.0)
+        } else {
+            2.0
+        };
+        if self.ui.anim.time > self.ui.anim.timeline_length {
+            self.ui.anim.time = 0.0;
+        }
+    }
+
+    /// Selects a newly imported/inserted animation clip (KeyframeSequence or CurveAnimation),
+    /// auto-binds any enclosing/sibling rig model, fits the timeline to the clip's duration,
+    /// and applies its t=0 pose if the Animation Editor is open.
+    pub(crate) fn select_imported_clip(&mut self, clip_r: Ref) {
+        if !self.game.doc.exists(clip_r) {
+            return;
+        }
+        // Auto-detect an enclosing rig Model (e.g. Rig/AnimSaves/Clip) or sibling rig inside a bundle.
+        let mut cur = self.game.doc.dom.get_by_ref(clip_r).map(|i| i.parent()).unwrap_or(Ref::none());
+        let mut owner_rig = None;
+        while cur.is_some() {
+            if is_rig_model(&self.game.doc, cur) {
+                owner_rig = Some(cur);
+                break;
+            }
+            cur = self.game.doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+        }
+        if let Some(rr) = owner_rig {
+            if self.ui.anim.rig_ref != Some(rr) {
+                self.stop_anim_preview();
+                self.ui.anim.rig_ref = Some(rr);
+                self.ui.anim.selected_joint = None;
+            }
+        }
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = 0.0;
+        self.ui.anim.selected_kf_time = None;
+        self.ui.anim.pose_euler_cache = None;
+        self.sync_timeline_to_clip(clip_r);
+        if let Some(Variant::Bool(l)) = self.game.doc.prop(clip_r, "Loop") {
+            self.ui.anim.looping = l;
+        }
+        if let Some(rr) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
+            if self.ui.anim.selected_joint.is_none() {
+                let joints = rig_joints(&self.game.doc, rr);
+                let kfs = read_keyframes(&self.game.doc, clip_r);
+                let first_animated = joints.iter().find(|j| {
+                    kfs.iter().any(|kf| {
+                        lookup_joint_value(&kf.poses, &j.part1_name, Some(j.motor_name.as_str()))
+                            .is_some_and(|p| p.weight > 0.0)
+                    })
+                });
+                self.ui.anim.selected_joint = first_animated
+                    .or_else(|| joints.first())
+                    .map(|j| j.part1_name.clone());
+            }
+            if self.ui.anim.anim_open {
+                self.apply_live_pose(rr, clip_r);
+            }
+        }
+    }
+
+    /// Evaluates the active clip at `self.ui.anim.time` and poses the rig live in the 3D viewport
+    /// (supporting both `Motor6D`/`AnimationConstraint` rigs and skinned `Bone` rigs).
     fn apply_live_pose(&mut self, rig_r: Ref, clip_r: Ref) {
         self.ensure_pose_snapshot(rig_r);
         let kfs = read_keyframes(&self.game.doc, clip_r);
@@ -1040,9 +1706,7 @@ impl Editor {
                 .get_by_ref(j.part1)
                 .map(|i| i.name.as_str())
                 .unwrap_or("");
-            let xf = evaluated
-                .get(p1_name)
-                .or_else(|| evaluated.get(&j.name))
+            let xf = lookup_joint_value(&evaluated, p1_name, Some(j.name.as_str()))
                 .copied()
                 .unwrap_or(Xform {
                     pos: Vec3::ZERO,
@@ -1054,7 +1718,7 @@ impl Editor {
                 .set_prop_live(j.motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
         }
 
-        if rig.root.is_some() {
+        if rig.root.is_some() && !rig.joints.is_empty() {
             let root_xf = self
                 .ui
                 .anim
@@ -1062,6 +1726,24 @@ impl Editor {
                 .unwrap_or_else(|| part_cframe(&self.game.doc, rig.root));
             let solved = rig.solve(root_xf, &transforms);
             write_pose(&mut self.game.doc, &solved, None);
+        }
+
+        // Apply Bone.Transform for skinned Bone rigs (e.g. Granny GLB, Blender/Mixamo skinned meshes).
+        let bone_joints: Vec<(Ref, String)> = rig_joints(&self.game.doc, rig_r)
+            .into_iter()
+            .filter(|j| j.is_bone)
+            .map(|j| (j.motor, j.part1_name))
+            .collect();
+        for (bone_r, bone_name) in bone_joints {
+            let xf = lookup_joint_value(&evaluated, &bone_name, None)
+                .copied()
+                .unwrap_or(Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                });
+            self.game
+                .doc
+                .set_prop_live(bone_r, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
         }
     }
 
@@ -1148,7 +1830,7 @@ impl Editor {
                     .doc
                     .dom
                     .descendants_of(rig_r)
-                    .filter(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint"))
+                    .filter(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint" | "Bone"))
                     .map(|i| i.referent())
                     .collect();
                 for m in motors {
@@ -1300,15 +1982,27 @@ impl Editor {
         xf: Xform,
         merge: bool,
     ) {
+        if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
+            return;
+        }
+        let motor_alias = self.ui.anim.rig_ref.and_then(|rr| {
+            rig_joints(&self.game.doc, rr)
+                .into_iter()
+                .find(|j| j.part1_name == joint_name)
+                .map(|j| j.motor_name)
+        });
         let kfs = read_keyframes(&self.game.doc, clip_r);
-        if let Some(existing) = kfs.iter().find(|k| (k.time - time).abs() < 0.01) {
+        if let Some(existing) = kfs.iter().find(|k| (k.time - time).abs() < 0.01 && k.kf_ref.is_some()) {
             let kf_r = existing.kf_ref;
             let existing_pose = self
                 .game
                 .doc
                 .dom
                 .descendants_of(kf_r)
-                .find(|i| i.class == "Pose" && i.name == joint_name)
+                .find(|i| {
+                    i.class == "Pose"
+                        && (i.name == joint_name || motor_alias.as_deref() == Some(i.name.as_str()))
+                })
                 .map(|i| i.referent());
             let cf = Variant::CFrame(xf.to_cframe());
             if let Some(pr) = existing_pose {
@@ -1509,12 +2203,25 @@ impl Editor {
             return;
         };
         let sel_joint = self.ui.anim.selected_joint.as_deref();
+        let motor_alias = sel_joint.and_then(|sj| {
+            self.ui.anim.rig_ref.and_then(|rr| {
+                rig_joints(&self.game.doc, rr)
+                    .into_iter()
+                    .find(|j| j.part1_name == sj)
+                    .map(|j| j.motor_name)
+            })
+        });
         let mut pose_refs: Vec<Ref> = self
             .game
             .doc
             .dom
             .descendants_of(kf_r)
-            .filter(|i| i.class == "Pose" && sel_joint.is_none_or(|j| i.name == j))
+            .filter(|i| {
+                i.class == "Pose"
+                    && sel_joint.is_none_or(|j| {
+                        i.name == j || motor_alias.as_deref() == Some(i.name.as_str())
+                    })
+            })
             .map(|i| i.referent())
             .collect();
         if pose_refs.is_empty() && sel_joint.is_some() {
@@ -1639,12 +2346,12 @@ impl Editor {
                     );
                     let mut found_clip = None;
                     for &r in &inserted {
-                        if self.game.doc.class_of(r).as_deref() == Some("KeyframeSequence") {
+                        if self.game.doc.class_of(r).as_deref().is_some_and(is_anim_clip_class) {
                             found_clip = Some(r);
                             break;
                         }
                         for desc in self.game.doc.dom.descendants_of(r) {
-                            if desc.class == "KeyframeSequence" {
+                            if is_anim_clip_class(desc.class.as_str()) {
                                 found_clip = Some(desc.referent());
                                 break;
                             }
@@ -1656,6 +2363,7 @@ impl Editor {
                     if let Some(clip_r) = found_clip {
                         self.ui.anim.clip_ref = Some(clip_r);
                         self.ui.anim.time = 0.0;
+                        self.sync_timeline_to_clip(clip_r);
                         if let Some(Variant::Bool(l)) = self.game.doc.prop(clip_r, "Loop") {
                             self.ui.anim.looping = l;
                         }
@@ -1668,7 +2376,7 @@ impl Editor {
                             Some(format!("Could not decode rbxassetid://{id} as Roblox animation."));
                     } else {
                         self.ui.anim.import_status =
-                            Some(format!("Asset rbxassetid://{id} contains no KeyframeSequence."));
+                            Some(format!("Asset rbxassetid://{id} contains no KeyframeSequence or CurveAnimation."));
                     }
                 }
                 Err(e) => {
@@ -1691,7 +2399,13 @@ impl Editor {
             if let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
                 if self.game.doc.exists(rig_r) && self.game.doc.exists(clip_r) {
                     let kfs = read_keyframes(&self.game.doc, clip_r);
-                    let dur = clip_duration(&kfs).max(self.ui.anim.timeline_length).max(0.05);
+                    let kfs_dur = clip_duration(&kfs);
+                    let dur = if kfs_dur > 0.01 {
+                        kfs_dur
+                    } else {
+                        self.ui.anim.timeline_length
+                    }
+                    .max(0.05);
                     self.ui.anim.time += dt * self.ui.anim.speed;
                     if self.ui.anim.time > dur {
                         if self.ui.anim.looping {
@@ -1892,6 +2606,7 @@ impl Editor {
                         if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
                             self.ui.anim.clip_ref = Some(*c);
                             self.ui.anim.time = 0.0;
+                            self.sync_timeline_to_clip(*c);
                             if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
                                 self.ui.anim.looping = l;
                             }
@@ -2089,7 +2804,7 @@ impl Editor {
 
             let near_kf = kfs
                 .iter()
-                .filter(|k| (k.time - self.ui.anim.time).abs() < 0.05)
+                .filter(|k| k.kf_ref.is_some() && (k.time - self.ui.anim.time).abs() < 0.05)
                 .min_by(|a, b| {
                     (a.time - self.ui.anim.time)
                         .abs()
@@ -2127,7 +2842,7 @@ impl Editor {
                 .max_height(avail_h - 22.0)
                 .show(&mut cols[0], |ui| {
                     if joints.is_empty() {
-                        ui.label(RichText::new("No Motor6D joints found.").color(theme::TEXT_DIM));
+                        ui.label(RichText::new("No Motor6D or Bone joints found.").color(theme::TEXT_DIM));
                     }
                     for j in &joints {
                         let sel = self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str());
@@ -2219,7 +2934,9 @@ impl Editor {
                 .or_else(|| resp.interact_pointer_pos());
             if let Some(pos) = start_pos {
                 if let Some((kf_r, kf_t)) = find_hit_kf(pos) {
-                    self.ui.anim.dragging_kf = Some((kf_r, kf_t, kf_t));
+                    if kf_r.is_some() {
+                        self.ui.anim.dragging_kf = Some((kf_r, kf_t, kf_t));
+                    }
                     self.ui.anim.selected_kf_time = Some(kf_t);
                     self.ui.anim.time = kf_t;
                     self.ui.anim.playing = false;
@@ -2294,6 +3011,12 @@ impl Editor {
         // Diamond markers for each keyframe + event flags for KeyframeMarkers
         let event_col = Color32::from_rgb(80, 210, 240);
         let dragging_kf_ref = self.ui.anim.dragging_kf.map(|(r, _, _)| r);
+        let sel_joint_motor = self.ui.anim.selected_joint.as_deref().and_then(|sj| {
+            rig_joints(&self.game.doc, rig_r)
+                .into_iter()
+                .find(|j| j.part1_name == sj)
+                .map(|j| j.motor_name)
+        });
         for kf in kfs {
             let kf_time = match self.ui.anim.dragging_kf {
                 Some((dr, _, cur_t)) if dr == kf.kf_ref => cur_t,
@@ -2308,10 +3031,16 @@ impl Editor {
                     .selected_kf_time
                     .is_some_and(|st| (kf_time - st).abs() < 0.01);
             let is_near = (kf_time - self.ui.anim.time).abs() < 0.025;
+            let has_selected_joint_pose = self.ui.anim.selected_joint.as_deref().is_none_or(|sj| {
+                lookup_joint_value(&kf.poses, sj, sel_joint_motor.as_deref())
+                    .is_some_and(|p| p.weight > 0.0)
+            });
             let fill = if is_selected || is_near {
                 theme::SELECT
-            } else {
+            } else if has_selected_joint_pose {
                 theme::WARN
+            } else {
+                Color32::from_rgb(135, 110, 65)
             };
             let r = if is_selected { 6.5 } else { 5.5 };
             let stroke = if is_selected {
@@ -2370,11 +3099,17 @@ impl Editor {
             return;
         };
 
+        let motor_alias = rig_joints(&self.game.doc, rig_r)
+            .into_iter()
+            .find(|j| j.part1_name == joint_name)
+            .map(|j| j.motor_name);
         let evaluated = evaluate_clip(kfs, self.ui.anim.time);
-        let cur_xf = evaluated.get(&joint_name).copied().unwrap_or(Xform {
-            pos: Vec3::ZERO,
-            rot: Mat3::IDENTITY,
-        });
+        let cur_xf = lookup_joint_value(&evaluated, &joint_name, motor_alias.as_deref())
+            .copied()
+            .unwrap_or(Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            });
         let mut rot = match &self.ui.anim.pose_euler_cache {
             Some((cached_joint, cached_rot)) if cached_joint == &joint_name => *cached_rot,
             _ => cur_xf.orientation_deg(),
@@ -2468,8 +3203,7 @@ impl Editor {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         let cur_pose = current_kf.and_then(|kf| {
-            kf.poses
-                .get(&joint_name)
+            lookup_joint_value(&kf.poses, &joint_name, motor_alias.as_deref())
                 .or_else(|| kf.poses.values().next())
         });
         let cur_style = cur_pose
@@ -2670,13 +3404,17 @@ impl Editor {
             );
         }
 
-        // Collect keyframe samples for this joint
+        // Collect keyframe samples for this joint (matching Part1.Name or Motor6D.Name)
+        let motor_alias = rig_joints(&self.game.doc, rig_r)
+            .into_iter()
+            .find(|j| j.part1_name == joint_name)
+            .map(|j| j.motor_name);
         let mut pts_x = Vec::new();
         let mut pts_y = Vec::new();
         let mut pts_z = Vec::new();
         let mut kf_times = Vec::new();
         for kf in kfs {
-            if let Some(p) = kf.poses.get(&joint_name) {
+            if let Some(p) = lookup_joint_value(&kf.poses, &joint_name, motor_alias.as_deref()) {
                 if p.weight > 0.0 {
                     let deg = p.xform.orientation_deg();
                     let x = t_to_x(kf.time);
@@ -2863,7 +3601,7 @@ impl Editor {
         }
 
         ui.add_space(6.0);
-        ui.label(RichText::new("Motor6D Joints").strong());
+        ui.label(RichText::new("Rig Joints (Motor6D / Bone)").strong());
         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
             for j in &joints {
                 ui.horizontal(|ui| {
@@ -3583,5 +4321,333 @@ impl Editor {
             .show(ui, |ui| {
                 self.anim_editor_body_ui(ui);
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::types::BinaryString;
+    use rbx_dom_weak::WeakDom;
+
+    fn encode_float_curve(keys: &[(f32, f32, u8)]) -> Variant {
+        let n = keys.len() as u32;
+        let mut buf = Vec::with_capacity(16 + keys.len() * 18);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(_, v, mode) in keys {
+            buf.extend_from_slice(&(mode as u16).to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(t, _, _) in keys {
+            let tick = (t * 2400.0).round() as i32;
+            buf.extend_from_slice(&tick.to_le_bytes());
+        }
+        Variant::BinaryString(BinaryString::from(buf))
+    }
+
+    fn encode_rotation_curve(keys: &[(f32, Quat, u8)]) -> Variant {
+        let n = keys.len() as u32;
+        let mut buf = Vec::with_capacity(16 + keys.len() * 29);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(_, q, mode) in keys {
+            buf.push((mode & 3) | 12);
+            buf.extend_from_slice(&q.x.to_le_bytes());
+            buf.extend_from_slice(&q.y.to_le_bytes());
+            buf.extend_from_slice(&q.z.to_le_bytes());
+            buf.extend_from_slice(&q.w.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(t, _, _) in keys {
+            let tick = (t * 2400.0).round() as i32;
+            buf.extend_from_slice(&tick.to_le_bytes());
+        }
+        Variant::BinaryString(BinaryString::from(buf))
+    }
+
+    fn encode_marker_curve(markers: &[(f32, &str)]) -> Variant {
+        let n = markers.len() as u32;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(_, val) in markers {
+            buf.extend_from_slice(val.as_bytes());
+            buf.push(0);
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&n.to_le_bytes());
+        for &(t, _) in markers {
+            let tick = (t * 2400.0).round() as i32;
+            buf.extend_from_slice(&tick.to_le_bytes());
+        }
+        Variant::BinaryString(BinaryString::from(buf))
+    }
+
+    fn test_doc() -> (Document, Ref) {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let doc = Document::from_play_dom(dom, String::new());
+        (doc, ws)
+    }
+
+    #[test]
+    fn nested_r6_pose_extraction_and_joint_aliases() {
+        let (mut doc, ws) = test_doc();
+        let kfs = doc.dom.insert(ws, InstanceBuilder::new("KeyframeSequence").with_name("BestWalkAnimR6"));
+
+        let kf0 = doc.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        // HumanoidRootPart has Weight = 0.0 (structural passthrough)
+        let hrp0 = doc.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("HumanoidRootPart")
+                .with_property("Weight", Variant::Float32(0.0)),
+        );
+        // Torso has Weight omitted (must default to 1.0)
+        let torso0 = doc.dom.insert(
+            hrp0,
+            InstanceBuilder::new("Pose")
+                .with_name("Torso")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 0.2, 0.0), Vec3::new(5.0, 0.0, 0.0)).to_cframe())),
+        );
+        for (name, deg) in [
+            ("Head", Vec3::new(2.0, 0.0, 0.0)),
+            ("Left Arm", Vec3::new(-30.0, 0.0, 0.0)),
+            ("Right Arm", Vec3::new(30.0, 0.0, 0.0)),
+            ("Left Leg", Vec3::new(25.0, 0.0, 0.0)),
+            ("Right Leg", Vec3::new(-25.0, 0.0, 0.0)),
+        ] {
+            doc.dom.insert(
+                torso0,
+                InstanceBuilder::new("Pose")
+                    .with_name(name)
+                    .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, deg).to_cframe())),
+            );
+        }
+        // Duplicate Weight = 0.0 pose of same name must not clobber active Right Arm pose
+        doc.dom.insert(
+            torso0,
+            InstanceBuilder::new("Pose")
+                .with_name("Right Arm")
+                .with_property("Weight", Variant::Float32(0.0)),
+        );
+
+        let kf1 = doc.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.5)),
+        );
+        let hrp1 = doc.dom.insert(kf1, InstanceBuilder::new("Pose").with_name("HumanoidRootPart").with_property("Weight", Variant::Float32(0.0)));
+        let torso1 = doc.dom.insert(hrp1, InstanceBuilder::new("Pose").with_name("Torso"));
+        // Also test Motor6D name ("Right Shoulder") matching Part1 name ("Right Arm")
+        doc.dom.insert(
+            torso1,
+            InstanceBuilder::new("Pose")
+                .with_name("Right Shoulder")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(-45.0, 0.0, 0.0)).to_cframe())),
+        );
+
+        let frames = read_keyframes(&doc, kfs);
+        assert_eq!(frames.len(), 2);
+        for name in ["Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"] {
+            let p = frames[0].poses.get(name).unwrap_or_else(|| panic!("missing pose {name}"));
+            assert!(p.weight > 0.0, "{name} should default to Weight 1.0");
+        }
+        assert_eq!(frames[0].poses["HumanoidRootPart"].weight, 0.0);
+        assert!((frames[0].poses["Right Arm"].xform.orientation_deg().x - 30.0).abs() < 0.1);
+
+        // Motor6D alias lookup resolves "Right Shoulder" when querying Part1 "Right Arm"
+        let p_alias = lookup_joint_value(&frames[1].poses, "Right Arm", Some("Right Shoulder")).unwrap();
+        assert!((p_alias.xform.orientation_deg().x - (-45.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn nested_r15_pose_extraction() {
+        let (mut doc, ws) = test_doc();
+        let kfs = doc.dom.insert(ws, InstanceBuilder::new("KeyframeSequence").with_name("WalkR15"));
+        let kf = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.25)));
+        let hrp = doc.dom.insert(kf, InstanceBuilder::new("Pose").with_name("HumanoidRootPart").with_property("Weight", Variant::Float32(0.0)));
+        let lt = doc.dom.insert(hrp, InstanceBuilder::new("Pose").with_name("LowerTorso"));
+        let ut = doc.dom.insert(lt, InstanceBuilder::new("Pose").with_name("UpperTorso"));
+        let lua = doc.dom.insert(ut, InstanceBuilder::new("Pose").with_name("LeftUpperArm"));
+        let lla = doc.dom.insert(lua, InstanceBuilder::new("Pose").with_name("LeftLowerArm"));
+        doc.dom.insert(
+            lla,
+            InstanceBuilder::new("Pose")
+                .with_name("LeftHand")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)).to_cframe())),
+        );
+
+        let frames = read_keyframes(&doc, kfs);
+        assert_eq!(frames.len(), 1);
+        for limb in ["LowerTorso", "UpperTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand"] {
+            assert!(frames[0].poses.contains_key(limb), "missing R15 limb {limb}");
+        }
+        assert!((frames[0].poses["LeftHand"].xform.orientation_deg().y - 20.0).abs() < 0.1);
+    }
+
+
+    #[test]
+    fn bone_rig_discovery_and_mixamo_prefix_lookup() {
+        let (mut doc, ws) = test_doc();
+        let root = doc.dom.root_ref();
+        let rep = doc.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+
+        // Skinned GLB-style Bone rig (no Motor6D, only MeshPart -> Bone hierarchy)
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Granny"));
+        let mesh = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("Body"));
+        let hips = doc.dom.insert(mesh, InstanceBuilder::new("Bone").with_name("mixamorig:Hips"));
+        let spine = doc.dom.insert(hips, InstanceBuilder::new("Bone").with_name("mixamorig:Spine"));
+        let head = doc.dom.insert(spine, InstanceBuilder::new("Bone").with_name("mixamorig:Head"));
+
+        assert!(is_rig_model(&doc, model), "Bone-only skinned rig must be recognized");
+        let joints = rig_joints(&doc, model);
+        assert_eq!(joints.len(), 3, "rig_joints must discover all 3 Bones");
+        assert!(joints.iter().all(|j| j.is_bone));
+        assert_eq!(joints[0].motor, hips);
+        assert_eq!(joints[0].part0_name, "Body");
+        assert_eq!(joints[1].motor, spine);
+        assert_eq!(joints[1].part0_name, "mixamorig:Hips");
+        assert_eq!(joints[2].motor, head);
+        assert_eq!(joints[2].part0_name, "mixamorig:Spine");
+
+        // Clip stored in ReplicatedStorage must still be discovered by find_clips
+        let kfs = doc.dom.insert(rep, InstanceBuilder::new("KeyframeSequence").with_name("GrannyWalk"));
+        let kf0 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.0)));
+        doc.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(15.0, 0.0, 0.0)).to_cframe())),
+        );
+        let clips = find_clips(&doc, Some(model));
+        assert!(clips.iter().any(|(r, _)| *r == kfs), "find_clips must discover clips in ReplicatedStorage");
+
+        let frames = read_keyframes(&doc, kfs);
+        let eval = evaluate_clip(&frames, 0.0);
+        // Prefix-stripped fallback matches "mixamorig:Head" against "Head"
+        let head_xf = lookup_joint_value(&eval, "mixamorig:Head", None).expect("prefix-stripped match");
+        assert!((head_xf.orientation_deg().x - 15.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn curve_animation_v2_rotation_and_nan_safety() {
+        // Version 2 RotationCurve must decode cleanly (not be dropped)
+        let q = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_le_bytes()); // version 2
+        buf.extend_from_slice(&1u32.to_le_bytes()); // count 1
+        buf.push(1 | 12);
+        buf.extend_from_slice(&q.x.to_le_bytes());
+        buf.extend_from_slice(&q.y.to_le_bytes());
+        buf.extend_from_slice(&q.z.to_le_bytes());
+        buf.extend_from_slice(&q.w.to_le_bytes());
+        buf.extend_from_slice(&0.0f32.to_le_bytes());
+        buf.extend_from_slice(&0.0f32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1200i32.to_le_bytes());
+        let keys = decode_rotation_curve(&buf);
+        assert_eq!(keys.len(), 1);
+        assert!((keys[0].t - 0.5).abs() < 1e-4);
+
+        // NaN pose sanitization in slerp_xform must never propagate NaN
+        let bad = Xform {
+            pos: Vec3::splat(f32::NAN),
+            rot: Mat3::from_cols_array(&[f32::NAN; 9]),
+        };
+        let good = Xform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            rot: Mat3::IDENTITY,
+        };
+        let res = slerp_xform(bad, good, 0.5);
+        assert!(res.pos.is_finite());
+        assert!(res.rot.is_finite());
+    }
+
+    #[test]
+    fn curve_animation_discovery_and_evaluation() {
+        let (mut doc, ws) = test_doc();
+        let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("BestRunAnimR6"));
+        let ca = doc.dom.insert(folder, InstanceBuilder::new("CurveAnimation").with_name("RunCurve"));
+
+        let hrp = doc.dom.insert(ca, InstanceBuilder::new("Folder").with_name("HumanoidRootPart"));
+        let torso = doc.dom.insert(hrp, InstanceBuilder::new("Folder").with_name("Torso"));
+        let pos_curve = doc.dom.insert(torso, InstanceBuilder::new("Vector3Curve").with_name("Position"));
+        doc.dom.insert(
+            pos_curve,
+            InstanceBuilder::new("FloatCurve")
+                .with_name("Y")
+                .with_property("ValuesAndTimes", encode_float_curve(&[(0.0, 0.0, 1), (0.5, 1.0, 1)])),
+        );
+        let rot_curve = doc.dom.insert(
+            torso,
+            InstanceBuilder::new("EulerRotationCurve")
+                .with_name("Rotation")
+                .with_property("RotationOrder", Variant::Enum(Enum::from_u32(0))),
+        );
+        doc.dom.insert(
+            rot_curve,
+            InstanceBuilder::new("FloatCurve")
+                .with_name("X")
+                .with_property(
+                    "ValuesAndTimes",
+                    encode_float_curve(&[(0.0, 0.0, 1), (0.5, std::f32::consts::FRAC_PI_2, 1)]),
+                ),
+        );
+
+        let rarm = doc.dom.insert(torso, InstanceBuilder::new("Folder").with_name("Right Arm"));
+        doc.dom.insert(
+            rarm,
+            InstanceBuilder::new("RotationCurve")
+                .with_name("Rotation")
+                .with_property(
+                    "ValuesAndTimes",
+                    encode_rotation_curve(&[
+                        (0.0, Quat::IDENTITY, 1),
+                        (0.5, Quat::from_rotation_x(std::f32::consts::FRAC_PI_4), 1),
+                    ]),
+                ),
+        );
+
+        doc.dom.insert(
+            ca,
+            InstanceBuilder::new("MarkerCurve")
+                .with_name("Footstep")
+                .with_property("ValuesAndTimes", encode_marker_curve(&[(0.5, "Right")])),
+        );
+
+        let clips = find_clips(&doc, None);
+        assert!(clips.iter().any(|(r, _)| *r == ca), "find_clips must discover CurveAnimation");
+
+        let frames = read_keyframes(&doc, ca);
+        assert_eq!(frames.len(), 2);
+        assert!((frames[0].time - 0.0).abs() < 1e-4);
+        assert!((frames[1].time - 0.5).abs() < 1e-4);
+        assert!((frames[1].poses["Torso"].xform.pos.y - 1.0).abs() < 1e-4);
+        assert!((frames[1].poses["Torso"].xform.orientation_deg().x - 90.0).abs() < 0.2);
+        assert!((frames[1].poses["Right Arm"].xform.orientation_deg().x - 45.0).abs() < 0.2);
+        assert_eq!(frames[1].markers.len(), 1);
+        assert_eq!(frames[1].markers[0].name, "Footstep");
+        assert_eq!(frames[1].markers[0].value, "Right");
+
+        let mid = evaluate_clip(&frames, 0.25);
+        assert!((mid["Torso"].pos.y - 0.5).abs() < 1e-3);
+        assert!((mid["Right Arm"].orientation_deg().x - 22.5).abs() < 0.5);
     }
 }

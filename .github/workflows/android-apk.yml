@@ -59,7 +59,7 @@ jobs:
           D8="$ANDROID_HOME/build-tools/33.0.2/d8"
           mkdir -p /tmp/java-check /tmp/dex-check
           javac --release 11 -Xlint:deprecation -classpath "$ANDROID_JAR" -d /tmp/java-check \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/RustudioActivity.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-check \
             /tmp/java-check/com/logosforgestudios/rustudio/*.class
           ls -lh /tmp/dex-check/classes.dex
@@ -137,14 +137,14 @@ jobs:
         if: steps.xbuild-cache.outputs.cache-hit != 'true'
         run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
 
-      - name: Compile RustudioActivity.java to classes.dex
+      - name: Compile Java sources to classes.dex
         run: |
           set -euo pipefail
           ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
           D8="$ANDROID_HOME/build-tools/33.0.2/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/RustudioActivity.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
             /tmp/java-classes/com/logosforgestudios/rustudio/*.class
           cp /tmp/dex-out/classes.dex crates/rustudio-android/classes.dex
@@ -221,7 +221,7 @@ jobs:
           D8="$ANDROID_HOME/build-tools/33.0.2/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out /tmp/androidx-deps dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/RustudioActivity.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
           DISCORD_JARS=()
           if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
             DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
@@ -312,6 +312,22 @@ jobs:
               intent_el = ET.SubElement(queries, "intent")
               ET.SubElement(intent_el, "action", {a_name: action_name})
           ET.SubElement(queries, "package", {a_name: "com.discord"})
+
+          # 3. Register RustudioDocumentsProvider (Android SAF storage roots)
+          app_el = root.find("application")
+          if app_el is not None:
+              provider_cls = "com.logosforgestudios.rustudio.RustudioDocumentsProvider"
+              existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
+              if not existing:
+                  provider_el = ET.SubElement(app_el, "provider", {
+                      a_name: provider_cls,
+                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.rustudio.documents",
+                      f"{{{ANDROID_NS}}}exported": "true",
+                      f"{{{ANDROID_NS}}}grantUriPermissions": "true",
+                      f"{{{ANDROID_NS}}}permission": "android.permission.MANAGE_DOCUMENTS",
+                  })
+                  if_el = ET.SubElement(provider_el, "intent-filter")
+                  ET.SubElement(if_el, "action", {a_name: "android.content.action.DOCUMENTS_PROVIDER"})
 
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYMANIFEST
@@ -425,10 +441,14 @@ jobs:
             "discord-1576945794349662238" \
             "android.support.customtabs.action.CustomTabsService" \
             "com.discord.socialsdk.rpc.IDiscordRpcService" \
-            "com.discord"; do
+            "com.discord" \
+            "com.logosforgestudios.rustudio.RustudioDocumentsProvider" \
+            "com.logosforgestudios.rustudio.documents" \
+            "android.permission.MANAGE_DOCUMENTS" \
+            "android.content.action.DOCUMENTS_PROVIDER"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
           done
-          echo "VERIFIED AndroidManifest.xml Discord OAuth2 + queries entries" 
+          echo "VERIFIED AndroidManifest.xml Discord OAuth2, queries, and SAF DocumentsProvider entries" 
 
       - name: Upload Universal Release APK
         uses: actions/upload-artifact@v4
