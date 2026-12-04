@@ -29,6 +29,7 @@ pub struct Endpoints {
     pub groups: String,
     pub thumbnails: String,
     pub assetdelivery: String,
+    pub data: String,
 }
 
 impl Default for Endpoints {
@@ -40,6 +41,7 @@ impl Default for Endpoints {
             groups: "https://groups.roblox.com".into(),
             thumbnails: "https://thumbnails.roblox.com".into(),
             assetdelivery: "https://assetdelivery.roblox.com".into(),
+            data: "https://data.roblox.com".into(),
         }
     }
 }
@@ -55,6 +57,7 @@ impl Endpoints {
             groups: h("groups"),
             thumbnails: h("thumbnails"),
             assetdelivery: h("assetdelivery"),
+            data: h("data"),
         }
     }
 }
@@ -334,6 +337,133 @@ fn error_message(text: &str) -> Option<String> {
 
 const BASEPLATE_TEMPLATE_ID: u64 = 95206881;
 
+const METADATA_PATCH_BACKOFF_MS: [u64; 4] = [500, 1000, 1500, 2000];
+
+fn is_transient_patch_status(status: Option<u16>) -> bool {
+    status.is_none() || matches!(status, Some(403 | 404 | 429) | Some(500..=599))
+}
+
+pub fn is_placeholder_place_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("baseplate")
+        || trimmed.contains("'s Place")
+        || trimmed.contains("\u{2019}s Place")
+}
+
+fn write_json_with_retry(
+    session: &Session,
+    method: &str,
+    url: &str,
+    action: &str,
+    payload: &Value,
+) -> std::result::Result<String, (Option<u16>, Error)> {
+    let mut last_err = None;
+    for attempt in 0..=METADATA_PATCH_BACKOFF_MS.len() {
+        match write_json_status(session, method, url, action, payload) {
+            Ok(text) => return Ok(text),
+            Err((status, err)) => {
+                if is_transient_patch_status(status) && attempt < METADATA_PATCH_BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(METADATA_PATCH_BACKOFF_MS[attempt]));
+                    continue;
+                }
+                last_err = Some((status, err));
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| (None, Error::new(format!("{action} failed")))))
+}
+
+fn patch_place_metadata(
+    session: &Session,
+    ep: &Endpoints,
+    place_id: u64,
+    action: &str,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let mut normalized = patch.clone();
+    if let Some(name_val) = normalized.get("name") {
+        let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return Err(Error::new("Enter a name for the place"));
+        }
+        normalized.insert("name".into(), Value::String(trimmed.to_string()));
+    }
+    let patch_url = format!("{}/v2/places/{place_id}", ep.develop);
+    let patch_value = Value::Object(normalized.clone());
+
+    let (first_status, first_err) = match write_json_with_retry(session, "PATCH", &patch_url, action, &patch_value) {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+
+    let mut existing_obj: Option<serde_json::Map<String, Value>> = None;
+
+    // If a partial v2 PATCH was rejected with HTTP 400 or 500, read the current place
+    // configuration, merge our updated fields into it, and resend a full v2 PATCH.
+    if matches!(first_status, Some(400 | 500)) {
+        if let Ok((200, text)) = session.get(&patch_url) {
+            if let Some(Value::Object(existing)) = json(&text) {
+                let mut merged = serde_json::Map::new();
+                for key in [
+                    "name",
+                    "description",
+                    "maxPlayerCount",
+                    "allowCopying",
+                    "socialSlotType",
+                    "customSocialSlotsCount",
+                ] {
+                    if let Some(val) = existing.get(key) {
+                        if !val.is_null() {
+                            merged.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                for (k, v) in &normalized {
+                    merged.insert(k.clone(), v.clone());
+                }
+                if let Some(name_str) = merged.get("name").and_then(Value::as_str).map(str::trim) {
+                    if !name_str.is_empty() {
+                        merged.insert("name".into(), Value::String(name_str.to_string()));
+                    }
+                }
+                existing_obj = Some(existing);
+                if write_json_status(session, "PATCH", &patch_url, action, &Value::Object(merged)).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Final fallback: develop v1 POST when the patch only updates name/description.
+    if normalized.keys().all(|k| k == "name" || k == "description") {
+        let v1_name = normalized
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("name")).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let v1_desc = normalized
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("description")).and_then(Value::as_str))
+            .unwrap_or("");
+        if let Some(name) = v1_name {
+            let v1_url = format!("{}/v1/places/{place_id}", ep.develop);
+            let v1_payload = json!({ "name": name, "description": v1_desc });
+            if write_json_status(session, "POST", &v1_url, action, &v1_payload).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(first_err)
+}
+
 pub(crate) fn create_experience(
     session: &Session,
     ep: &Endpoints,
@@ -341,7 +471,8 @@ pub(crate) fn create_experience(
     description: &str,
     group: Option<u64>,
 ) -> Result<(u64, u64)> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the experience"));
     }
 
@@ -360,13 +491,25 @@ pub(crate) fn create_experience(
     let universe = created_id(&reply, "universeId", "Create experience")?;
     let place = created_id(&reply, "rootPlaceId", &format!("Create experience {universe}"))?;
 
-    write_json(
-        session,
-        "PATCH",
-        &format!("{}/v2/universes/{universe}/configuration", ep.develop),
-        &format!("Experience {universe} (start place {place}) was created, but setting its name and description"),
-        json!({ "name": name, "description": description }),
-    )?;
+    let universe_url = format!("{}/v2/universes/{universe}/configuration", ep.develop);
+    let universe_action =
+        format!("Experience {universe} (start place {place}) was created, but setting its name and description");
+    let universe_payload = json!({ "name": name, "description": description });
+    write_json_with_retry(session, "PATCH", &universe_url, &universe_action, &universe_payload)
+        .map_err(|(_, e)| e)?;
+
+    // Also rename the root place immediately (best-effort) so it does not stay
+    // stuck as "Baseplate" or "<user>'s Place: <number>".
+    let mut root_patch = serde_json::Map::new();
+    root_patch.insert("name".into(), json!(name));
+    if !description.trim().is_empty() {
+        root_patch.insert("description".into(), json!(description));
+    }
+    let root_action = format!("Experience {universe} root place {place} rename");
+    if let Err(err) = patch_place_metadata(session, ep, place, &root_action, &root_patch) {
+        eprintln!("[rustudio-account] {err}");
+    }
+
     Ok((universe, place))
 }
 
@@ -390,7 +533,8 @@ fn create_place_with_description(
     name: &str,
     description: &str,
 ) -> Result<CreatePlaceOutcome> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the place"));
     }
     if universe == 0 {
@@ -412,31 +556,10 @@ fn create_place_with_description(
     if !description.trim().is_empty() {
         patch.insert("description".into(), json!(description));
     }
-    let patch_url = format!("{}/v2/places/{place}", ep.develop);
     let patch_action = format!("Place {place} was created in experience {universe}, but setting its name");
-    let patch_value = Value::Object(patch);
-
-    // Newly created places can briefly lag on develop.roblox.com; retry transient
-    // 404/429/5xx/network errors with short backoff before returning the created ID.
-    const PATCH_BACKOFF_MS: [u64; 2] = [400, 800];
-    let mut patch_warning = None;
-    for attempt in 0..=PATCH_BACKOFF_MS.len() {
-        match write_json_status(session, "PATCH", &patch_url, &patch_action, &patch_value) {
-            Ok(_) => {
-                patch_warning = None;
-                break;
-            }
-            Err((status, err)) => {
-                let transient = status.is_none() || matches!(status, Some(404 | 429) | Some(500..=599));
-                if transient && attempt < PATCH_BACKOFF_MS.len() {
-                    std::thread::sleep(Duration::from_millis(PATCH_BACKOFF_MS[attempt]));
-                    continue;
-                }
-                patch_warning = Some(err.0);
-                break;
-            }
-        }
-    }
+    let patch_warning = patch_place_metadata(session, ep, place, &patch_action, &patch)
+        .err()
+        .map(|e| e.0);
 
     Ok(CreatePlaceOutcome {
         place_id: place,
@@ -762,10 +885,11 @@ impl CloudApi {
         }
         let mut body = serde_json::Map::new();
         if let Some(name) = &patch.name {
-            if name.trim().is_empty() {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
                 return Err(Error::new("Enter a name for the place"));
             }
-            body.insert("name".into(), json!(name));
+            body.insert("name".into(), json!(trimmed));
         }
         if let Some(description) = &patch.description {
             body.insert("description".into(), json!(description));
@@ -782,14 +906,13 @@ impl CloudApi {
         if body.is_empty() {
             return Ok(());
         }
-        write_json(
+        patch_place_metadata(
             &self.session,
-            "PATCH",
-            &format!("{}/v2/places/{place_id}", self.ep.develop),
+            &self.ep,
+            place_id,
             &format!("Update place {place_id}"),
-            Value::Object(body),
-        )?;
-        Ok(())
+            &body,
+        )
     }
 
     /// Experience icons (thumbnails `v1/games/icons`, 150x150 PNG URLs).
@@ -873,11 +996,26 @@ impl CloudApi {
                 .and_then(|ps| ps.into_iter().find(|p| p.id == place_id).map(|p| p.name))
                 .unwrap_or_else(|| {
                     if place_id == origin.root_place_id {
-                        exp.name
+                        exp.name.clone()
                     } else {
                         format!("Place {place_id}")
                     }
                 });
+        }
+        if is_placeholder_place_name(&origin.name) || origin.name == format!("Place {place_id}") {
+            if let Ok(cfg) = self.get_place_config(place_id) {
+                let cfg_name = cfg.name.trim();
+                if !is_placeholder_place_name(cfg_name) {
+                    origin.name = cfg_name.to_string();
+                }
+            }
+        }
+        if place_id == origin.root_place_id {
+            if is_placeholder_place_name(&origin.name) && !is_placeholder_place_name(&exp.name) {
+                origin.name = exp.name;
+            } else if is_placeholder_place_name(&origin.experience) && !is_placeholder_place_name(&origin.name) {
+                origin.experience = origin.name.clone();
+            }
         }
         Ok(origin)
     }
@@ -1552,10 +1690,17 @@ impl CloudApi {
         if universe_id == 0 {
             return Err(Error::new("Missing universe ID"));
         }
-        let payload = match patch {
+        let mut payload = match patch {
             Value::Object(updates) => updates,
             _ => serde_json::Map::new(),
         };
+        if let Some(name_val) = payload.get("name") {
+            let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                return Err(Error::new("Enter a name for the experience"));
+            }
+            payload.insert("name".into(), Value::String(trimmed.to_string()));
+        }
         self.patch_universe_config_map(
             universe_id,
             &format!("Update universe {universe_id} configuration"),
@@ -1597,9 +1742,10 @@ impl CloudApi {
         mime: &str,
         bytes: &[u8],
     ) -> Result<u64> {
-        upload_asset(
+        upload_asset_with_data(
             &self.session,
             &self.ep.apis,
+            &self.ep.data,
             asset_type,
             display_name,
             description,
@@ -1623,6 +1769,33 @@ pub fn upload_asset(
     mime: &str,
     bytes: &[u8],
 ) -> Result<u64> {
+    upload_asset_with_data(
+        session,
+        apis,
+        "https://data.roblox.com",
+        asset_type,
+        display_name,
+        description,
+        group_id,
+        filename,
+        mime,
+        bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_asset_with_data(
+    session: &Session,
+    apis: &str,
+    data_base: &str,
+    asset_type: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<u64> {
     let creator = match group_id {
         Some(gid) => serde_json::json!({ "groupId": gid.to_string() }),
         None => serde_json::json!({ "userId": session.profile.id.to_string() }),
@@ -1631,7 +1804,10 @@ pub fn upload_asset(
         "assetType": asset_type,
         "displayName": display_name,
         "description": description,
-        "creationContext": { "creator": creator },
+        "creationContext": {
+            "creator": creator,
+            "expectedPrice": 0,
+        },
     });
     let (content_type, body) = asset_upload::multipart(&request, filename, mime, bytes);
     let cookie = session.cookie();
@@ -1654,6 +1830,17 @@ pub fn upload_asset(
     let (status, text) = session
         .send_csrf_with_timeout("POST", &url, &content_type, &body, Some(Duration::from_secs(120)))
         .map_err(|e| error(e.0))?;
+    if asset_type == "Animation" && (400..500).contains(&status) && status != 401 {
+        return upload_animation_legacy_at(session, data_base, display_name, description, group_id, bytes)
+            .or_else(|legacy_err| {
+                let detail = error_message(&text).unwrap_or(text);
+                let primary_short: String = detail.trim().chars().take(140).collect();
+                Err(error(format!(
+                    "HTTP {status}: {primary_short} (legacy fallback failed: {})",
+                    legacy_err.0
+                )))
+            });
+    }
     let initial = check_reply(status, text)?;
     let operation = asset_upload::wait_for_operation(
         &initial,
@@ -1672,6 +1859,101 @@ pub fn upload_asset(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Asset upload: completed operation has no valid assetId"))?;
+    Ok(asset_id)
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut encoded = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Legacy fallback for uploading Animation assets via `data.roblox.com/Data/Upload.ashx`.
+pub fn upload_animation_legacy(
+    session: &Session,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_animation_legacy_at(
+        session,
+        "https://data.roblox.com",
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_animation_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    let cookie = session.cookie();
+    let error = |detail: String| {
+        if cookie.appears_in(&detail) || session.cookie().appears_in(&detail) {
+            Error::new("Legacy animation upload failed")
+        } else {
+            let detail: String = detail.chars().take(300).collect();
+            Error::new(format!("Legacy animation upload: {detail}"))
+        }
+    };
+    let mut url = format!(
+        "{data_base}/Data/Upload.ashx?assetid=0&type=Animation&name={}&description={}&ispublic=False&allowComments=False",
+        url_encode_query(display_name),
+        url_encode_query(description),
+    );
+    if let Some(gid) = group_id {
+        url.push_str(&format!("&groupId={gid}"));
+    }
+    let (status, body) = session
+        .send_csrf_with_timeout(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+        )
+        .map_err(|e| error(e.0))?;
+    if !(200..300).contains(&status) {
+        let detail = error_message(&body).unwrap_or(body);
+        return Err(error(format!("HTTP {status}: {}", detail.trim())));
+    }
+    let trimmed = body.trim();
+    let asset_id = trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                v.as_u64()
+                    .or_else(|| {
+                        v.get("assetId")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+                    .or_else(|| {
+                        v.get("id")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+            })
+        })
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            error(format!(
+                "unexpected response: {}",
+                trimmed.chars().take(120).collect::<String>()
+            ))
+        })?;
     Ok(asset_id)
 }
 
@@ -1980,6 +2262,207 @@ impl PlaceCache {
         std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
         Ok(())
     }
+
+    /// Updates cached place and/or experience names in `recent.json` (preserving
+    /// existing order and `opened_at`) and in any matching cached `origin.json`.
+    pub fn update_name(
+        &self,
+        place_id: u64,
+        universe_id: u64,
+        new_place_name: Option<&str>,
+        new_experience_name: Option<&str>,
+    ) -> Result<()> {
+        let place_name = new_place_name.map(str::trim).filter(|s| !s.is_empty());
+        let exp_name = new_experience_name.map(str::trim).filter(|s| !s.is_empty());
+        if place_name.is_none() && exp_name.is_none() {
+            return Ok(());
+        }
+
+        let mut origin_ids_to_sync = Vec::new();
+        if place_id > 0 {
+            origin_ids_to_sync.push(place_id);
+        }
+
+        let mut list = self.recent();
+        let mut recent_changed = false;
+        for entry in &mut list {
+            let mut entry_changed = false;
+            if let Some(exp) = exp_name {
+                if universe_id > 0 && entry.origin.universe_id == universe_id {
+                    if entry.origin.experience != exp {
+                        entry.origin.experience = exp.to_string();
+                        entry_changed = true;
+                    }
+                    if place_name.is_none()
+                        && entry.origin.root_place_id > 0
+                        && entry.origin.place_id == entry.origin.root_place_id
+                        && entry.origin.name != exp
+                    {
+                        entry.origin.name = exp.to_string();
+                        entry_changed = true;
+                    }
+                }
+            }
+            if let Some(name) = place_name {
+                if place_id > 0 && entry.origin.place_id == place_id && entry.origin.name != name {
+                    entry.origin.name = name.to_string();
+                    entry_changed = true;
+                }
+            }
+            if entry_changed {
+                recent_changed = true;
+                if entry.origin.place_id > 0 && !origin_ids_to_sync.contains(&entry.origin.place_id) {
+                    origin_ids_to_sync.push(entry.origin.place_id);
+                }
+            }
+        }
+
+        if recent_changed {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
+        }
+
+        for pid in origin_ids_to_sync {
+            let origin_path = self.dir(pid).join("origin.json");
+            let Ok(text) = std::fs::read_to_string(&origin_path) else {
+                continue;
+            };
+            let Ok(mut origin) = serde_json::from_str::<CloudOrigin>(&text) else {
+                continue;
+            };
+            let mut changed = false;
+            if let Some(exp) = exp_name {
+                if universe_id > 0 && origin.universe_id == universe_id {
+                    if origin.experience != exp {
+                        origin.experience = exp.to_string();
+                        changed = true;
+                    }
+                    if place_name.is_none()
+                        && origin.root_place_id > 0
+                        && origin.place_id == origin.root_place_id
+                        && origin.name != exp
+                    {
+                        origin.name = exp.to_string();
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(name) = place_name {
+                if place_id > 0 && origin.place_id == place_id && origin.name != name {
+                    origin.name = name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::write(&origin_path, serde_json::to_string_pretty(&origin)?);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Syncs cached `recent.json` and matching `origin.json` entries from a freshly
+    /// fetched list of [`Experience`] records (preserving order and `opened_at`).
+    /// Backfills missing `root_place_id` values on legacy entries and updates root-place
+    /// names whenever the authoritative experience name is non-placeholder.
+    pub fn sync_experience_names(&self, experiences: &[Experience]) -> Result<bool> {
+        use std::collections::HashMap;
+        let by_universe: HashMap<u64, (&str, Option<u64>)> = experiences
+            .iter()
+            .filter_map(|e| {
+                let name = e.name.trim();
+                if e.id == 0 || name.is_empty() {
+                    None
+                } else {
+                    Some((e.id, (name, e.root_place_id)))
+                }
+            })
+            .collect();
+        if by_universe.is_empty() {
+            return Ok(false);
+        }
+
+        let mut list = self.recent();
+        let mut recent_changed = false;
+        let mut synced_place_ids: Vec<(u64, String, Option<String>, Option<u64>)> = Vec::new();
+
+        for entry in &mut list {
+            let Some(&(exp_name, root_place_id)) = by_universe.get(&entry.origin.universe_id) else {
+                continue;
+            };
+            let mut entry_changed = false;
+            if entry.origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id.filter(|&r| r > 0) {
+                    entry.origin.root_place_id = rid;
+                    entry_changed = true;
+                }
+            }
+            if entry.origin.experience != exp_name {
+                entry.origin.experience = exp_name.to_string();
+                entry_changed = true;
+            }
+            let is_root = (entry.origin.root_place_id > 0
+                && entry.origin.place_id == entry.origin.root_place_id)
+                || root_place_id == Some(entry.origin.place_id);
+            let mut new_place_name = None;
+            if is_root
+                && !is_placeholder_place_name(exp_name)
+                && entry.origin.name != exp_name
+            {
+                entry.origin.name = exp_name.to_string();
+                new_place_name = Some(exp_name.to_string());
+                entry_changed = true;
+            }
+            if entry_changed {
+                recent_changed = true;
+                if entry.origin.place_id > 0 {
+                    synced_place_ids.push((
+                        entry.origin.place_id,
+                        exp_name.to_string(),
+                        new_place_name,
+                        root_place_id.filter(|&r| r > 0),
+                    ));
+                }
+            }
+        }
+
+        if recent_changed {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
+        }
+
+        for (pid, exp_name, new_place_name, root_place_id) in synced_place_ids {
+            let origin_path = self.dir(pid).join("origin.json");
+            let Ok(text) = std::fs::read_to_string(&origin_path) else {
+                continue;
+            };
+            let Ok(mut origin) = serde_json::from_str::<CloudOrigin>(&text) else {
+                continue;
+            };
+            let mut changed = false;
+            if origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id {
+                    origin.root_place_id = rid;
+                    changed = true;
+                }
+            }
+            if origin.experience != exp_name {
+                origin.experience = exp_name;
+                changed = true;
+            }
+            if let Some(pname) = new_place_name {
+                if origin.name != pname {
+                    origin.name = pname;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::write(&origin_path, serde_json::to_string_pretty(&origin)?);
+            }
+        }
+
+        Ok(recent_changed)
+    }
 }
 
 #[cfg(test)]
@@ -2197,7 +2680,11 @@ mod tests {
     #[test]
     fn creation_configures_metadata_and_reports_partial_failure() {
         let server = MockServer::start(Arc::new(|req: &MockRequest| {
-            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let body: Value = if req.body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&req.body).unwrap()
+            };
             match (req.method.as_str(), req.path.as_str()) {
                 ("POST", "/apis/universes/v1/universes/create" | "/apis/universes/v1/universes/create?groupId=314") => {
                     assert_eq!(body, json!({ "templatePlaceId": 95206881 }));
@@ -2207,6 +2694,10 @@ mod tests {
                     MockReply::json(200, r#"{"universeId":42,"rootPlaceId":100}"#)
                 }
                 ("PATCH", "/develop/v2/universes/42/configuration") => {
+                    assert_eq!(body, json!({ "name": "New experience", "description": "Test" }));
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/100") => {
                     assert_eq!(body, json!({ "name": "New experience", "description": "Test" }));
                     MockReply::json(200, "{}")
                 }
@@ -2232,9 +2723,11 @@ mod tests {
         assert!(err.0.contains("Place 101 was created in experience 42"));
         assert!(err.0.contains("Name rejected"));
         let requests = server.requests();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 11);
         for req in &requests[1..] {
-            assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
+            if req.method != "GET" {
+                assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
+            }
         }
     }
 
@@ -2661,6 +3154,567 @@ mod tests {
         let partial = a.create_place_with_outcome(43, "Still Created", "").unwrap();
         assert_eq!(partial.place_id, 902);
         assert!(partial.patch_warning.as_deref().unwrap_or("").contains("HTTP 503"));
+    }
+
+    #[test]
+    fn create_experience_retries_universe_patch_and_renames_root_place() {
+        let universe_patch_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let root_place_patched = Arc::new(Mutex::new(None::<String>));
+        let root_place_patched_srv = root_place_patched.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/universes/v1/universes/create") => {
+                    MockReply::json(200, r#"{"universeId":555,"rootPlaceId":777}"#)
+                }
+                ("PATCH", "/develop/v2/universes/555/configuration") => {
+                    let n = universe_patch_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(403, r#"{"errors":[{"message":"Forbidden while propagating"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                ("PATCH", "/develop/v2/places/777") => {
+                    *root_place_patched_srv.lock().unwrap() = Some(String::from_utf8_lossy(&req.body).into_owned());
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let (u, p) = create_experience(&a.session, &a.ep, "My Adventure", "Cool game", None).unwrap();
+        assert_eq!((u, p), (555, 777));
+        let patched_body = root_place_patched.lock().unwrap().clone().expect("root place patched");
+        let parsed: Value = serde_json::from_str(&patched_body).unwrap();
+        assert_eq!(parsed.get("name").and_then(Value::as_str), Some("My Adventure"));
+        assert_eq!(parsed.get("description").and_then(Value::as_str), Some("Cool game"));
+    }
+
+    #[test]
+    fn create_place_retries_403_falls_back_to_full_patch_on_400_and_v1_post() {
+        let p1_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let p2_patch_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let p2_patch_bodies_srv = p2_patch_bodies.clone();
+        let p3_v1_body = Arc::new(Mutex::new(None::<Value>));
+        let p3_v1_body_srv = p3_v1_body.clone();
+
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                // Case 1: 403 propagation lag then 200.
+                ("POST", "/apis/universes/v1/user/universes/10/places") => {
+                    MockReply::json(200, r#"{"placeId":1001}"#)
+                }
+                ("PATCH", "/develop/v2/places/1001") => {
+                    let n = p1_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        MockReply::json(403, r#"{"errors":[{"message":"Auth lag"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                // Case 2: partial PATCH returns 400 -> GET existing -> full merged PATCH succeeds.
+                ("POST", "/apis/universes/v1/user/universes/11/places") => {
+                    MockReply::json(200, r#"{"placeId":1002}"#)
+                }
+                ("GET", "/develop/v2/places/1002") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":1002,"name":"Baseplate","description":"","maxPlayerCount":50,"allowCopying":false,"socialSlotType":"Automatic"}"#,
+                    )
+                }
+                ("PATCH", "/develop/v2/places/1002") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    let mut bodies = p2_patch_bodies_srv.lock().unwrap();
+                    bodies.push(body.clone());
+                    if body.get("maxPlayerCount").is_none() {
+                        MockReply::json(400, r#"{"errors":[{"message":"Missing required fields"}]}"#)
+                    } else {
+                        MockReply::json(200, "{}")
+                    }
+                }
+                // Case 3: v2 PATCH fails with 400 and GET fails -> fallback to POST /v1/places/{id}.
+                ("POST", "/apis/universes/v1/user/universes/12/places") => {
+                    MockReply::json(200, r#"{"placeId":1003}"#)
+                }
+                ("PATCH", "/develop/v2/places/1003") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Bad request"}]}"#)
+                }
+                ("GET", "/develop/v2/places/1003") => {
+                    MockReply::json(500, r#"{"errors":[{"message":"Internal error"}]}"#)
+                }
+                ("POST", "/develop/v1/places/1003") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    *p3_v1_body_srv.lock().unwrap() = Some(body);
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let r1 = a.create_place_with_outcome(10, "Arena", "").unwrap();
+        assert_eq!(r1.place_id, 1001);
+        assert_eq!(r1.patch_warning, None);
+
+        let r2 = a.create_place_with_outcome(11, "Castle", "Fortress").unwrap();
+        assert_eq!(r2.place_id, 1002);
+        assert_eq!(r2.patch_warning, None);
+        let bodies = p2_patch_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1].get("name").and_then(Value::as_str), Some("Castle"));
+        assert_eq!(bodies[1].get("description").and_then(Value::as_str), Some("Fortress"));
+        assert_eq!(bodies[1].get("maxPlayerCount").and_then(Value::as_u64), Some(50));
+        assert_eq!(bodies[1].get("socialSlotType").and_then(Value::as_str), Some("Automatic"));
+
+        let r3 = a.create_place_with_outcome(12, "Harbor", "Docks").unwrap();
+        assert_eq!(r3.place_id, 1003);
+        assert_eq!(r3.patch_warning, None);
+        let v1 = p3_v1_body.lock().unwrap().clone().expect("v1 fallback called");
+        assert_eq!(v1.get("name").and_then(Value::as_str), Some("Harbor"));
+        assert_eq!(v1.get("description").and_then(Value::as_str), Some("Docks"));
+    }
+
+    #[test]
+    fn resolve_prefers_custom_experience_name_over_placeholder_root_place_name() {
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/apis/universes/v1/places/301/universe") => {
+                    MockReply::json(200, r#"{"universeId":801}"#)
+                }
+                ("GET", "/develop/v1/universes/801") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":801,"name":"Starlight Quest","rootPlaceId":301,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=301") => {
+                    MockReply::json(200, r#"[{"placeId":301,"name":"goy_dev's Place: 12022"}]"#)
+                }
+                ("GET", "/apis/universes/v1/places/302/universe") => {
+                    MockReply::json(200, r#"{"universeId":802}"#)
+                }
+                ("GET", "/develop/v1/universes/802") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":802,"name":"Sky Island","rootPlaceId":302,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=302") => {
+                    MockReply::json(200, r#"[{"placeId":302,"name":"Baseplate"}]"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        let o1 = a.resolve(301).unwrap();
+        assert_eq!(o1.name, "Starlight Quest");
+        assert_eq!(o1.experience, "Starlight Quest");
+
+        let o2 = a.resolve(302).unwrap();
+        assert_eq!(o2.name, "Sky Island");
+        assert_eq!(o2.experience, "Sky Island");
+    }
+
+    #[test]
+    fn place_cache_update_name_updates_recent_and_origin_without_reordering() {
+        let root = std::env::temp_dir().join(format!(
+            "rustudio-place-cache-rename-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = PlaceCache { root: root.clone() };
+        let o1 = CloudOrigin {
+            universe_id: 100,
+            place_id: 101,
+            version: 1,
+            name: "goy_dev's Place: 101".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 101,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        let o2 = CloudOrigin {
+            universe_id: 200,
+            place_id: 202,
+            version: 1,
+            name: "Subplace Old".into(),
+            experience: "Other Game".into(),
+            root_place_id: 201,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        cache.store(&o1, b"<roblox!dummy").unwrap();
+        cache.remember(&o1).unwrap();
+        cache.remember(&o2).unwrap();
+        let before = cache.recent();
+        assert_eq!(before.iter().map(|r| r.origin.place_id).collect::<Vec<_>>(), vec![202, 101]);
+        let before_times: Vec<u64> = before.iter().map(|r| r.opened_at).collect();
+
+        cache.update_name(101, 100, Some("Renamed Game"), Some("Renamed Game")).unwrap();
+        let after = cache.recent();
+        assert_eq!(after.iter().map(|r| r.origin.place_id).collect::<Vec<_>>(), vec![202, 101]);
+        assert_eq!(after.iter().map(|r| r.opened_at).collect::<Vec<_>>(), before_times);
+        assert_eq!(after[1].origin.name, "Renamed Game");
+        assert_eq!(after[1].origin.experience, "Renamed Game");
+
+        let (loaded, _, _) = cache.load(101, None).unwrap();
+        assert_eq!(loaded.name, "Renamed Game");
+        assert_eq!(loaded.experience, "Renamed Game");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_place_metadata_trims_and_rejects_empty_names_and_guards_v1_fallback() {
+        let seen_v2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v2_srv = seen_v2.clone();
+        let seen_v1 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v1_srv = seen_v1.clone();
+
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PATCH", "/develop/v2/places/501") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v2_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/502") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Bad request"}]}"#)
+                }
+                ("GET", "/develop/v2/places/502") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/502") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/503") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Invalid maxPlayerCount"}]}"#)
+                }
+                ("GET", "/develop/v2/places/503") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/503") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        // Whitespace-only name is rejected before any network call.
+        let mut empty_patch = serde_json::Map::new();
+        empty_patch.insert("name".into(), json!("   "));
+        assert!(patch_place_metadata(&a.session, &a.ep, 501, "Rename", &empty_patch).is_err());
+
+        // Leading/trailing whitespace is trimmed on v2 PATCH.
+        a.update_place(
+            501,
+            &PlaceUpdate {
+                name: Some("  Trimmed Lobby  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_v2.lock().unwrap().as_slice(), &[json!({ "name": "Trimmed Lobby" })]);
+
+        // v1 POST fallback trims name and succeeds when patch only has name/description.
+        a.update_place(
+            502,
+            &PlaceUpdate {
+                name: Some("  Harbor Bay  ".into()),
+                description: Some("Docks".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen_v1.lock().unwrap().as_slice(),
+            &[json!({ "name": "Harbor Bay", "description": "Docks" })]
+        );
+
+        // When patch also includes maxPlayerCount, v1 POST must NOT silently succeed and drop it.
+        let err = a.update_place(
+            503,
+            &PlaceUpdate {
+                name: Some("Arena".into()),
+                max_player_count: Some(20),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(seen_v1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_develop_v2_place_when_multiget_is_placeholder() {
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/apis/universes/v1/places/402/universe") => {
+                    MockReply::json(200, r#"{"universeId":900}"#)
+                }
+                ("GET", "/develop/v1/universes/900") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":900,"name":"Main Experience","rootPlaceId":401,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=402") => {
+                    MockReply::json(200, r#"[{"placeId":402,"name":"goy_dev's Place: 113020"}]"#)
+                }
+                ("GET", "/develop/v2/places/402") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":402,"universeId":900,"name":"Boss Arena","description":"","maxPlayerCount":20,"allowCopying":false}"#,
+                    )
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        let resolved = a.resolve(402).unwrap();
+        assert_eq!(resolved.name, "Boss Arena");
+        assert_eq!(resolved.experience, "Main Experience");
+    }
+
+    #[test]
+    fn place_cache_sync_experience_names_updates_legacy_recent_and_origin() {
+        let root = tmp("sync-exp-names");
+        let cache = PlaceCache { root: root.clone() };
+        // Legacy root-place entry with root_place_id == 0 and stale placeholder names.
+        let legacy_root = CloudOrigin {
+            universe_id: 700,
+            place_id: 701,
+            version: 2,
+            name: "goy_dev's Place: 113020".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 0,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        // Subplace entry under the same universe: should keep its own subplace name while updating experience.
+        let subplace = CloudOrigin {
+            universe_id: 700,
+            place_id: 702,
+            version: 1,
+            name: "Boss Arena".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 701,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        cache.store(&legacy_root, b"<roblox!root").unwrap();
+        cache.remember(&legacy_root).unwrap();
+        cache.remember(&subplace).unwrap();
+        let before_times: Vec<u64> = cache.recent().iter().map(|r| r.opened_at).collect();
+
+        let changed = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "  EXFIL [Release]  ".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(changed);
+
+        let after = cache.recent();
+        assert_eq!(after.iter().map(|r| r.opened_at).collect::<Vec<_>>(), before_times);
+        assert_eq!(after[0].origin.place_id, 702);
+        assert_eq!(after[0].origin.name, "Boss Arena");
+        assert_eq!(after[0].origin.experience, "EXFIL [Release]");
+        assert_eq!(after[1].origin.place_id, 701);
+        assert_eq!(after[1].origin.root_place_id, 701);
+        assert_eq!(after[1].origin.name, "EXFIL [Release]");
+        assert_eq!(after[1].origin.experience, "EXFIL [Release]");
+
+        let (loaded, _, _) = cache.load(701, None).unwrap();
+        assert_eq!(loaded.name, "EXFIL [Release]");
+        assert_eq!(loaded.experience, "EXFIL [Release]");
+        assert_eq!(loaded.root_place_id, 701);
+
+        // Second sync with identical data is a no-op.
+        let changed_again = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "EXFIL [Release]".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(!changed_again);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_asset_sends_expected_price_zero_and_group_id_creator() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            let body_str = String::from_utf8_lossy(&req.body);
+            let json_start = body_str
+                .find("Content-Type: application/json\r\n\r\n")
+                .expect("multipart request part")
+                + "Content-Type: application/json\r\n\r\n".len();
+            let json_end = body_str[json_start..]
+                .find("\r\n--")
+                .map(|i| json_start + i)
+                .expect("multipart boundary");
+            let payload: Value = serde_json::from_str(&body_str[json_start..json_end]).expect("request json");
+            assert_eq!(payload["assetType"], "Animation");
+            assert_eq!(payload["displayName"], "Walk Cycle");
+            assert_eq!(payload["description"], "Published from Rustudio");
+            assert_eq!(payload["creationContext"]["expectedPrice"], 0);
+            if body_str.contains("group_clip.rbxm") {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "groupId": "98765" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777001"}}"#)
+            } else {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "userId": "1" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777002"}}"#)
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let group_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                Some(98765),
+                "group_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("group animation upload");
+        assert_eq!(group_asset_id, 777001);
+
+        let user_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                None,
+                "user_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("personal animation upload");
+        assert_eq!(user_asset_id, 777002);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn upload_animation_falls_back_to_legacy_upload_ashx_with_group_id() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    MockReply::json(400, r#"{"message":"InvalidRequest"}"#)
+                }
+                ("POST", p) if p.starts_with("/data/Data/Upload.ashx?") => {
+                    assert!(p.contains("assetid=0"));
+                    assert!(p.contains("type=Animation"));
+                    assert!(p.contains("name=Run%20Fast"));
+                    assert!(p.contains("description=From%20RuANIMATOR"));
+                    assert!(p.contains("ispublic=False"));
+                    assert!(p.contains("allowComments=False"));
+                    assert!(p.contains("groupId=4242"));
+                    assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+                    assert_eq!(req.body.as_slice(), b"<roblox!legacy>");
+                    MockReply {
+                        status: 200,
+                        headers: vec![("Content-Type".into(), "text/plain".into())],
+                        body: b"99887766".to_vec(),
+                    }
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset(
+                "Animation",
+                "Run Fast",
+                "From RuANIMATOR",
+                Some(4242),
+                "Run_Fast.rbxm",
+                "model/x-rbxm",
+                b"<roblox!legacy>",
+            )
+            .expect("legacy Upload.ashx fallback");
+        assert_eq!(id, 99887766);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn upload_animation_401_does_not_trigger_legacy_fallback() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            MockReply::json(401, r#"{"message":"Unauthorized"}"#)
+        }))
+        .unwrap();
+
+        let err = api(&server, None)
+            .upload_asset(
+                "Animation",
+                "Idle",
+                "Desc",
+                None,
+                "Idle.rbxm",
+                "model/x-rbxm",
+                b"<roblox!>",
+            )
+            .expect_err("401 must fail without legacy fallback");
+        assert!(err.0.contains("401"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn patch_universe_config_studio_access_to_apis_only() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/develop/v2/universes/555123/configuration");
+            let body: Value = serde_json::from_slice(&req.body).expect("json body");
+            assert_eq!(body, json!({ "studioAccessToApisAllowed": true }));
+            MockReply::json(200, "{}")
+        }))
+        .unwrap();
+
+        api(&server, None)
+            .patch_universe_config(555123, json!({ "studioAccessToApisAllowed": true }))
+            .expect("studioAccessToApisAllowed patch");
+        assert_eq!(server.requests().len(), 1);
     }
 }
 

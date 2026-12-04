@@ -197,6 +197,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetAnimationClipAsync", "AnimationClipProvider"),
     ("GetAnimations", "AnimationClipProvider"),
     ("GetAnimationsAsync", "AnimationClipProvider"),
+    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
     ("GetAnimations", "KeyframeSequenceProvider"),
     ("GetAnimationsAsync", "KeyframeSequenceProvider"),
 ];

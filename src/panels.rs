@@ -95,9 +95,12 @@ pub const PLACEMENTS: &[Placement] = &[
     row("script", "Script", Center, &[], 0.0),
     row("subplace", "Place", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
-    // Left: Explorer with Toolbox tabbed right beside it; Right: Properties.
-    row("explorer", "Explorer", Left, &[], 0.24),
-    row("properties", "Properties", Right, &[], 0.24),
+    // Left (top): Explorer & Toolbox tabbed together; Left (bottom): Output under Explorer.
+    // Right: Properties, Asset Manager, and Terrain Editor tabbed together.
+    row("explorer", "Explorer", Left, &[Above("output", 0.62)], 0.24),
+    row("properties", "Properties", Right, &[TabWith("asset_manager"), TabWith("terrain_editor")], 0.24),
+    row("asset_manager", "Asset Manager", Right, &[TabWith("properties"), TabWith("terrain_editor")], 0.24),
+    row("terrain_editor", "Terrain Editor", Right, &[TabWith("properties"), TabWith("asset_manager")], 0.24),
     row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
     row("tag_editor", "Tag Editor", Right, &[], 0.2),
     row("collision_groups", "Collision Groups", Right, &[], 0.24),
@@ -106,7 +109,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("style_editor", "Style Editor", Right, &[], 0.24),
     // Left.
     row("toolbox", "Toolbox", Left, &[TabWith("explorer")], 0.24),
-    row("terrain_editor", "Terrain Editor", Left, &[TabWith("toolbox")], 0.29),
+    row("output", "Output", Left, &[Below("explorer", 0.62), Below("toolbox", 0.62)], 0.24),
     row("find_in_place", "Find in Place", Left, &[], 0.2),
     row("align", "Align", Left, &[], 0.18),
     row("insert_object", "Insert Object", Left, &[], 0.18),
@@ -120,18 +123,15 @@ pub const PLACEMENTS: &[Placement] = &[
     row("player_emulator", "Player Emulator", Left, &[], 0.2),
     row("accessory_editor", "Accessory", Left, &[], 0.2),
     row("avatar_setup", "Setup", Left, &[], 0.22),
-    // Bottom, under the 3D view (tool groups; Output first).
-    row("output", "Output", Bottom, &[], 0.24),
+    // Bottom, under the 3D view (Animation Editor / RuANIMATOR and bottom tool groups).
     row("avatar_settings", "Avatar Settings", Bottom, &[TabWith("output")], 0.24),
-    // Shipped default Bottom (the survey's own Studio had moved it left).
-    row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
     row("script_analysis", "Script Analysis", Bottom, &[TabWith("output")], 0.22),
     row("run_script", "Run Script", Bottom, &[TabWith("output")], 0.24),
     row("breakpoints", "Breakpoints", Bottom, &[TabWith("watch"), TabWith("call_stack")], 0.22),
     row("watch", "Watch", Bottom, &[TabWith("breakpoints"), TabWith("call_stack")], 0.22),
     row("call_stack", "Call Stack", Bottom, &[TabWith("breakpoints"), TabWith("watch")], 0.22),
     row("material_manager", "Material Manager", Bottom, &[], 0.22),
-    row("clip_editor", "Animation Editor", Bottom, &[], 0.3),
+    row("clip_editor", "Animation Editor", Bottom, &[], 0.25),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
@@ -172,7 +172,283 @@ pub fn placement(key: &str) -> Placement {
         .unwrap_or(row("other", "Panel", Spot::Bottom, &[], 0.24))
 }
 
+
+/// Which edge rail a minimized/collapsed panel docks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RailSide {
+    Left,
+    Right,
+    Bottom,
+}
+
+/// Minimum usable width in logical points for left/right docked side panels.
+pub const SIDE_PANEL_MIN_PX: f32 = 175.0;
+/// Minimum fraction of workspace width for left/right docked side panels.
+pub const SIDE_PANEL_MIN_FRAC: f32 = 0.15;
+/// Maximum fraction of workspace width for left/right docked side panels.
+pub const SIDE_PANEL_MAX_FRAC: f32 = 0.42;
+/// Minimum fraction of workspace width reserved for the 3D viewport.
+pub const VIEWPORT_MIN_WIDTH_FRAC: f32 = 0.28;
+/// Minimum fraction of workspace height for bottom docked panels.
+pub const BOTTOM_PANEL_MIN_FRAC: f32 = 0.14;
+/// Maximum fraction of workspace height for bottom docked panels.
+pub const BOTTOM_PANEL_MAX_FRAC: f32 = 0.50;
+
+/// Returns the Tabler vector icon name for a panel key.
+pub fn tab_icon_name(key: &str) -> &'static str {
+    match key {
+        "viewport" => "cube",
+        "subplace" => "world",
+        "explorer" => "list-tree",
+        "toolbox" => "packages",
+        "properties" => "adjustments-horizontal",
+        "asset_manager" => "folders",
+        "terrain_editor" => "mountain",
+        "output" => "terminal-2",
+        "clip_editor" | "anim_editor" => "movie",
+        "script" => "file-code",
+        "file_sync" => "refresh-dot",
+        "avatar_settings" | "character_builder" | "avatar_setup" | "accessory_editor" => "user-cog",
+        "microprofiler" | "perf_diagnostics" => "gauge",
+        "find_in_place" | "find_replace" => "search",
+        "mcp" => "plug",
+        "command_bar" => "terminal",
+        "tag_editor" | "style_editor" | "material_manager" | "material_generator" => "tools",
+        _ => "puzzle",
+    }
+}
+
+/// Returns the default edge rail (`Left`, `Right`, or `Bottom`) for a panel key.
+pub fn default_rail_side(key: &str) -> RailSide {
+    match key {
+        "explorer"
+        | "toolbox"
+        | "align"
+        | "insert_object"
+        | "drafts"
+        | "activity_history"
+        | "localization_tools"
+        | "player_emulator" => RailSide::Left,
+        "properties"
+        | "asset_manager"
+        | "terrain_editor"
+        | "file_sync"
+        | "mcp"
+        | "avatar_settings"
+        | "character_builder"
+        | "avatar_setup"
+        | "accessory_editor"
+        | "tag_editor"
+        | "collision_groups"
+        | "live_collaborators"
+        | "controller_emulator"
+        | "style_editor" => RailSide::Right,
+        "output"
+        | "clip_editor"
+        | "anim_editor"
+        | "find_in_place"
+        | "find_replace"
+        | "command_bar"
+        | "script_analysis"
+        | "run_script"
+        | "breakpoints"
+        | "watch"
+        | "call_stack"
+        | "material_manager"
+        | "scene_analysis"
+        | "microprofiler"
+        | "perf_diagnostics"
+        | "script_activity"
+        | "task_scheduler" => RailSide::Bottom,
+        other => match placement(other).spot {
+            Spot::Left => RailSide::Left,
+            Spot::Right => RailSide::Right,
+            Spot::Bottom | Spot::BottomFull | Spot::Top | Spot::Center => RailSide::Bottom,
+        },
+    }
+}
+
+/// Infers which edge rail a currently-docked `tab` belongs to based on its live
+/// position relative to `Tab::Viewport` in the dock tree (falling back to
+/// [`default_rail_side`] when not docked or when in its default bottom-oriented slot).
+pub fn infer_rail_side(dock: &DockState<Tab>, tab: &Tab) -> RailSide {
+    let default_side = default_rail_side(tab.key());
+    let tree = dock.main_surface();
+    let Some((tab_node, _)) = tree.find_tab(tab) else {
+        return default_side;
+    };
+    let Some((vp_node, _)) = tree.find_tab(&Tab::Viewport) else {
+        return default_side;
+    };
+    if tab_node == vp_node {
+        return default_side;
+    }
+
+    // Collect ancestors from tab_node up to root, tracking which child branch we came from.
+    let mut tab_ancestors: Vec<(NodeIndex, bool)> = Vec::new();
+    let mut cur = tab_node;
+    while let Some(p) = cur.parent() {
+        tab_ancestors.push((p, cur.is_left()));
+        cur = p;
+    }
+
+    // Walk up from vp_node until we hit the lowest common ancestor with tab_node.
+    let mut vp_cur = vp_node;
+    while let Some(p) = vp_cur.parent() {
+        if let Some(&(_, tab_on_left)) = tab_ancestors.iter().find(|(anc, _)| *anc == p) {
+            return match &tree[p] {
+                Node::Vertical(_) => {
+                    if !tab_on_left {
+                        RailSide::Bottom
+                    } else {
+                        default_side
+                    }
+                }
+                Node::Horizontal(_) => {
+                    if tab_on_left {
+                        // Bottom-default tools (e.g. Output under Explorer) stay on the Bottom rail
+                        // unless explicitly dragged to the right side of the viewport.
+                        if default_side == RailSide::Bottom {
+                            RailSide::Bottom
+                        } else {
+                            RailSide::Left
+                        }
+                    } else {
+                        RailSide::Right
+                    }
+                }
+                _ => default_side,
+            };
+        }
+        vp_cur = p;
+    }
+
+    default_side
+}
+
+/// Clamps left, right, and bottom dock splitter fractions on every frame/drag so:
+/// - Left and right side panels stay between `max(175px, 15%)` and `42%` of workspace width,
+///   while guaranteeing the 3D viewport always retains at least `28%` of workspace width.
+/// - Bottom panels stay between `14%` and `50%` of workspace height.
+pub fn clamp_dock_splits(dock: &mut DockState<Tab>, workspace_size: egui::Vec2) {
+    let ws_w = workspace_size.x;
+    let ws_h = workspace_size.y;
+    if !ws_w.is_finite() || !ws_h.is_finite() || ws_w <= 1.0 || ws_h <= 1.0 {
+        return;
+    }
+
+    let tree = dock.main_surface_mut();
+    let len = tree.len();
+    if len == 0 {
+        return;
+    }
+
+    fn subtree_has_viewport(tree: &egui_dock::Tree<Tab>, n: NodeIndex, memo: &mut [Option<bool>]) -> bool {
+        if n.0 >= tree.len() {
+            return false;
+        }
+        if let Some(v) = memo[n.0] {
+            return v;
+        }
+        let has = match &tree[n] {
+            Node::Leaf(l) => l.tabs().iter().any(|t| matches!(t, Tab::Viewport)),
+            Node::Horizontal(_) | Node::Vertical(_) => {
+                subtree_has_viewport(tree, n.left(), memo)
+                    || subtree_has_viewport(tree, n.right(), memo)
+            }
+            Node::Empty => false,
+        };
+        memo[n.0] = Some(has);
+        has
+    }
+
+    let mut memo = vec![None; len];
+    let _ = subtree_has_viewport(tree, NodeIndex::root(), &mut memo);
+
+    fn clamp_node(
+        tree: &mut egui_dock::Tree<Tab>,
+        memo: &[Option<bool>],
+        n: NodeIndex,
+        node_w: f32,
+        node_h: f32,
+        ws_w: f32,
+        ws_h: f32,
+    ) {
+        if n.0 >= tree.len() || node_w <= 1.0 || node_h <= 1.0 {
+            return;
+        }
+        let l = n.left();
+        let r = n.right();
+        let left_has_vp = l.0 < memo.len() && memo[l.0].unwrap_or(false);
+        let right_has_vp = r.0 < memo.len() && memo[r.0].unwrap_or(false);
+
+        match &mut tree[n] {
+            Node::Horizontal(s) => {
+                if !s.fraction.is_finite() {
+                    s.fraction = 0.5;
+                }
+                if right_has_vp && !left_has_vp {
+                    // Left side panel split.
+                    let min_w = SIDE_PANEL_MIN_PX.max(ws_w * SIDE_PANEL_MIN_FRAC);
+                    let max_w_side = ws_w * SIDE_PANEL_MAX_FRAC;
+                    let max_w_vp = (node_w - ws_w * VIEWPORT_MIN_WIDTH_FRAC).max(0.0);
+                    let max_w = max_w_side.min(max_w_vp);
+                    let hi = (max_w / node_w).clamp(0.05, 0.95);
+                    let lo = (min_w / node_w).clamp(0.05, hi);
+                    s.fraction = s.fraction.clamp(lo, hi);
+                } else if left_has_vp && !right_has_vp {
+                    // Right side panel split.
+                    let min_w = SIDE_PANEL_MIN_PX.max(ws_w * SIDE_PANEL_MIN_FRAC);
+                    let max_w_side = ws_w * SIDE_PANEL_MAX_FRAC;
+                    let max_w_vp = (node_w - ws_w * VIEWPORT_MIN_WIDTH_FRAC).max(0.0);
+                    let max_w = max_w_side.min(max_w_vp);
+                    let hi = (max_w / node_w).clamp(0.05, 0.95);
+                    let lo = (min_w / node_w).clamp(0.05, hi);
+                    let right_f = (1.0 - s.fraction).clamp(lo, hi);
+                    s.fraction = 1.0 - right_f;
+                } else {
+                    s.fraction = s.fraction.clamp(SIDE_PANEL_MIN_FRAC, 1.0 - SIDE_PANEL_MIN_FRAC);
+                }
+                let f = s.fraction;
+                clamp_node(tree, memo, l, node_w * f, node_h, ws_w, ws_h);
+                clamp_node(tree, memo, r, node_w * (1.0 - f), node_h, ws_w, ws_h);
+            }
+            Node::Vertical(s) => {
+                if !s.fraction.is_finite() {
+                    s.fraction = 0.5;
+                }
+                if left_has_vp && !right_has_vp {
+                    // Bottom panel split under Viewport.
+                    let min_h = ws_h * BOTTOM_PANEL_MIN_FRAC;
+                    let max_h = ws_h * BOTTOM_PANEL_MAX_FRAC;
+                    let hi = (max_h / node_h).clamp(BOTTOM_PANEL_MIN_FRAC, 0.95).min(BOTTOM_PANEL_MAX_FRAC.max(max_h / node_h));
+                    let lo = (min_h / node_h).clamp(0.05, hi);
+                    let bottom_f = (1.0 - s.fraction).clamp(lo, hi);
+                    s.fraction = 1.0 - bottom_f;
+                } else if right_has_vp && !left_has_vp {
+                    // Top panel split above Viewport.
+                    s.fraction = s.fraction.clamp(BOTTOM_PANEL_MIN_FRAC, BOTTOM_PANEL_MAX_FRAC);
+                } else {
+                    // Internal vertical split inside a side column (e.g. Explorer above Output).
+                    s.fraction = s.fraction.clamp(BOTTOM_PANEL_MIN_FRAC, 1.0 - BOTTOM_PANEL_MIN_FRAC);
+                }
+                let f = s.fraction;
+                clamp_node(tree, memo, l, node_w, node_h * f, ws_w, ws_h);
+                clamp_node(tree, memo, r, node_w, node_h * (1.0 - f), ws_w, ws_h);
+            }
+            Node::Leaf(_) | Node::Empty => {}
+        }
+    }
+
+    clamp_node(tree, &memo, NodeIndex::root(), ws_w, ws_h, ws_w, ws_h);
+}
+
 impl Tab {
+    /// Tabler vector icon name for this tab (used in dock tab bars and edge rails).
+    pub fn icon_name(&self) -> &'static str {
+        tab_icon_name(self.key())
+    }
+
     /// A stable name for the panel (placement row, saved homes, app ids).
     pub fn key(&self) -> &'static str {
         match self {
@@ -211,6 +487,24 @@ fn node_of(tree: &egui_dock::Tree<Tab>, key: &str) -> Option<NodeIndex> {
     tree.find_tab_from(|t| t.key() == key).map(|(n, _)| n)
 }
 
+/// Returns the lowest common ancestor of `nodes` in a binary-heap-indexed `egui_dock::Tree`.
+fn lowest_common_ancestor(nodes: &[NodeIndex]) -> Option<NodeIndex> {
+    let mut iter = nodes.iter().copied();
+    let mut lca = iter.next()?;
+    for mut other in iter {
+        let mut a = lca;
+        while a != other {
+            if a.0 > other.0 {
+                a = a.parent()?;
+            } else {
+                other = other.parent()?;
+            }
+        }
+        lca = a;
+    }
+    Some(lca)
+}
+
 fn fraction_ok(f: f32) -> f32 {
     if f.is_finite() { f.clamp(0.05, 0.95) } else { 0.5 }
 }
@@ -219,23 +513,67 @@ fn fraction_ok(f: f32) -> f32 {
 /// else where it was last (`homes`) or where its `PLACEMENTS` row says;
 /// never in the 3D view's group.
 pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>) {
-    if let Some(Home::Topology(json)) = homes.get("__topology") {
-        if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
-            let mut full = saved.map_tabs(|t| t.tab());
-            let visible: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
-            let mut projected = full.clone();
-            retain_visible(&mut projected, |t| visible.contains(t));
-            // Only replace the tree when it still represents the live layout.
-            // A user move while another panel is hidden must never be undone.
-            if full.find_tab(&tab).is_some() && topology(&projected) == topology(dock) {
-                sync_fractions(&mut full, dock);
-                let mut restored = full;
-                retain_visible(&mut restored, |t| *t == tab || visible.contains(t));
-                *dock = restored;
-                if let Some(at) = dock.find_tab(&tab) {
-                    let _ = dock.set_active_tab(at);
+    let no_floating_surfaces = dock
+        .iter_surfaces_indexed()
+        .all(|(i, s)| i.is_main() || s.is_empty());
+    let has_plugin_tabs = dock.iter_all_tabs().any(|(_, t)| matches!(t, Tab::Plugin(_)));
+    if no_floating_surfaces && !has_plugin_tabs {
+        if let Some(Home::Topology(json)) = homes.get("__topology") {
+            if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
+                let mut full = saved.map_tabs(|t| t.tab());
+                let visible: Vec<Tab> = dock
+                    .main_surface()
+                    .tabs()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                let mut projected = full.clone();
+                retain_visible(&mut projected, |t| visible.contains(t));
+                // Only replace the tree when `tab` was docked on the main surface in `__topology`
+                // and the live main dock is still an exact projection of that topology.
+                // A user move while another panel is hidden must never be undone.
+                if full.find_main_surface_tab(&tab).is_some()
+                    && topology_persistable(&projected) == topology_persistable(dock)
+                {
+                    // Preserve any open Script / Subplace tabs in the Viewport leaf.
+                    let (ephemeral_vp_tabs, active_ephemeral) = dock
+                        .find_main_surface_tab(&Tab::Viewport)
+                        .and_then(|(vp_node, _)| dock.main_surface()[vp_node].get_leaf())
+                        .map(|leaf| {
+                            let active_tab = leaf.tabs().get(leaf.active.0).copied();
+                            let ephem: Vec<Tab> = leaf
+                                .tabs()
+                                .iter()
+                                .copied()
+                                .filter(|t| matches!(t, Tab::Script(_) | Tab::Subplace(_)))
+                                .collect();
+                            let active_ephem =
+                                active_tab.filter(|t| matches!(t, Tab::Script(_) | Tab::Subplace(_)));
+                            (ephem, active_ephem)
+                        })
+                        .unwrap_or_default();
+
+                    sync_fractions(&mut full, dock);
+                    let mut restored = full;
+                    retain_visible(&mut restored, |t| *t == tab || visible.contains(t));
+                    if !ephemeral_vp_tabs.is_empty() {
+                        if let Some((vp_node, _)) = restored.find_main_surface_tab(&Tab::Viewport) {
+                            for et in ephemeral_vp_tabs {
+                                restored.main_surface_mut()[vp_node].append_tab(et);
+                            }
+                            if let Some(active_et) = active_ephemeral {
+                                if let Some(at) = restored.find_tab(&active_et) {
+                                    let _ = restored.set_active_tab(at);
+                                }
+                            }
+                        }
+                    }
+                    *dock = restored;
+                    if let Some(at) = dock.find_tab(&tab) {
+                        let _ = dock.set_active_tab(at);
+                    }
+                    return;
                 }
-                return;
             }
         }
     }
@@ -269,7 +607,8 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             }
         }
         Some(Home::Split { next_to, vertical, first, fraction }) => {
-            if let Some(n) = next_to.iter().find_map(|k| node_of(tree, k)) {
+            let present: Vec<NodeIndex> = next_to.iter().filter_map(|k| node_of(tree, k)).collect();
+            if let Some(n) = lowest_common_ancestor(&present) {
                 let f = fraction_ok(*fraction);
                 let new = match (vertical, first) {
                     (true, true) => tree.split_above(n, f, vec![tab]),
@@ -327,9 +666,12 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             let tabs = n.get_leaf()?.tabs();
             let same = tabs.iter().any(|t| {
                 let q = placement(t.key());
-                // (Explorer and Properties stay two groups.)
+                // (Explorer/Toolbox and Output stay separate vertical groups on Left;
+                // Explorer and Properties stay separate columns.)
+                let split_left_pair = (key == "output" && (t.key() == "explorer" || t.key() == "toolbox"))
+                    || (t.key() == "output" && (key == "explorer" || key == "toolbox"));
                 let pair = |k: &str| k == "explorer" || k == "properties";
-                q.spot == p.spot && !q.floats && !(pair(key) && pair(t.key()))
+                q.spot == p.spot && !q.floats && !split_left_pair && !(pair(key) && pair(t.key()))
             });
             let center = tabs.iter().any(|t| placement(t.key()).spot == Spot::Center);
             (same && !center).then_some(NodeIndex(i))
@@ -386,6 +728,11 @@ fn sync_fractions(full: &mut DockState<Tab>, live: &DockState<Tab>) {
         let right = keys(t, n.right());
         if left.is_empty() || right.is_empty() { continue; }
         for (j, node) in live.main_surface().iter().enumerate() {
+            let same_axis = matches!(
+                (&t[n], node),
+                (Node::Vertical(_), Node::Vertical(_)) | (Node::Horizontal(_), Node::Horizontal(_))
+            );
+            if !same_axis { continue; }
             let fraction = match node { Node::Vertical(s) | Node::Horizontal(s) => s.fraction, _ => continue };
             let at = NodeIndex(j);
             if keys(live.main_surface(), at.left()) == left && keys(live.main_surface(), at.right()) == right {
@@ -410,17 +757,119 @@ fn topology(dock: &DockState<Tab>) -> String {
     node(dock.main_surface(), NodeIndex::root())
 }
 
+/// Stable topology of persistable (non-ephemeral) tabs on the main surface,
+/// ignoring open `Script` / `Subplace` / `Plugin` tabs so they never break topology matching.
+fn topology_persistable(dock: &DockState<Tab>) -> String {
+    fn node(tree: &egui_dock::Tree<Tab>, n: NodeIndex) -> String {
+        if n.0 >= tree.len() { return String::new(); }
+        match &tree[n] {
+            Node::Leaf(l) => {
+                let tabs: Vec<Tab> = l
+                    .tabs()
+                    .iter()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                format!("{tabs:?}")
+            }
+            Node::Vertical(_) => format!("v({},{})", node(tree, n.left()), node(tree, n.right())),
+            Node::Horizontal(_) => format!("h({},{})", node(tree, n.left()), node(tree, n.right())),
+            Node::Empty => String::new(),
+        }
+    }
+    node(dock.main_surface(), NodeIndex::root())
+}
+
+/// Zero-allocation structural fingerprint of the main dock surface (nodes, tab keys, split fractions).
+fn dock_fingerprint(dock: &DockState<Tab>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let tree = dock.main_surface();
+    tree.len().hash(&mut h);
+    for node in tree.iter() {
+        match node {
+            Node::Empty => 0u8.hash(&mut h),
+            Node::Leaf(l) => {
+                1u8.hash(&mut h);
+                l.tabs().len().hash(&mut h);
+                for t in l.tabs() {
+                    t.key().hash(&mut h);
+                }
+            }
+            Node::Vertical(s) => {
+                2u8.hash(&mut h);
+                s.fraction.to_bits().hash(&mut h);
+            }
+            Node::Horizontal(s) => {
+                3u8.hash(&mut h);
+                s.fraction.to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Notes where each panel in the main window sits (call every frame).
 pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
-    let keep = match homes.get("__topology") {
-        Some(Home::Topology(json)) => serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json)
-            .ok().is_some_and(|d| d.iter_all_tabs().any(|(_, t)| dock.find_tab(&t.tab()).is_none())),
-        _ => false,
+    use std::cell::Cell;
+    thread_local! {
+        static LAST_RECORD: Cell<(usize, usize, usize, usize, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
+    }
+    let fp = dock_fingerprint(dock);
+    let homes_ptr = homes as *const HashMap<String, Home> as usize;
+    let topo_sig = match homes.get("__topology") {
+        Some(Home::Topology(s)) => (s.as_ptr() as usize, s.len()),
+        _ => (0, 0),
     };
-    if !keep {
-        if let Ok(json) = serde_json::to_string(&crate::layout_store::saved_dock(dock)) {
-            homes.insert("__topology".into(), Home::Topology(json));
+    let sig = (homes_ptr, homes.len(), topo_sig.0, topo_sig.1, fp);
+    if topo_sig.1 > 0 && LAST_RECORD.with(|c| c.get() == sig) {
+        return;
+    }
+
+    let mut topo_action: Option<Option<DockState<crate::layout_store::SavedTab>>> = None;
+    if let Some(Home::Topology(json)) = homes.get("__topology") {
+        if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
+            let mut full = saved.map_tabs(|t| t.tab());
+            let has_hidden = full.iter_all_tabs().any(|(_, t)| dock.find_tab(t).is_none());
+            if has_hidden {
+                let visible_persistable: Vec<Tab> = dock
+                    .main_surface()
+                    .tabs()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                let all_live_in_full = visible_persistable
+                    .iter()
+                    .all(|t| full.find_main_surface_tab(t).is_some());
+                if all_live_in_full {
+                    let mut projected = full.clone();
+                    retain_visible(&mut projected, |t| visible_persistable.contains(t));
+                    if topology_persistable(&projected) == topology_persistable(dock) {
+                        // Sync any resized split fractions into the remembered topology.
+                        sync_fractions(&mut full, dock);
+                        topo_action = Some(Some(crate::layout_store::saved_dock(&full)));
+                    }
+                    // Else: user rearranged surviving panels while another was hidden;
+                    // refresh `__topology` to the live layout below.
+                } else {
+                    // A new panel was opened while another was hidden; keep the saved snapshot.
+                    topo_action = Some(None);
+                }
+            }
         }
+    }
+    match topo_action {
+        None => {
+            if let Ok(json) = serde_json::to_string(&crate::layout_store::saved_dock(dock)) {
+                homes.insert("__topology".into(), Home::Topology(json));
+            }
+        }
+        Some(Some(updated)) => {
+            if let Ok(json) = serde_json::to_string(&updated) {
+                homes.insert("__topology".into(), Home::Topology(json));
+            }
+        }
+        Some(None) => {}
     }
 
     let tree = dock.main_surface();
@@ -452,6 +901,11 @@ pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
             homes.insert(k.to_string(), home);
         }
     }
+    let topo_sig_after = match homes.get("__topology") {
+        Some(Home::Topology(s)) => (s.as_ptr() as usize, s.len()),
+        _ => (0, 0),
+    };
+    LAST_RECORD.with(|c| c.set((homes_ptr, homes.len(), topo_sig_after.0, topo_sig_after.1, fp)));
 }
 
 /// The panels in a subtree, nearest the split first.
@@ -619,6 +1073,8 @@ pub enum DockMove {
 pub struct Panels {
     pub popped: Vec<Popped>,
     pub homes: HashMap<String, Home>,
+    /// Last known edge rail (`Left`, `Right`, or `Bottom`) for each minimized panel key.
+    pub minimized_sides: HashMap<String, RailSide>,
 }
 
 /// Where a tab is.
@@ -631,6 +1087,30 @@ pub enum Location {
 
 impl Panels {
     pub fn remember_windows(&mut self) {
+        if self.popped.is_empty() {
+            return;
+        }
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        thread_local! {
+            static LAST_REMEMBER: Cell<(usize, usize, u64)> = const { Cell::new((0, 0, 0)) };
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.popped.len().hash(&mut h);
+        for w in &self.popped {
+            w.key.hash(&mut h);
+            dock_fingerprint(&w.dock).hash(&mut h);
+            w.size[0].to_bits().hash(&mut h);
+            w.size[1].to_bits().hash(&mut h);
+            w.pos.map(|p| [p[0].to_bits(), p[1].to_bits()]).hash(&mut h);
+            w.wm.is_some().hash(&mut h);
+        }
+        let fp = h.finish();
+        let self_ptr = self as *const Self as usize;
+        let sig = (self_ptr, self.homes.len(), fp);
+        if LAST_REMEMBER.with(|c| c.get() == sig) {
+            return;
+        }
         for saved in crate::layout_store::saved_popped(self) {
             let key = format!("__window:{}", saved.key);
             let keep = match self.homes.get(&key) {
@@ -642,6 +1122,7 @@ impl Panels {
                 if let Ok(json) = serde_json::to_string(&saved) { self.homes.insert(key, Home::Window(json)); }
             }
         }
+        LAST_REMEMBER.with(|c| c.set((self_ptr, self.homes.len(), fp)));
     }
 
     pub fn restore_window(&mut self, main: &DockState<Tab>, tab: Tab) -> bool {
@@ -834,6 +1315,42 @@ impl Panels {
         }
     }
 
+    /// Records which edge rail `tab` should appear on when minimized from `dock`.
+    pub fn record_minimized_side(&mut self, dock: &DockState<Tab>, tab: &Tab) {
+        let side = infer_rail_side(dock, tab);
+        self.minimized_sides.insert(tab.key().to_string(), side);
+    }
+
+    /// Returns the edge rail (`Left`, `Right`, or `Bottom`) for a minimized `tab`.
+    pub fn rail_side_for(&self, tab: &Tab) -> RailSide {
+        if let Some(&side) = self.minimized_sides.get(tab.key()) {
+            return side;
+        }
+        default_rail_side(tab.key())
+    }
+
+    /// Records the panel's current topology/split home and collapse rail side, then removes it from `dock`.
+    pub fn minimize(&mut self, dock: &mut DockState<Tab>, tab: Tab) -> bool {
+        if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
+            return false;
+        }
+        record_homes(dock, &mut self.homes);
+        self.record_minimized_side(dock, &tab);
+        if let Some(loc) = dock.find_tab(&tab) {
+            dock.remove_tab(loc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores a previously minimized panel back into `dock` at its exact saved side, split, fraction, and tab order.
+    pub fn restore(&mut self, dock: &mut DockState<Tab>, tab: Tab) {
+        if dock.find_tab(&tab).is_none() {
+            place(dock, tab, &self.homes);
+        }
+    }
+
     /// Every tab in a panel window.
     pub fn popped_tabs(&self) -> impl Iterator<Item = Tab> + '_ {
         self.popped.iter().flat_map(|w| w.dock.iter_all_tabs().map(|(_, t)| *t))
@@ -914,23 +1431,46 @@ mod tests {
         }
     }
 
-    /// The default layout: Explorer right, Properties under it, Output under the 3D view.
+    /// The organized default layout:
+    /// - Left (top): Explorer & Toolbox tabbed together.
+    /// - Left (bottom): Output directly underneath Explorer/Toolbox.
+    /// - Right: Properties tabbed with Asset Manager & Terrain Editor.
+    /// - Bottom (under Viewport): Animation Editor (RuANIMATOR).
     #[test]
     fn default_dock_from_table() {
-        let dock = default_dock();
+        let mut dock = default_dock();
         assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
+        {
+            let t = dock.main_surface();
+            let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+            let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
+            let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
+            let (out, _) = t.find_tab(&Tab::Output).unwrap();
+            // Explorer on the left (tabbed with Toolbox), Properties on the right.
+            assert_ne!(ex.parent(), pr.parent());
+            // Output directly underneath Explorer in the left column.
+            assert_eq!(ex.parent(), out.parent());
+            assert!(matches!(t[ex.parent().unwrap()], Node::Vertical(_)));
+            assert_ne!(vp.parent(), out.parent());
+            // Root is a horizontal split separating Left / Viewport / Right.
+            assert!(matches!(t[NodeIndex::root()], Node::Horizontal(_)));
+        }
+        // Opening Asset Manager and Terrain Editor tabs them with Properties on the right.
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AssetManager, &homes);
+        place(&mut dock, Tab::TerrainEditor, &homes);
+        place(&mut dock, Tab::AnimEditor, &homes);
         let t = dock.main_surface();
-        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
-        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
         let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
-        let (out, _) = t.find_tab(&Tab::Output).unwrap();
-        // Explorer on the left (tabbed with Toolbox), Properties on the right.
-        assert_ne!(ex.parent(), pr.parent());
-        // Output under the 3D view.
-        assert_eq!(vp.parent(), out.parent());
+        let (am, _) = t.find_tab(&Tab::AssetManager).unwrap();
+        let (te, _) = t.find_tab(&Tab::TerrainEditor).unwrap();
+        assert_eq!(pr, am, "Asset Manager should tab with Properties on the right");
+        assert_eq!(pr, te, "Terrain Editor should tab with Properties on the right");
+        // Animation Editor docks cleanly at the bottom under Viewport.
+        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+        let (anim, _) = t.find_tab(&Tab::AnimEditor).unwrap();
+        assert_eq!(vp.parent(), anim.parent());
         assert!(matches!(t[vp.parent().unwrap()], Node::Vertical(_)));
-        // The right column is right of everything.
-        assert!(matches!(t[NodeIndex::root()], Node::Horizontal(_)));
     }
 
     /// Panels never open in the 3D view's tab group; scripts do.
@@ -944,11 +1484,10 @@ mod tests {
         }
         place(&mut dock, Tab::Script(rbx_dom_weak::types::Ref::new()), &homes);
         assert_eq!(leaf_with_viewport(&dock).len(), 2, "scripts open next to the 3D view");
-        // Avatar Settings joins Output's group; the Terrain Editor is left of everything.
+        // Avatar Settings joins Output's group; Terrain Editor joins Properties on the right.
         let t = dock.main_surface();
         assert_eq!(t.find_tab(&Tab::AvatarSettings).unwrap().0, t.find_tab(&Tab::Output).unwrap().0);
-        let (te, _) = t.find_tab(&Tab::TerrainEditor).unwrap();
-        assert_eq!(te, NodeIndex::root().left());
+        assert_eq!(t.find_tab(&Tab::TerrainEditor).unwrap().0, t.find_tab(&Tab::Properties).unwrap().0);
     }
 
     /// Closing a panel and opening it again puts it back where it was.
@@ -1017,19 +1556,17 @@ mod tests {
         // Properties joins Output's window.
         p.apply(&mut dock, DockMove::MoveTo(Tab::Properties, "output".into()), [1.0, 1.0], None);
         assert_eq!(p.popped[0].tabs(), vec![Tab::Output, Tab::Properties]);
-        // Properties back in: under the Explorer again.
+        // Properties back in: on the right column again.
         p.apply(&mut dock, DockMove::DockBack(Tab::Properties), [1.0, 1.0], None);
         let t = dock.main_surface();
-        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
-        let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
-        assert_eq!(ex.parent(), pr.parent());
-        // Closing the window docks Output back under the 3D view.
+        assert!(t.find_tab(&Tab::Properties).is_some());
+        // Closing the window docks Output back under Explorer on the left.
         p.dock_back_window(&mut dock, 0);
         assert!(p.popped.is_empty());
         let t = dock.main_surface();
-        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
         let (out, _) = t.find_tab(&Tab::Output).unwrap();
-        assert_eq!(vp.parent(), out.parent());
+        assert_eq!(ex.parent(), out.parent());
         assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
     }
 
@@ -1049,6 +1586,174 @@ mod tests {
         assert_eq!(p.popped[0].size, [320.0, 160.0]);
     }
 
+
+    #[test]
+    fn tab_icons_valid_and_distinct() {
+        let core_tabs = [
+            Tab::Viewport,
+            Tab::Explorer,
+            Tab::Toolbox,
+            Tab::Properties,
+            Tab::AssetManager,
+            Tab::TerrainEditor,
+            Tab::Output,
+            Tab::AnimEditor,
+            Tab::FileSync,
+            Tab::AvatarSettings,
+            Tab::Profiler,
+            Tab::Script(rbx_dom_weak::types::Ref::new()),
+            Tab::Subplace(1),
+            Tab::Plugin(0),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for tab in core_tabs {
+            let icon = tab.icon_name();
+            assert!(
+                rustudio_engine::ti::has(icon),
+                "missing Tabler icon `{icon}` for {tab:?}"
+            );
+            assert!(
+                rustudio_engine::ti::glyph(icon).is_some(),
+                "missing Tabler glyph `{icon}` for {tab:?}"
+            );
+            assert!(
+                seen.insert(icon),
+                "duplicate core Tabler icon `{icon}` for {tab:?}"
+            );
+        }
+        for key in ["find_in_place", "find_replace", "mcp", "character_builder", "command_bar"] {
+            let icon = tab_icon_name(key);
+            assert!(rustudio_engine::ti::has(icon), "missing Tabler icon `{icon}` for `{key}`");
+        }
+        for p in PLACEMENTS {
+            let icon = tab_icon_name(p.key);
+            assert!(rustudio_engine::ti::has(icon), "missing Tabler icon `{icon}` for placement `{}`", p.key);
+        }
+    }
+
+    #[test]
+    fn minimized_rail_side_assignment_defaults_and_inferred() {
+        // Default side mapping matches Studio edge rail conventions.
+        assert_eq!(default_rail_side("explorer"), RailSide::Left);
+        assert_eq!(default_rail_side("toolbox"), RailSide::Left);
+        assert_eq!(default_rail_side("properties"), RailSide::Right);
+        assert_eq!(default_rail_side("asset_manager"), RailSide::Right);
+        assert_eq!(default_rail_side("terrain_editor"), RailSide::Right);
+        assert_eq!(default_rail_side("file_sync"), RailSide::Right);
+        assert_eq!(default_rail_side("mcp"), RailSide::Right);
+        assert_eq!(default_rail_side("avatar_settings"), RailSide::Right);
+        assert_eq!(default_rail_side("character_builder"), RailSide::Right);
+        assert_eq!(default_rail_side("output"), RailSide::Bottom);
+        assert_eq!(default_rail_side("clip_editor"), RailSide::Bottom);
+        assert_eq!(default_rail_side("find_in_place"), RailSide::Bottom);
+
+        // Live dock inference on default layout.
+        let mut dock = default_dock();
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AnimEditor, &homes);
+        assert_eq!(infer_rail_side(&dock, &Tab::Explorer), RailSide::Left);
+        assert_eq!(infer_rail_side(&dock, &Tab::Properties), RailSide::Right);
+        assert_eq!(infer_rail_side(&dock, &Tab::Output), RailSide::Bottom);
+        assert_eq!(infer_rail_side(&dock, &Tab::AnimEditor), RailSide::Bottom);
+
+        // Moving Explorer to the right column updates its recorded rail side to Right.
+        let mut panels = Panels::default();
+        remove(&mut dock, Tab::Explorer);
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        dock.main_surface_mut()[pr_node].append_tab(Tab::Explorer);
+        panels.record_minimized_side(&dock, &Tab::Explorer);
+        assert_eq!(panels.rail_side_for(&Tab::Explorer), RailSide::Right);
+    }
+
+    #[test]
+    fn clamp_dock_splits_enforces_side_viewport_and_bottom_bounds() {
+        // 1. Left + Right + Bottom splits pushed to extreme values.
+        let mut dock = default_dock();
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AnimEditor, &homes);
+
+        let ws = egui::vec2(1000.0, 600.0);
+
+        // Crush left and right panels to 1% each and bottom to 2%.
+        for node in dock.main_surface_mut().iter_mut() {
+            match node {
+                Node::Horizontal(s) => s.fraction = 0.01,
+                Node::Vertical(s) => s.fraction = 0.98,
+                _ => {}
+            }
+        }
+        clamp_dock_splits(&mut dock, ws);
+
+        // Helper to compute the exact width of any node in the horizontal/vertical split tree.
+        fn node_size(tree: &egui_dock::Tree<Tab>, target: NodeIndex, ws: egui::Vec2) -> egui::Vec2 {
+            let mut path = Vec::new();
+            let mut cur = target;
+            while let Some(p) = cur.parent() {
+                path.push((p, cur.is_left()));
+                cur = p;
+            }
+            let mut size = ws;
+            for (p, is_left) in path.into_iter().rev() {
+                match &tree[p] {
+                    Node::Horizontal(s) => size.x *= if is_left { s.fraction } else { 1.0 - s.fraction },
+                    Node::Vertical(s) => size.y *= if is_left { s.fraction } else { 1.0 - s.fraction },
+                    _ => {}
+                }
+            }
+            size
+        }
+
+        // Verify left >= 175px, right <= 42%, viewport >= 28%, and bottom >= 14%.
+        let tree = dock.main_surface();
+        let (ex_node, _) = tree.find_tab(&Tab::Explorer).unwrap();
+        let (pr_node, _) = tree.find_tab(&Tab::Properties).unwrap();
+        let (vp_node, _) = tree.find_tab(&Tab::Viewport).unwrap();
+        let (anim_node, _) = tree.find_tab(&Tab::AnimEditor).unwrap();
+
+        let ex_w = node_size(tree, ex_node, ws).x;
+        let pr_w = node_size(tree, pr_node, ws).x;
+        let vp_w = node_size(tree, vp_node, ws).x;
+        let anim_h = node_size(tree, anim_node, ws).y;
+
+        assert!(ex_w >= SIDE_PANEL_MIN_PX - 0.5 && ex_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "ex_w={ex_w}");
+        assert!(pr_w >= SIDE_PANEL_MIN_PX - 0.5 && pr_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "pr_w={pr_w}");
+        assert!(vp_w >= ws.x * VIEWPORT_MIN_WIDTH_FRAC - 0.5, "vp_w={vp_w}");
+        assert!(
+            anim_h >= ws.y * BOTTOM_PANEL_MIN_FRAC - 0.5 && anim_h <= ws.y * BOTTOM_PANEL_MAX_FRAC + 0.5,
+            "anim_h={anim_h}"
+        );
+
+        // 2. Expand both left and right panels aggressively so they try to crush the viewport.
+        let mut dock2 = default_dock();
+        for (i, node) in dock2.main_surface_mut().iter_mut().enumerate() {
+            let ni = NodeIndex(i);
+            if let Node::Horizontal(s) = node {
+                s.fraction = if ni == NodeIndex::root() { 0.15 } else { 0.90 };
+            }
+        }
+        clamp_dock_splits(&mut dock2, ws);
+        let t2 = dock2.main_surface();
+        let (ex2, _) = t2.find_tab(&Tab::Explorer).unwrap();
+        let (pr2, _) = t2.find_tab(&Tab::Properties).unwrap();
+        let (vp2, _) = t2.find_tab(&Tab::Viewport).unwrap();
+        let left_w = node_size(t2, ex2, ws).x;
+        let right_w = node_size(t2, pr2, ws).x;
+        let vp_w2 = node_size(t2, vp2, ws).x;
+        assert!(left_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "left_w={left_w}");
+        assert!(right_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "right_w={right_w}");
+        assert!(vp_w2 >= ws.x * VIEWPORT_MIN_WIDTH_FRAC - 0.5, "viewport crushed: vp_w2={vp_w2}");
+
+        // 3. Bottom panel trying to take 90% height is capped at 50%.
+        let mut dock3 = DockState::new(vec![Tab::Viewport]);
+        dock3.main_surface_mut().split_below(NodeIndex::root(), 0.10, vec![Tab::AnimEditor]);
+        clamp_dock_splits(&mut dock3, ws);
+        let bottom_share = match &dock3.main_surface()[NodeIndex::root()] {
+            Node::Vertical(s) => 1.0 - s.fraction,
+            _ => unreachable!(),
+        };
+        assert!((bottom_share - BOTTOM_PANEL_MAX_FRAC).abs() < 1e-4, "bottom_share={bottom_share}");
+    }
+
     #[test]
     fn keys_unique() {
         let mut p = Panels::default();
@@ -1057,6 +1762,160 @@ mod tests {
         assert_eq!(p.popped[0].key, "script");
         assert_eq!(p.popped[1].key, "script-2");
         assert_eq!(p.popped[1].title(), "Script — rustudio");
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_exact_side_split_fraction_and_tab_order() {
+        let fractions = |d: &DockState<Tab>| {
+            d.main_surface()
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Vertical(s) | Node::Horizontal(s) => Some(s.fraction),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let build_full_dock = || {
+            let mut dock = default_dock();
+            let none = HashMap::new();
+            place(&mut dock, Tab::AnimEditor, &none);
+            // Apply custom non-default fractions to verify exact fraction preservation.
+            let tree = dock.main_surface_mut();
+            let (pr_node, _) = tree.find_tab(&Tab::Properties).unwrap();
+            if let Node::Horizontal(s) = &mut tree[pr_node.parent().unwrap()] {
+                s.fraction = 0.71;
+            }
+            let (out_node, _) = tree.find_tab(&Tab::Output).unwrap();
+            if let Node::Vertical(s) = &mut tree[out_node.parent().unwrap()] {
+                s.fraction = 0.58;
+            }
+            let (anim_node, _) = tree.find_tab(&Tab::AnimEditor).unwrap();
+            if let Node::Vertical(s) = &mut tree[anim_node.parent().unwrap()] {
+                s.fraction = 0.69;
+            }
+            dock
+        };
+
+        // 1. Single-panel minimize & restore for Left (Explorer), Right (Properties),
+        //    Bottom (AnimEditor), and stacked Left-bottom (Output under Explorer).
+        for (tab, expected_rail) in [
+            (Tab::Explorer, RailSide::Left),
+            (Tab::Properties, RailSide::Right),
+            (Tab::AnimEditor, RailSide::Bottom),
+            (Tab::Output, RailSide::Bottom),
+        ] {
+            let mut dock = build_full_dock();
+            let expected_topo = topology(&dock);
+            let expected_fracs = fractions(&dock);
+            let mut panels = Panels::default();
+            record_homes(&dock, &mut panels.homes);
+
+            assert!(panels.minimize(&mut dock, tab), "minimize {tab:?}");
+            assert_eq!(panels.rail_side_for(&tab), expected_rail, "rail side for {tab:?}");
+            assert!(dock.find_tab(&tab).is_none());
+            // Simulate a frame passing while minimized.
+            record_homes(&dock, &mut panels.homes);
+
+            panels.restore(&mut dock, tab);
+            assert_eq!(topology(&dock), expected_topo, "single restore topology mismatch for {tab:?}");
+            assert_eq!(fractions(&dock), expected_fracs, "single restore fractions mismatch for {tab:?}");
+            assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
+        }
+
+        // 2. Minimize ALL four panels (Explorer, Properties, AnimEditor, Output) and restore in multiple orders.
+        let restore_orders: [&[Tab]; 4] = [
+            &[Tab::Explorer, Tab::Properties, Tab::AnimEditor, Tab::Output],
+            &[Tab::Output, Tab::AnimEditor, Tab::Properties, Tab::Explorer],
+            &[Tab::Properties, Tab::Output, Tab::Explorer, Tab::AnimEditor],
+            &[Tab::AnimEditor, Tab::Explorer, Tab::Output, Tab::Properties],
+        ];
+        for order in restore_orders {
+            let mut dock = build_full_dock();
+            let expected_topo = topology(&dock);
+            let expected_fracs = fractions(&dock);
+            let mut panels = Panels::default();
+            record_homes(&dock, &mut panels.homes);
+
+            for &tab in &[Tab::Explorer, Tab::Properties, Tab::AnimEditor, Tab::Output] {
+                assert!(panels.minimize(&mut dock, tab));
+                record_homes(&dock, &mut panels.homes);
+            }
+            for &tab in order {
+                panels.restore(&mut dock, tab);
+                record_homes(&dock, &mut panels.homes);
+            }
+            assert_eq!(topology(&dock), expected_topo, "multi restore topology mismatch for {order:?}");
+            assert_eq!(fractions(&dock), expected_fracs, "multi restore fractions mismatch for {order:?}");
+            // Verify Explorer is still at index 0 in the top-left leaf (before Toolbox).
+            let (ex_node, ex_idx) = dock.main_surface().find_tab(&Tab::Explorer).unwrap();
+            assert_eq!(ex_idx.0, 0, "Explorer tab order should stay first in its leaf");
+            let (out_node, _) = dock.main_surface().find_tab(&Tab::Output).unwrap();
+            assert_eq!(ex_node.parent(), out_node.parent(), "Output must remain stacked under Explorer");
+        }
+    }
+
+    #[test]
+    fn home_split_fallback_restores_right_and_bottom_columns_via_lca() {
+        // Even if `__topology` is absent (e.g. a new panel was opened while Properties was minimized),
+        // Home::Split must split the LCA of its sibling subtree rather than a single leaf like Explorer.
+        let mut dock = default_dock();
+        let mut panels = Panels::default();
+        record_homes(&dock, &mut panels.homes);
+
+        // Minimize Properties (Right column, fraction 0.76).
+        assert!(panels.minimize(&mut dock, Tab::Properties));
+        record_homes(&dock, &mut panels.homes);
+
+        // Open Animation Editor while Properties is minimized (so live dock has a new tab not in `__topology`).
+        place(&mut dock, Tab::AnimEditor, &panels.homes);
+        record_homes(&dock, &mut panels.homes);
+
+        // Restore Properties -> must still land on the RIGHT of the entire window, NOT next to Explorer!
+        panels.restore(&mut dock, Tab::Properties);
+        assert_eq!(infer_rail_side(&dock, &Tab::Properties), RailSide::Right);
+        let t = dock.main_surface();
+        let (pr_node, _) = t.find_tab(&Tab::Properties).unwrap();
+        assert_eq!(pr_node.parent(), Some(NodeIndex::root()), "Properties must be a top-level right column");
+        assert!(!pr_node.is_left(), "Properties must be on the right child of root");
+        match &t[NodeIndex::root()] {
+            Node::Horizontal(s) => assert!((s.fraction - 0.76).abs() < 1e-5, "fraction={}", s.fraction),
+            other => panic!("expected Horizontal root, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_open_script_tabs_and_resized_splits() {
+        let mut dock = default_dock();
+        let script = Tab::Script(rbx_dom_weak::types::Ref::new());
+        let mut panels = Panels::default();
+        place(&mut dock, script, &panels.homes);
+        record_homes(&dock, &mut panels.homes);
+
+        // Minimize Explorer while a Script tab is open next to Viewport.
+        assert!(panels.minimize(&mut dock, Tab::Explorer));
+        record_homes(&dock, &mut panels.homes);
+
+        // Resize Properties while Explorer is minimized, then minimize Properties too.
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        if let Node::Horizontal(s) = &mut dock.main_surface_mut()[pr_node.parent().unwrap()] {
+            s.fraction = 0.65;
+        }
+        record_homes(&dock, &mut panels.homes);
+        assert!(panels.minimize(&mut dock, Tab::Properties));
+        record_homes(&dock, &mut panels.homes);
+
+        // Restore Properties then Explorer -> resized 0.65 fraction and open Script tab must both survive.
+        panels.restore(&mut dock, Tab::Properties);
+        panels.restore(&mut dock, Tab::Explorer);
+
+        assert!(dock.find_tab(&script).is_some(), "open Script tab must survive restore");
+        assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport, script]);
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        match &dock.main_surface()[pr_node.parent().unwrap()] {
+            Node::Horizontal(s) => assert!((s.fraction - 0.65).abs() < 1e-5, "resized fraction lost: {}", s.fraction),
+            other => panic!("expected Horizontal split for Properties, got {other:?}"),
+        }
     }
 }
 

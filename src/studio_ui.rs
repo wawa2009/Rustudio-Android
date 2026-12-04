@@ -9,6 +9,9 @@
 //! This file: the state and the menus' contents; studio_actions.rs: what
 //! each item does; studio_ribbon.rs: the top row and the ribbon.
 
+#[path = "theme.rs"]
+pub mod theme;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -43,6 +46,17 @@ impl RibbonTab {
             RibbonTab::Ui => "UI",
             RibbonTab::Script => "Script",
             RibbonTab::Plugins => "Plugins",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            RibbonTab::Home => "home",
+            RibbonTab::Model => "cube",
+            RibbonTab::Avatar => "user",
+            RibbonTab::Ui => "app-window",
+            RibbonTab::Script => "file-code",
+            RibbonTab::Plugins => "plug",
         }
     }
 }
@@ -82,6 +96,10 @@ pub struct InsertPopup {
 
 pub struct UiState {
     pub tab: RibbonTab,
+    /// Collapse the horizontal ribbon into the floating viewport icon palette.
+    pub ribbon_collapsed: bool,
+    /// Screen rects occupied by the floating collapsed viewport toolbar this frame.
+    pub collapsed_toolbar_rects: Vec<egui::Rect>,
     pub run_type: RunType,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
@@ -129,6 +147,8 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             tab: RibbonTab::Home,
+            ribbon_collapsed: false,
+            collapsed_toolbar_rects: Vec::new(),
             run_type: RunType::Test,
             panel_requests: Vec::new(),
             panels_open: HashSet::new(),
@@ -592,5 +612,16 @@ mod tests {
             walk(items, &mut bad);
         }
         assert!(bad.is_empty(), "unparsed shortcuts: {bad:?}");
+    }
+
+    #[test]
+    fn ribbon_tab_icons_exist() {
+        for tab in RibbonTab::ALL {
+            assert!(
+                rustudio_engine::ti::has(tab.icon()),
+                "RibbonTab::{tab:?} icon {:?} missing from Tabler",
+                tab.icon()
+            );
+        }
     }
 }

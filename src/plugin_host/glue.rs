@@ -73,8 +73,9 @@ impl Editor {
                         && matches!(
                             p.source,
                             super::PluginSource::File(_)
+                                | super::PluginSource::Cloud { .. }
                                 | super::PluginSource::Nested { .. }
-                                | super::PluginSource::Tree { asset_id: None, .. }
+                                | super::PluginSource::Tree { .. }
                         )
                 })
                 .map(|p| p.id)
@@ -209,6 +210,9 @@ impl Editor {
 
     /// Host and plugin Output lines into the Output panel (and --log).
     pub fn plugin_output(&mut self) {
+        for w in super::settings::take_warnings() {
+            self.push_log(Level::Warn, w);
+        }
         for n in super::permissions::take_notes() {
             self.push_log(Level::Warn, n);
         }

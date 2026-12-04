@@ -11,7 +11,7 @@
 //!
 //! A child of cloud_ui so it reads the private `LiveView` without widening it.
 
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 use super::{LiveView, UNCONFIRMED_WINDOW};
 
@@ -161,12 +161,29 @@ impl crate::app::Editor {
     /// never live).
     pub(crate) fn live_status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(state) = self.live_indicator() else { return };
+        let pal = theme::current();
         let pending = |n: usize| if n == 0 { String::new() } else { format!(" · {n} not on the server") };
         let (text, color, tip) = match &state {
-            Indicator::Joining => ("● Team Create: joining…".to_string(), theme::WARN, "Downloading the live place".to_string()),
+            Indicator::Joining => {
+                let detail = self.cloud.join.as_ref().map(|j| {
+                    let secs = j.elapsed().as_secs();
+                    if j.instances > 0 || j.packets > 0 {
+                        format!(" ({} inst · {}s)", j.instances, secs)
+                    } else if secs > 0 {
+                        format!(" ({secs}s)")
+                    } else {
+                        String::new()
+                    }
+                }).unwrap_or_default();
+                (
+                    format!("● Team Create: downloading…{detail}"),
+                    pal.warning,
+                    "Downloading the live place (use Cancel or Retry in the dialog if stalled)".to_string(),
+                )
+            }
             Indicator::Connected { pending: n } => (
                 format!("● Team Create: connected{}", pending(*n)),
-                if *n == 0 { egui::Color32::from_rgb(90, 200, 120) } else { theme::WARN },
+                if *n == 0 { pal.success } else { pal.warning },
                 if *n == 0 {
                     "Every edit is on the server; closing needs no save".to_string()
                 } else {
@@ -175,12 +192,12 @@ impl crate::app::Editor {
             ),
             Indicator::Paused { pending: n } => (
                 format!("● Team Create: connected (paused for Play){}", pending(*n)),
-                theme::WARN,
+                pal.warning,
                 "Server changes are applied when Play stops".to_string(),
             ),
             Indicator::Ended { reason } => (
                 "● Team Create: disconnected".to_string(),
-                theme::ERROR,
+                pal.danger,
                 format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reopen the live place"),
             ),
         };

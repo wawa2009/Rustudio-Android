@@ -1,6 +1,37 @@
 //! Studio's viewport menu. Commands share the ribbon's availability and dispatch.
 use crate::app::Editor;
-use egui::{PointerButton, Response, Ui};
+use egui::{PointerButton, Rect, Response, Sense, Stroke, Ui, Vec2};
+
+fn viewport_menu_item(
+    ui: &mut Ui,
+    pal: &crate::studio_ui::theme::ThemePalette,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: Option<bool>,
+    col: f32,
+    w: f32,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(r, 4.0, pal.hover);
+    }
+    let c = if enabled { pal.text } else { pal.text_dim };
+    if checked == Some(true) {
+        let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
+        rustudio_engine::ti::paint(p, cr, "check", if enabled { pal.accent } else { pal.text_dim });
+    }
+    let font = egui::FontId::proportional(13.0);
+    p.text(egui::pos2(r.min.x + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), c);
+    if !shortcut.is_empty() {
+        let shortcut = crate::studio_ui::shortcut_label(shortcut);
+        let sc_col = if enabled { pal.text_muted } else { pal.text_dim };
+        p.text(egui::pos2(r.min.x + col, r.center().y), egui::Align2::LEFT_CENTER, shortcut, font, sc_col);
+    }
+    resp
+}
 
 impl Editor {
     pub(crate) fn viewport_context_menu(&mut self, ui: &mut Ui, response: &Response) {
@@ -21,8 +52,25 @@ impl Editor {
         }
         let mut action = None;
         response.context_menu(|ui| {
+            let pal = crate::studio_ui::theme::current();
+            {
+                let v = ui.visuals_mut();
+                v.window_fill = pal.popup_bg;
+                v.panel_fill = pal.popup_bg;
+                v.window_stroke = Stroke::new(1.0, pal.border);
+                v.window_corner_radius = egui::CornerRadius::same(8);
+                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.divider);
+                v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_dim);
+                v.widgets.inactive.bg_fill = pal.popup_bg;
+                v.widgets.inactive.weak_bg_fill = pal.popup_bg;
+                v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+                v.widgets.hovered.bg_fill = pal.hover;
+                v.widgets.hovered.weak_bg_fill = pal.hover;
+                v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text);
+                v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+            }
             ui.set_min_width(254.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
             let mut item = |ui: &mut Ui, label: &str, shortcut: &str, command: &'static str| {
                 let enabled = match command {
                     "parents" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some())),
@@ -33,7 +81,7 @@ impl Editor {
                 };
                 // Checkable items (Align Dragged Objects) show their tick.
                 let checked = if command == "align_dragged" { self.action_state(command).1 } else { None };
-                if crate::studio_actions::menu_item_at(ui, label, shortcut, enabled, checked, 182.0, 254.0).clicked() {
+                if viewport_menu_item(ui, &pal, label, shortcut, enabled, checked, 182.0, 254.0).clicked() {
                     action = Some(command);
                     ui.close();
                 }

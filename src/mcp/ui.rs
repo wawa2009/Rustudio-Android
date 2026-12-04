@@ -9,7 +9,6 @@
 //! results. Calls that need an OK open a small dialog over the editor.
 
 use egui::{Color32, RichText, Sense, Vec2};
-use rustudio_engine::theme;
 
 use super::settings::{Confirm, Group, DEFAULT_PORT};
 use crate::app::Editor;
@@ -66,20 +65,20 @@ impl Editor {
     /// One line of state for the button's tooltip and the panel's header.
     pub fn mcp_status_text(&self) -> (Color32, String) {
         if let Some(e) = &self.mcp.error {
-            return (theme::ERROR, format!("Couldn't start: {e}"));
+            return (crate::studio_ui::theme::current().danger, format!("Couldn't start: {e}"));
         }
         let Some(port) = self.mcp.port() else {
-            return (theme::TEXT_DIM, "Off".into());
+            return (crate::studio_ui::theme::current().text_dim, "Off".into());
         };
         if !self.mcp.confirm.is_empty() {
-            return (theme::WARN, format!("{} call(s) waiting for your OK", self.mcp.confirm.len()));
+            return (crate::studio_ui::theme::current().warning, format!("{} call(s) waiting for your OK", self.mcp.confirm.len()));
         }
         let clients = self.mcp.clients();
         if clients.is_empty() {
             (GREEN, format!("Listening on 127.0.0.1:{port} · no clients yet"))
         } else {
             let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-            (theme::SELECT, format!("Listening on 127.0.0.1:{port} · {} client(s): {}", clients.len(), names.join(", ")))
+            (crate::studio_ui::theme::current().selection, format!("Listening on 127.0.0.1:{port} · {} client(s): {}", clients.len(), names.join(", ")))
         }
     }
 
@@ -90,15 +89,15 @@ impl Editor {
         let clients = self.mcp.clients().len();
         let label = if clients > 0 { format!("MCP {clients}") } else { "MCP".into() };
         let font = egui::FontId::proportional(13.0);
-        let galley = ui.painter().layout_no_wrap(label, font, theme::TEXT);
+        let galley = ui.painter().layout_no_wrap(label, font, crate::studio_ui::theme::current().text);
         let size = Vec2::new(galley.size().x + 26.0, 24.0);
         let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-        let bg = if self.mcp.panel_open { theme::ACTIVE_TAB } else if resp.hovered() { theme::HOVER_BG } else { Color32::TRANSPARENT };
+        let bg = if self.mcp.panel_open { crate::studio_ui::theme::current().tab_active } else if resp.hovered() { crate::studio_ui::theme::current().hover } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(r, 4.0, bg);
-        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, crate::studio_ui::theme::current().divider), egui::StrokeKind::Inside);
         let dot = egui::pos2(r.min.x + 10.0, r.center().y);
         ui.painter().circle_filled(dot, 4.0, col);
-        ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+        ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - galley.size().y / 2.0), galley, crate::studio_ui::theme::current().text);
         self.ui_rects.insert("mcp.button", r);
         if resp.on_hover_text(format!("MCP server: {text}")).clicked() {
             self.mcp.panel_open = !self.mcp.panel_open;
@@ -163,14 +162,14 @@ impl Editor {
         let mut changed = false;
         ui.label(
             RichText::new("Lets an AI agent (the claude CLI, Cursor, …) drive this window while it stays open: read and edit the place, run Luau, Play, read Output, take screenshots, and work in a live Team Create session.")
-                .color(theme::TEXT_DIM),
+                .color(crate::studio_ui::theme::current().text_dim),
         );
         ui.add_space(6.0);
         let forced = std::env::var_os("RUSTUDIO_MCP").is_some_and(|v| !v.is_empty() && v != "0");
         ui.horizontal(|ui| {
             changed |= ui.checkbox(&mut self.mcp.settings.enabled, RichText::new("Enable the MCP server").strong()).changed();
             if forced {
-                ui.label(RichText::new("(on for this run: RUSTUDIO_MCP)").color(theme::TEXT_DIM));
+                ui.label(RichText::new("(on for this run: RUSTUDIO_MCP)").color(crate::studio_ui::theme::current().text_dim));
             }
             if self.mcp.error.is_some() && ui.button("Retry").clicked() {
                 self.mcp.retry();
@@ -198,9 +197,9 @@ impl Editor {
                 }
                 if let Some(p) = self.mcp.port() {
                     if self.mcp.env_port.is_some() {
-                        ui.label(RichText::new(format!("using {p} for this run (RUSTUDIO_MCP)")).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("using {p} for this run (RUSTUDIO_MCP)")).color(crate::studio_ui::theme::current().text_dim));
                     } else if p != self.mcp.settings.port {
-                        ui.label(RichText::new(format!("using {p} (the port was taken by another window)")).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("using {p} (the port was taken by another window)")).color(crate::studio_ui::theme::current().text_dim));
                     }
                 }
             });
@@ -226,16 +225,16 @@ impl Editor {
             ui.end_row();
         });
         if !self.mcp.settings.require_token {
-            ui.colored_label(theme::WARN, "Without a token any program on this computer can drive rustudio.");
+            ui.colored_label(crate::studio_ui::theme::current().warning, "Without a token any program on this computer can drive rustudio.");
         }
 
         ui.add_space(8.0);
         ui.label(RichText::new("Allowed tools").strong());
         for g in Group::ALL {
             let on = self.mcp.settings.groups.get_mut(g);
-            let label = if g == Group::Live { RichText::new(g.label()).color(theme::WARN) } else { RichText::new(g.label()) };
+            let label = if g == Group::Live { RichText::new(g.label()).color(crate::studio_ui::theme::current().warning) } else { RichText::new(g.label()) };
             changed |= ui.checkbox(on, label).on_hover_text(g.hint()).changed();
-            ui.label(RichText::new(g.hint()).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(g.hint()).small().color(crate::studio_ui::theme::current().text_dim));
         }
 
         ui.add_space(8.0);
@@ -247,7 +246,7 @@ impl Editor {
         });
         if self.mcp.allow_all {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::WARN, "Every call is allowed until rustudio closes.");
+                ui.colored_label(crate::studio_ui::theme::current().warning, "Every call is allowed until rustudio closes.");
                 if ui.small_button("Ask again").clicked() {
                     self.mcp.allow_all = false;
                 }
@@ -272,7 +271,7 @@ impl Editor {
                 }
             });
             if !hint.is_empty() {
-                ui.label(RichText::new(hint).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(hint).small().color(crate::studio_ui::theme::current().text_dim));
             }
             let mut t = text.to_string();
             ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_rows(1).desired_width(f32::INFINITY));
@@ -323,7 +322,7 @@ impl Editor {
 
     fn mcp_activity_ui(&mut self, ui: &mut egui::Ui) {
         if self.mcp.activity.is_empty() {
-            ui.label(RichText::new("No calls yet.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("No calls yet.").color(crate::studio_ui::theme::current().text_dim));
             return;
         }
         if ui.small_button("Clear").clicked() {
@@ -333,20 +332,20 @@ impl Editor {
         for a in self.mcp.activity.iter() {
             let (mark, col) = match a.ok {
                 Some(true) => ("✔", GREEN),
-                Some(false) => ("✖", theme::ERROR),
-                None if self.mcp.confirm.iter().any(|(_, id, _)| *id == a.id) => ("?", theme::WARN),
-                None => ("…", theme::TEXT_DIM),
+                Some(false) => ("✖", crate::studio_ui::theme::current().danger),
+                None if self.mcp.confirm.iter().any(|(_, id, _)| *id == a.id) => ("?", crate::studio_ui::theme::current().warning),
+                None => ("…", crate::studio_ui::theme::current().text_dim),
             };
             let ms = a.ms.map(|m| format!("{m} ms")).unwrap_or_else(|| format!("{:.0} s", a.started.elapsed().as_secs_f32()));
             let head = format!("{}  {}  {}  ·  {}  ·  {ms}", a.at, mark, a.tool, a.client);
-            let row = if a.ok == Some(false) { col } else { theme::TEXT };
+            let row = if a.ok == Some(false) { col } else { crate::studio_ui::theme::current().text };
             egui::CollapsingHeader::new(RichText::new(head).color(row).monospace())
                 .id_salt(("mcp_act", a.id))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Arguments").small().color(theme::TEXT_DIM));
+                    ui.label(RichText::new("Arguments").small().color(crate::studio_ui::theme::current().text_dim));
                     ui.label(RichText::new(&a.args).monospace().small());
                     if a.ok.is_some() {
-                        ui.label(RichText::new("Result").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Result").small().color(crate::studio_ui::theme::current().text_dim));
                         let mut r = a.result.clone();
                         if r.len() > 1500 {
                             r.truncate(1500);
@@ -392,12 +391,12 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.label(format!("{client} wants to run {tool}"));
                 if live {
-                    ui.colored_label(theme::WARN, "This place is a live Team Create session: the change reaches every collaborator.");
+                    ui.colored_label(crate::studio_ui::theme::current().warning, "This place is a live Team Create session: the change reaches every collaborator.");
                 }
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     ui.label(RichText::new(&args).monospace().small());
                 });
-                ui.label(RichText::new(format!("Declined by itself in {:.0} s; {} more waiting", left.max(0.0), self.mcp.confirm.len() - 1)).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("Declined by itself in {:.0} s; {} more waiting", left.max(0.0), self.mcp.confirm.len() - 1)).small().color(crate::studio_ui::theme::current().text_dim));
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Allow").strong()).clicked() {
                         answer = Some(1);

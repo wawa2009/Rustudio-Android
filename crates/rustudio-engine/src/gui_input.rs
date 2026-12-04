@@ -159,6 +159,45 @@ struct Root {
     canvas: [f32; 2],
     abs_offset: [f32; 2],
     clip_safe: bool,
+    /// Whether this root belongs to CoreGui.
+    is_core: bool,
+}
+
+fn opaque_core_panels() -> &'static std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_opaque_core_hits(d: &Document, rect: Rect, hits: &[Hit], out: &mut HashSet<Ref>) {
+    let max_w = rect.width() * 0.95;
+    let max_h = rect.height() * 0.95;
+    for h in hits {
+        if (!h.painted && !h.scrolling) || h.scrollbar.is_some() {
+            continue;
+        }
+        if !boolp(d, h.r, "Visible", true) {
+            continue;
+        }
+        let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
+        if !h.scrolling && bg_alpha <= 0.01 {
+            continue;
+        }
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        for q in h.quad {
+            min_x = min_x.min(q.x);
+            max_x = max_x.max(q.x);
+            min_y = min_y.min(q.y);
+            max_y = max_y.max(q.y);
+        }
+        let w = max_x - min_x;
+        let ht = max_y - min_y;
+        if w >= max_w && ht >= max_h {
+            continue;
+        }
+        out.insert(h.r);
+    }
 }
 
 impl Gui {
@@ -1362,6 +1401,7 @@ impl Gui {
                             canvas,
                             abs_offset,
                             clip_safe,
+                            is_core: false,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -1416,6 +1456,7 @@ impl Gui {
                                 canvas,
                                 abs_offset,
                                 clip_safe,
+                                is_core: true,
                             });
                             // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
                             // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
@@ -1468,6 +1509,7 @@ impl Gui {
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
                             clip_safe: false,
+                            is_core: false,
                     });
                 }
             }
@@ -1492,6 +1534,7 @@ impl Gui {
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
                             clip_safe: false,
+                                    is_core: true,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
@@ -1570,6 +1613,7 @@ impl Gui {
                     canvas,
                     abs_offset: [0.0, 0.0],
                             clip_safe: false,
+                    is_core: false,
                 });
             }
         }
@@ -1597,6 +1641,7 @@ impl Gui {
             Vec::new(),
         );
         let mut out: Vec<Shape> = Vec::new();
+        let mut opaque_core_set: HashSet<Ref> = HashSet::new();
         // World GUI triangles in root order: each world root's own batches,
         // or a SurfaceGui reprojection job run after the loop (on several
         // threads when there are many vertices), appended in this order.
@@ -1757,7 +1802,11 @@ impl Gui {
                 } else if vfs_ok && screen_root {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
+                    let cached_hits_from = self.hits.len();
                     self.hits.extend(c.hits.iter().cloned());
+                    if root.is_core {
+                        record_opaque_core_hits(d, rect, &self.hits[cached_hits_from..], &mut opaque_core_set);
+                    }
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -2193,6 +2242,9 @@ impl Gui {
                 });
             }
             drop(hit_scope);
+            if root.is_core {
+                record_opaque_core_hits(d, rect, &self.hits[hits_from..], &mut opaque_core_set);
+            }
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
                 c.citems = citems;
@@ -2236,6 +2288,13 @@ impl Gui {
                     }
                 );
             }
+        }
+        let core_key = (self as *const Gui as usize, self.roots_doc);
+        if let Ok(mut map) = opaque_core_panels().lock() {
+            if map.len() > 32 && !map.contains_key(&core_key) {
+                map.clear();
+            }
+            map.insert(core_key, opaque_core_set);
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
         {
@@ -2356,6 +2415,23 @@ impl Gui {
             (h.sink || h.scrolling || h.page_layout.is_some())
                 && point_in_quad(&h.quad, p)
                 && h.clip.is_none_or(|c| point_in_quad(&c, p))
+        })
+    }
+
+    /// Whether `pos` lands on an interactive GUI control (`sink` or `ScrollingFrame`)
+    /// or a visible, painted, non-fullscreen `CoreGui` panel with `bg_alpha > 0.01`.
+    pub fn has_interactive_or_opaque_core_at(&self, pos: egui::Pos2) -> bool {
+        let guard = opaque_core_panels().lock().ok();
+        let core_key = (self as *const Gui as usize, self.roots_doc);
+        let core_set = guard.as_deref().and_then(|m| m.get(&core_key));
+        self.hits.iter().rev().any(|h| {
+            if !(point_in_quad(&h.quad, pos) && h.clip.is_none_or(|c| point_in_quad(&c, pos))) {
+                return false;
+            }
+            if h.button || h.textbox || h.scrollbar.is_some() {
+                return true;
+            }
+            (h.painted || h.scrolling) && core_set.is_some_and(|s| s.contains(&h.r))
         })
     }
 
@@ -3227,6 +3303,74 @@ impl Gui {
         Some(byte_pos + 1)
     }
 
+    /// True when the currently focused `TextBox` is visible, editable, reasonably
+    /// sized (> 4px), and inside `view_rect` (if known) — i.e., a real user input
+    /// field that should open Android's soft keyboard. Returns `false` for hidden,
+    /// transparent, tiny (<= 4px), or off-screen shortcut-capture sinks such as
+    /// Eclipse Animator's 1x1 `EclipseFocusSink`/`Sink` TextBox.
+    pub fn focused_textbox_wants_soft_keyboard(&self, doc: &Document, view_rect: Option<Rect>) -> bool {
+        let Some(r) = self.focus else { return false };
+        let Some(inst) = doc.dom.get_by_ref(r) else { return false };
+        if inst.class.as_str() != "TextBox" {
+            return false;
+        }
+        if matches!(doc.prop(r, "TextEditable"), Some(Variant::Bool(false))) {
+            return false;
+        }
+        // Any hidden GuiObject or disabled LayerCollector ancestor suppresses the soft keyboard.
+        let mut cur = r;
+        for _ in 0..64 {
+            let Some(node) = doc.dom.get_by_ref(cur) else { break };
+            let cls = node.class.as_str();
+            if matches!(cls, "ScreenGui" | "BillboardGui" | "SurfaceGui" | "DockWidgetPluginGui") {
+                if matches!(doc.prop(cur, "Enabled"), Some(Variant::Bool(false))) {
+                    return false;
+                }
+                break;
+            }
+            if matches!(doc.prop(cur, "Visible"), Some(Variant::Bool(false))) {
+                return false;
+            }
+            let par = node.parent();
+            if par.is_none() || par == cur {
+                break;
+            }
+            cur = par;
+        }
+        let prop_f32 = |name: &str| -> f32 {
+            match doc.prop(r, name) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => 0.0,
+            }
+        };
+        if prop_f32("TextTransparency") >= 0.99 && prop_f32("BackgroundTransparency") >= 0.99 {
+            return false;
+        }
+        if let Some(b) = self.layout.get(&r) {
+            if b.size[0] <= 4.0 || b.size[1] <= 4.0 {
+                return false;
+            }
+            if let Some(vr) = view_rect.filter(|v| v.width() > 0.0 && v.height() > 0.0) {
+                let tb_rect = Rect::from_min_size(
+                    Pos2::new(b.pos[0], b.pos[1]),
+                    egui::Vec2::new(b.size[0], b.size[1]),
+                );
+                let bounds = Rect::from_min_size(Pos2::ZERO, vr.size());
+                if !tb_rect.intersects(bounds) {
+                    return false;
+                }
+            }
+        } else if let Some(Variant::UDim2(sz)) = doc.prop(r, "Size") {
+            let tiny_x = sz.x.scale.abs() < 1e-4 && (sz.x.offset as f32) <= 4.0;
+            let tiny_y = sz.y.scale.abs() < 1e-4 && (sz.y.offset as f32) <= 4.0;
+            if tiny_x || tiny_y {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Editing the focused TextBox: full caret movement, selection, clipboard,
     /// word jumps/deletes, MultiLine, TextEditable, key repeat, and Enter/Escape.
     /// True while a TextBox has the keyboard.
@@ -3741,6 +3885,32 @@ impl Gui {
                 }
             }
             out.push(r);
+        }
+        out
+    }
+
+    /// Screen-space bounding rects of visible `ScrollingFrame`s (clipped to `clip_rect`).
+    pub fn scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for h in &self.hits {
+            if !h.scrolling || h.scrollbar.is_some() {
+                continue;
+            }
+            let mut r = Rect::NOTHING;
+            for &p in &h.quad {
+                r.extend_with(p);
+            }
+            if let Some(c) = h.clip {
+                let mut cr = Rect::NOTHING;
+                for &p in &c {
+                    cr.extend_with(p);
+                }
+                r = r.intersect(cr);
+            }
+            r = r.intersect(clip_rect);
+            if r.is_positive() {
+                out.push(r);
+            }
         }
         out
     }

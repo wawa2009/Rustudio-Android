@@ -8,7 +8,7 @@ use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
 use crate::studio_ribbon::ribbon_button;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 const TILE: f32 = 56.0;
 const LABEL_H: f32 = 16.0;
@@ -94,6 +94,7 @@ impl Editor {
         }
         let ctx = ui.ctx().clone();
         let use2022 = rustudio_render::scene::use_2022_materials(&self.game.doc);
+        let pal = theme::current();
         let cur = self.selection_material();
         let mats = part_materials();
         let mut picked = None;
@@ -108,7 +109,7 @@ impl Editor {
                         let img_r = Rect::from_min_size(r.min, Vec2::splat(TILE));
                         let p = ui.painter();
                         if t.hovered() {
-                            p.rect_filled(r.expand(2.0), 2.0, theme::HOVER_BG);
+                            p.rect_filled(r.expand(2.0), 4.0, pal.hover);
                         }
                         match thumb(&ctx, *n, use2022) {
                             Some(tex) => {
@@ -125,11 +126,11 @@ impl Editor {
                             }
                         }
                         if cur == Some(*n) {
-                            p.rect_stroke(img_r, 0.0, Stroke::new(2.0, Color32::from_rgb(0, 162, 255)), egui::StrokeKind::Inside);
+                            p.rect_stroke(img_r, 4.0, Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
                         }
-                        let label = ui.painter().layout(name.clone(), FontId::proportional(10.5), theme::TEXT, TILE + 6.0);
+                        let label = ui.painter().layout(name.clone(), FontId::proportional(10.5), pal.text, TILE + 6.0);
                         let lp = egui::pos2(r.center().x - label.size().x / 2.0, img_r.max.y + 2.0);
-                        ui.painter().with_clip_rect(r.expand2(Vec2::new(2.0, 0.0))).galley(lp, label, theme::TEXT);
+                        ui.painter().with_clip_rect(r.expand2(Vec2::new(2.0, 0.0))).galley(lp, label, pal.text);
                         if t.clicked() {
                             picked = Some(*n);
                         }

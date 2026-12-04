@@ -32,19 +32,37 @@ pub enum AcKind {
 
 impl AcKind {
     pub fn badge(self) -> (&'static str, Color32) {
-        match self {
-            AcKind::Child => ("ch", Color32::from_rgb(92, 198, 255)),
-            AcKind::Service => ("sv", Color32::from_rgb(78, 168, 255)),
-            AcKind::Property => ("pr", Color32::from_rgb(106, 178, 255)),
-            AcKind::Method => ("fn", Color32::from_rgb(198, 134, 245)),
-            AcKind::Event => ("ev", Color32::from_rgb(245, 188, 78)),
-            AcKind::Enum => ("en", Color32::from_rgb(235, 148, 82)),
-            AcKind::Class => ("cl", Color32::from_rgb(86, 206, 178)),
-            AcKind::Keyword => ("kw", Color32::from_rgb(248, 109, 124)),
-            AcKind::Stdlib => ("lib", Color32::from_rgb(132, 214, 247)),
-            AcKind::Global => ("gl", Color32::from_rgb(132, 214, 247)),
-            AcKind::Local => ("var", Color32::from_rgb(220, 224, 232)),
-            AcKind::Plugin => ("plg", Color32::from_rgb(160, 220, 140)),
+        let pal = crate::studio_ui::theme::current();
+        if pal.is_light {
+            match self {
+                AcKind::Child => ("ch", Color32::from_rgb(16, 126, 194)),
+                AcKind::Service => ("sv", Color32::from_rgb(24, 102, 204)),
+                AcKind::Property => ("pr", Color32::from_rgb(32, 112, 196)),
+                AcKind::Method => ("fn", Color32::from_rgb(134, 64, 196)),
+                AcKind::Event => ("ev", Color32::from_rgb(176, 114, 10)),
+                AcKind::Enum => ("en", Color32::from_rgb(184, 92, 22)),
+                AcKind::Class => ("cl", Color32::from_rgb(16, 138, 114)),
+                AcKind::Keyword => ("kw", Color32::from_rgb(194, 42, 74)),
+                AcKind::Stdlib => ("lib", Color32::from_rgb(18, 124, 168)),
+                AcKind::Global => ("gl", Color32::from_rgb(18, 124, 168)),
+                AcKind::Local => ("var", pal.text_muted),
+                AcKind::Plugin => ("plg", Color32::from_rgb(56, 138, 48)),
+            }
+        } else {
+            match self {
+                AcKind::Child => ("ch", Color32::from_rgb(92, 198, 255)),
+                AcKind::Service => ("sv", Color32::from_rgb(78, 168, 255)),
+                AcKind::Property => ("pr", Color32::from_rgb(106, 178, 255)),
+                AcKind::Method => ("fn", Color32::from_rgb(198, 134, 245)),
+                AcKind::Event => ("ev", Color32::from_rgb(245, 188, 78)),
+                AcKind::Enum => ("en", Color32::from_rgb(235, 148, 82)),
+                AcKind::Class => ("cl", Color32::from_rgb(86, 206, 178)),
+                AcKind::Keyword => ("kw", Color32::from_rgb(248, 109, 124)),
+                AcKind::Stdlib => ("lib", Color32::from_rgb(132, 214, 247)),
+                AcKind::Global => ("gl", Color32::from_rgb(132, 214, 247)),
+                AcKind::Local => ("var", pal.text),
+                AcKind::Plugin => ("plg", Color32::from_rgb(160, 220, 140)),
+            }
         }
     }
 }
@@ -90,9 +108,19 @@ pub fn is_ident_start(c: char) -> bool {
 // ---------------------------------------------------------------------------
 
 pub const LUAU_KEYWORDS: &[&str] = &[
-    "and", "break", "continue", "do", "else", "elseif", "end", "export",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "export",
     "false", "for", "function", "if", "in", "local", "nil", "not", "or",
     "repeat", "return", "then", "true", "type", "typeof", "until", "while",
+];
+
+const LUAU_SNIPPETS: &[(&str, &str, &str)] = &[
+    ("if local", "if local ", "if local x = expr then ... end"),
+    ("if const", "if const ", "if const x = expr then ... end"),
+    ("while local", "while local ", "while local x = expr do ... end"),
+    ("while const", "while const ", "while const x = expr do ... end"),
+    ("export function", "export function ", "export function name(...) ... end"),
+    ("export const", "export const ", "export const NAME = value"),
+    ("export local", "export local ", "export local name = value"),
 ];
 
 pub const LUAU_GLOBALS: &[(&str, &str, AcKind)] = &[
@@ -427,6 +455,9 @@ fn stdlib_or_datatype_members(name: &str) -> Option<&'static [(&'static str, &'s
         ("Lerp", "(color: Color3, alpha: number) -> Color3", AcKind::Method),
         ("ToHSV", "() -> (number, number, number)", AcKind::Method),
         ("ToHex", "() -> string", AcKind::Method),
+        ("GetLuminance", "() -> number", AcKind::Method),
+        ("GetContrastRatio", "(other: Color3) -> number", AcKind::Method),
+        ("GetContrastingColor", "(...Color3) -> Color3", AcKind::Method),
     ];
     const UDIM2: &[(&str, &str, AcKind)] = &[
         ("new", "(xScale, xOffset, yScale, yOffset) -> UDim2", AcKind::Method),
@@ -629,6 +660,14 @@ fn parse_receiver_chain(chars: &[char], end: usize) -> Vec<String> {
                     "GetService" | "FindService" | "FindFirstChild" | "WaitForChild"
                 ) {
                     segments.push(target_name.to_string());
+                } else if matches!(
+                    method.as_str(),
+                    "FindFirstChildOfClass"
+                        | "FindFirstChildWhichIsA"
+                        | "FindFirstAncestorOfClass"
+                        | "FindFirstAncestorWhichIsA"
+                ) {
+                    segments.push(format!("__CLASS__:{target_name}"));
                 } else if method == "new" && m_start > 0 && chars[m_start - 1] == '.' {
                     segments.push(format!("__INSTANCE_NEW__:{target_name}"));
                     break;
@@ -772,82 +811,542 @@ pub fn autocomplete_context(src: &str, cursor: usize) -> Option<AcContext> {
 }
 
 // ---------------------------------------------------------------------------
-// Local Type Inference & Live DataModel Path Resolution
+// Local Type Inference, Module Exports & Live DataModel Path Resolution
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ModuleExport {
+    name: String,
+    kind: AcKind,
+    detail: String,
+    ty: Option<Box<InferredType>>,
+}
 
 #[derive(Clone, Debug)]
 enum InferredType {
     /// A live instance in the open Document (with its Roblox ClassName).
     Instance { r: Option<Ref>, class: String },
-    /// A Roblox datatype or Luau stdlib table (e.g. "Vector3", "CFrame", "Color3").
+    /// A Roblox datatype or Luau stdlib table (e.g. "Vector3", "CFrame", "Color3", "string").
     Datatype(String),
+    /// A Luau primitive type (e.g. "number", "boolean").
+    Primitive(String),
+    /// An optional Luau type `T?` (unwrapped to `T` inside `if local` / `while local` bodies).
+    Optional(Box<InferredType>),
     /// An Enum group (e.g. `Enum` -> `None`, `Enum.Material` -> `Some("Material")`).
     Enum(Option<String>),
+    /// Exported values/functions from a required `ModuleScript` (Luau Modularity `export`).
+    Module(Vec<ModuleExport>),
 }
 
-fn infer_locals(src: &str, doc: Option<&Document>, script_ref: Option<Ref>) -> HashMap<String, InferredType> {
-    let mut map: HashMap<String, InferredType> = HashMap::new();
-    for raw in src.lines() {
-        let line = raw.split("--").next().unwrap_or("").trim();
+impl InferredType {
+    fn unwrap_optional(self) -> InferredType {
+        match self {
+            InferredType::Optional(inner) => inner.unwrap_optional(),
+            other => other,
+        }
+    }
+
+    fn format_detail(&self) -> String {
+        match self {
+            InferredType::Instance { class, .. } => class.clone(),
+            InferredType::Datatype(dt) => dt.clone(),
+            InferredType::Primitive(p) => p.clone(),
+            InferredType::Optional(inner) => format!("{}?", inner.format_detail()),
+            InferredType::Enum(Some(e)) => format!("Enum.{e}"),
+            InferredType::Enum(None) => "Enum".to_string(),
+            InferredType::Module(_) => "ModuleScript".to_string(),
+        }
+    }
+}
+
+fn parse_type_annotation(raw: &str, unwrap_optional: bool) -> Option<InferredType> {
+    let mut ty = raw.trim();
+    if ty.is_empty() {
+        return None;
+    }
+    let mut is_opt = false;
+    if let Some(stripped) = ty.strip_suffix('?') {
+        ty = stripped.trim();
+        is_opt = true;
+    } else if let Some(stripped) = ty.strip_suffix("| nil") {
+        ty = stripped.trim();
+        is_opt = true;
+    } else if let Some(stripped) = ty.strip_prefix("nil |") {
+        ty = stripped.trim();
+        is_opt = true;
+    }
+    if ty.is_empty() || !ty.chars().next().is_some_and(is_ident_start) {
+        return None;
+    }
+    let base = if stdlib_or_datatype_members(ty).is_some() {
+        InferredType::Datatype(ty.to_string())
+    } else if matches!(
+        ty,
+        "number" | "boolean" | "any" | "unknown" | "table" | "thread" | "function" | "nil" | "never"
+    ) {
+        InferredType::Primitive(ty.to_string())
+    } else {
+        InferredType::Instance { r: None, class: ty.to_string() }
+    };
+    if is_opt && !unwrap_optional {
+        Some(InferredType::Optional(Box::new(base)))
+    } else {
+        Some(base)
+    }
+}
+
+fn strip_trailing_keyword<'a>(s: &'a str, kw: &str) -> &'a str {
+    let trimmed = s.trim();
+    if let Some(prefix) = trimmed.strip_suffix(kw) {
+        if prefix.is_empty()
+            || prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| !is_ident_char(c))
+        {
+            return prefix.trim();
+        }
+    }
+    // Also handle single-line `if local x = expr then body` / `while local x = expr do body`
+    let needle = format!(" {kw}");
+    if let Some(pos) = trimmed.find(&needle) {
+        let after = pos + needle.len();
+        if after == trimmed.len()
+            || trimmed[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| !is_ident_char(c))
+        {
+            return trimmed[..pos].trim();
+        }
+    }
+    trimmed
+}
+
+fn starts_with_kw(s: &str, kw: &str) -> bool {
+    if let Some(rest) = s.strip_prefix(kw) {
+        rest.is_empty() || rest.chars().next().is_some_and(|c| !is_ident_char(c))
+    } else {
+        false
+    }
+}
+
+fn ends_with_kw(s: &str, kw: &str) -> bool {
+    if let Some(prefix) = s.strip_suffix(kw) {
+        prefix.is_empty() || prefix.chars().next_back().is_some_and(|c| !is_ident_char(c))
+    } else {
+        false
+    }
+}
+
+fn bind_declaration(
+    decl: &str,
+    unwrap_optional: bool,
+    scope: &mut HashMap<String, InferredType>,
+    visible: &HashMap<String, InferredType>,
+    doc: Option<&Document>,
+    script_ref: Option<Ref>,
+    visited: &mut HashSet<Ref>,
+    visits: &mut usize,
+) -> Option<(String, InferredType)> {
+    let (lhs, rhs) = match decl.split_once('=') {
+        Some((l, r)) => (l.trim(), Some(r.trim())),
+        None => (decl.trim(), None),
+    };
+    // Explicit Luau type annotation: `local hum: Humanoid? = ...`
+    if let Some((var, ty_str)) = lhs.split_once(':') {
+        let var = var.trim();
+        if var.chars().next().is_some_and(is_ident_start) && var.chars().all(is_ident_char) {
+            if let Some(ty) = parse_type_annotation(ty_str, unwrap_optional) {
+                scope.insert(var.to_string(), ty.clone());
+                return Some((var.to_string(), ty));
+            }
+        }
+    }
+    let var = lhs.trim();
+    if !var.chars().next().is_some_and(is_ident_start) || !var.chars().all(is_ident_char) {
+        return None;
+    }
+    if let Some(expr) = rhs {
+        if let Some(mut ty) = infer_expr_type(expr, visible, doc, script_ref, visited, visits) {
+            if unwrap_optional {
+                ty = ty.unwrap_optional();
+            }
+            scope.insert(var.to_string(), ty.clone());
+            return Some((var.to_string(), ty));
+        }
+    }
+    None
+}
+
+fn flatten_scopes(scopes: &[HashMap<String, InferredType>]) -> HashMap<String, InferredType> {
+    let mut map = HashMap::new();
+    for s in scopes {
+        for (k, v) in s {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    map
+}
+
+fn infer_locals(
+    src: &str,
+    cursor: usize,
+    doc: Option<&Document>,
+    script_ref: Option<Ref>,
+) -> HashMap<String, InferredType> {
+    let mut visited = HashSet::new();
+    if let Some(sr) = script_ref {
+        visited.insert(sr);
+    }
+    let mut visits = 0usize;
+    infer_locals_inner(src, Some(cursor), doc, script_ref, &mut visited, &mut visits)
+}
+
+fn infer_locals_inner(
+    src: &str,
+    cursor: Option<usize>,
+    doc: Option<&Document>,
+    script_ref: Option<Ref>,
+    visited: &mut HashSet<Ref>,
+    visits: &mut usize,
+) -> HashMap<String, InferredType> {
+    let (cursor_line, cursor_col) = if let Some(c) = cursor {
+        let mut ln = 0usize;
+        let mut col = 0usize;
+        for (idx, ch) in src.chars().enumerate() {
+            if idx == c {
+                break;
+            }
+            if ch == '\n' {
+                ln += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (ln, col)
+    } else {
+        (usize::MAX, usize::MAX)
+    };
+
+    let mut scopes: Vec<HashMap<String, InferredType>> = vec![HashMap::new()];
+
+    for (line_idx, raw) in src.lines().enumerate() {
+        if line_idx > cursor_line {
+            break;
+        }
+        let effective_raw: String = if line_idx == cursor_line && cursor_col != usize::MAX {
+            raw.chars().take(cursor_col).collect()
+        } else {
+            raw.to_string()
+        };
+        let line = effective_raw.split("--").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        // `local foo: ClassName = ...` or `local foo = expr`
-        if let Some(rest) = line.strip_prefix("local ") {
-            if rest.starts_with("function ") {
-                continue;
+
+        // Closing block on its own line (`end` or `until ...`)
+        if (starts_with_kw(line, "end") || starts_with_kw(line, "until")) && scopes.len() > 1 {
+            scopes.pop();
+            continue;
+        }
+
+        // `else` switches branch scope
+        if line == "else" {
+            if scopes.len() > 1 {
+                scopes.pop();
             }
-            let (lhs, rhs) = match rest.split_once('=') {
-                Some((l, r)) => (l.trim(), Some(r.trim())),
-                None => (rest.trim(), None),
-            };
-            // Explicit Luau type annotation: `local hum: Humanoid`
-            if let Some((var, ty)) = lhs.split_once(':') {
-                let var = var.trim();
-                let ty = ty.trim().trim_end_matches('?').trim();
-                if var.chars().next().is_some_and(is_ident_start) && !ty.is_empty() {
-                    if stdlib_or_datatype_members(ty).is_some() {
-                        map.insert(var.to_string(), InferredType::Datatype(ty.to_string()));
-                    } else {
-                        map.insert(var.to_string(), InferredType::Instance { r: None, class: ty.to_string() });
+            scopes.push(HashMap::new());
+            continue;
+        }
+
+        // `elseif local x = expr then` / `elseif const x = expr then`
+        if let Some(rest) = line
+            .strip_prefix("elseif local ")
+            .or_else(|| line.strip_prefix("elseif const "))
+        {
+            if scopes.len() > 1 {
+                scopes.pop();
+            }
+            let visible = flatten_scopes(&scopes);
+            let mut new_scope = HashMap::new();
+            let decl = strip_trailing_keyword(rest, "then");
+            bind_declaration(decl, true, &mut new_scope, &visible, doc, script_ref, visited, visits);
+            scopes.push(new_scope);
+            continue;
+        }
+        if starts_with_kw(line, "elseif") {
+            if scopes.len() > 1 {
+                scopes.pop();
+            }
+            scopes.push(HashMap::new());
+            continue;
+        }
+
+        // `if local x = expr then` / `if const x = expr then`
+        if let Some(rest) = line
+            .strip_prefix("if local ")
+            .or_else(|| line.strip_prefix("if const "))
+        {
+            let visible = flatten_scopes(&scopes);
+            let mut new_scope = HashMap::new();
+            let decl = strip_trailing_keyword(rest, "then");
+            bind_declaration(decl, true, &mut new_scope, &visible, doc, script_ref, visited, visits);
+            if !(line_idx < cursor_line && ends_with_kw(line, "end")) {
+                scopes.push(new_scope);
+            }
+            continue;
+        }
+
+        // `while local x = expr do` / `while const x = expr do`
+        if let Some(rest) = line
+            .strip_prefix("while local ")
+            .or_else(|| line.strip_prefix("while const "))
+        {
+            let visible = flatten_scopes(&scopes);
+            let mut new_scope = HashMap::new();
+            let decl = strip_trailing_keyword(rest, "do");
+            bind_declaration(decl, true, &mut new_scope, &visible, doc, script_ref, visited, visits);
+            if !(line_idx < cursor_line && ends_with_kw(line, "end")) {
+                scopes.push(new_scope);
+            }
+            continue;
+        }
+
+        // `export local`, `export const`, `local`, `const` (excluding `function`)
+        if let Some(rest) = line
+            .strip_prefix("export local ")
+            .or_else(|| line.strip_prefix("export const "))
+            .or_else(|| line.strip_prefix("local "))
+            .or_else(|| line.strip_prefix("const "))
+        {
+            if !rest.starts_with("function ") {
+                let visible = flatten_scopes(&scopes);
+                let cur_scope = scopes.last_mut().unwrap();
+                bind_declaration(rest, false, cur_scope, &visible, doc, script_ref, visited, visits);
+                // Also handle inline `if local` / `if const` expression on RHS:
+                // e.g. `local y = if local x = maybePart then x.`
+                if let Some((_, rhs)) = rest.split_once('=') {
+                    let rhs = rhs.trim();
+                    if let Some(cond_rest) = rhs
+                        .strip_prefix("if local ")
+                        .or_else(|| rhs.strip_prefix("if const "))
+                    {
+                        if line_idx == cursor_line || !rhs.contains(" else ") {
+                            let visible_now = flatten_scopes(&scopes);
+                            let cur_scope = scopes.last_mut().unwrap();
+                            let decl = strip_trailing_keyword(cond_rest, "then");
+                            bind_declaration(decl, true, cur_scope, &visible_now, doc, script_ref, visited, visits);
+                        }
                     }
-                    continue;
                 }
-            }
-            let var = lhs.trim();
-            if !var.chars().next().is_some_and(is_ident_start) || !var.chars().all(is_ident_char) {
                 continue;
-            }
-            if let Some(expr) = rhs {
-                if let Some(ty) = infer_expr_type(expr, &map, doc, script_ref) {
-                    map.insert(var.to_string(), ty);
-                }
             }
         }
-        // Function parameters with type annotations: `function foo(player: Player, part: BasePart)`
-        if let Some(open) = line.find('(') {
-            if let Some(close) = line[open + 1..].find(')') {
-                let params = &line[open + 1..open + 1 + close];
-                for p in params.split(',') {
-                    if let Some((pname, ty)) = p.split_once(':') {
-                        let pname = pname.trim();
-                        let ty = ty.trim().trim_end_matches('?').trim();
-                        if pname.chars().next().is_some_and(is_ident_start)
-                            && pname.chars().all(is_ident_char)
-                            && !ty.is_empty()
-                        {
-                            if stdlib_or_datatype_members(ty).is_some() {
-                                map.insert(pname.to_string(), InferredType::Datatype(ty.to_string()));
-                            } else {
-                                map.insert(pname.to_string(), InferredType::Instance { r: None, class: ty.to_string() });
+
+        // Function declarations & typed parameters: `export function foo(p: Player)` / `local function ...` / `function ...`
+        let is_fn_decl = line.starts_with("export function ")
+            || line.starts_with("local function ")
+            || line.starts_with("function ");
+        if is_fn_decl {
+            let mut fn_scope = HashMap::new();
+            if let Some(open) = line.find('(') {
+                if let Some(close) = line[open + 1..].find(')') {
+                    let params = &line[open + 1..open + 1 + close];
+                    for p in params.split(',') {
+                        if let Some((pname, ty)) = p.split_once(':') {
+                            let pname = pname.trim();
+                            if pname.chars().next().is_some_and(is_ident_start)
+                                && pname.chars().all(is_ident_char)
+                            {
+                                if let Some(inferred) = parse_type_annotation(ty, false) {
+                                    fn_scope.insert(pname.to_string(), inferred);
+                                }
                             }
+                        }
+                    }
+                }
+            }
+            if !(line_idx < cursor_line && ends_with_kw(line, "end")) {
+                scopes.push(fn_scope);
+            }
+            continue;
+        }
+
+        // Other block openers (`if ... then`, `while ... do`, `for ... do`, `repeat`, `do`)
+        let opens_block = ((starts_with_kw(line, "if") && ends_with_kw(line, "then"))
+            || ((starts_with_kw(line, "while") || starts_with_kw(line, "for")) && ends_with_kw(line, "do"))
+            || line == "do"
+            || line == "repeat")
+            && !(line_idx < cursor_line && ends_with_kw(line, "end"));
+        if opens_block {
+            scopes.push(HashMap::new());
+            continue;
+        }
+
+        // Inline typed parameters on callback expressions like `event:Connect(function(player: Player)`
+        if line.contains("function(") || line.contains("function (") {
+            if let Some(open) = line.find('(') {
+                if let Some(fn_pos) = line.find("function") {
+                    if let Some(p_open_rel) = line[fn_pos..].find('(') {
+                        let p_open = fn_pos + p_open_rel;
+                        if let Some(p_close_rel) = line[p_open + 1..].find(')') {
+                            let params = &line[p_open + 1..p_open + 1 + p_close_rel];
+                            let mut cb_scope = HashMap::new();
+                            for p in params.split(',') {
+                                if let Some((pname, ty)) = p.split_once(':') {
+                                    let pname = pname.trim();
+                                    if pname.chars().next().is_some_and(is_ident_start)
+                                        && pname.chars().all(is_ident_char)
+                                    {
+                                        if let Some(inferred) = parse_type_annotation(ty, false) {
+                                            cb_scope.insert(pname.to_string(), inferred);
+                                        }
+                                    }
+                                }
+                            }
+                            if !(line_idx < cursor_line && ends_with_kw(line, "end")) {
+                                scopes.push(cb_scope);
+                            }
+                            let _ = open;
                         }
                     }
                 }
             }
         }
     }
-    map
+
+    flatten_scopes(&scopes)
+}
+
+fn find_child_by_name_or_class(doc: &Document, parent: Ref, seg: &str) -> Option<Ref> {
+    let by_name = doc.dom.get_by_ref(parent).and_then(|p| {
+        p.children().iter().copied().find(|&c| {
+            doc.dom.get_by_ref(c).is_some_and(|ci| ci.name == seg)
+        })
+    });
+    by_name.or_else(|| doc.find_child(parent, seg))
+}
+
+fn parse_module_exports(
+    doc: &Document,
+    module_ref: Ref,
+    visited: &mut HashSet<Ref>,
+    visits: &mut usize,
+) -> Vec<ModuleExport> {
+    if *visits >= 64 || !visited.insert(module_ref) {
+        return Vec::new();
+    }
+    *visits += 1;
+
+    let source = match doc.prop(module_ref, "Source") {
+        Some(rbx_dom_weak::types::Variant::String(s)) => s,
+        _ => {
+            visited.remove(&module_ref);
+            return Vec::new();
+        }
+    };
+
+    let mut exports: Vec<ModuleExport> = Vec::new();
+    let mut seen_exports: HashSet<String> = HashSet::new();
+    let mut locals: HashMap<String, InferredType> = HashMap::new();
+
+    for raw in source.lines() {
+        let line = raw.split("--").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // `export function foo(a, b): ReturnType`
+        if let Some(rest) = line.strip_prefix("export function ") {
+            let rest = rest.trim_start();
+            let name_end = rest
+                .find(|c: char| !is_ident_char(c))
+                .unwrap_or(rest.len());
+            let name = &rest[..name_end];
+            if !name.is_empty() && name.chars().next().is_some_and(is_ident_start) && seen_exports.insert(name.to_string()) {
+                let sig = rest[name_end..].trim();
+                let detail = if sig.starts_with('(') {
+                    sig.to_string()
+                } else {
+                    "()".to_string()
+                };
+                exports.push(ModuleExport {
+                    name: name.to_string(),
+                    kind: AcKind::Method,
+                    detail,
+                    ty: None,
+                });
+            }
+            continue;
+        }
+
+        // `export const X = expr` / `export local x = expr`
+        let exported_kind = if let Some(rest) = line.strip_prefix("export const ") {
+            Some(("const", rest))
+        } else if let Some(rest) = line.strip_prefix("export local ") {
+            Some(("local", rest))
+        } else {
+            None
+        };
+        if let Some((tag, rest)) = exported_kind {
+            let visible = locals.clone();
+            let bound = bind_declaration(
+                rest,
+                false,
+                &mut locals,
+                &visible,
+                Some(doc),
+                Some(module_ref),
+                visited,
+                visits,
+            );
+            let lhs = rest.split('=').next().unwrap_or(rest);
+            let name = lhs.split(':').next().unwrap_or("").trim();
+            if !name.is_empty()
+                && name.chars().next().is_some_and(is_ident_start)
+                && name.chars().all(is_ident_char)
+                && seen_exports.insert(name.to_string())
+            {
+                let ty = bound.map(|(_, t)| t);
+                let detail = match &ty {
+                    Some(t) => format!("{tag}: {}", t.format_detail()),
+                    None => tag.to_string(),
+                };
+                exports.push(ModuleExport {
+                    name: name.to_string(),
+                    kind: AcKind::Property,
+                    detail,
+                    ty: ty.map(Box::new),
+                });
+            }
+            continue;
+        }
+
+        // Track non-exported `local` / `const` inside the module so exported values referencing them infer types too.
+        if let Some(rest) = line
+            .strip_prefix("local ")
+            .or_else(|| line.strip_prefix("const "))
+        {
+            if !rest.starts_with("function ") {
+                let visible = locals.clone();
+                bind_declaration(
+                    rest,
+                    false,
+                    &mut locals,
+                    &visible,
+                    Some(doc),
+                    Some(module_ref),
+                    visited,
+                    visits,
+                );
+            }
+        }
+    }
+
+    visited.remove(&module_ref);
+    exports
 }
 
 fn infer_expr_type(
@@ -855,8 +1354,30 @@ fn infer_expr_type(
     locals: &HashMap<String, InferredType>,
     doc: Option<&Document>,
     script_ref: Option<Ref>,
+    visited: &mut HashSet<Ref>,
+    visits: &mut usize,
 ) -> Option<InferredType> {
     let e = expr.trim().trim_end_matches(';').trim();
+    if e.is_empty() {
+        return None;
+    }
+    // `require(...)` -> resolve ModuleScript and parse its `export` values
+    if let Some(inner) = e.strip_prefix("require(").and_then(|s| s.strip_suffix(')')) {
+        if let Some(d) = doc {
+            let inner = inner.trim();
+            let chars: Vec<char> = inner.chars().collect();
+            let chain = parse_receiver_chain(&chars, chars.len());
+            let target_ref = match resolve_chain(&chain, locals, Some(d), script_ref) {
+                Some(InferredType::Instance { r: Some(r), class }) if class == "ModuleScript" => Some(r),
+                _ => script_ref.and_then(|sr| resolve_require_path(d, sr, inner)),
+            };
+            if let Some(mod_ref) = target_ref {
+                let exports = parse_module_exports(d, mod_ref, visited, visits);
+                return Some(InferredType::Module(exports));
+            }
+        }
+        return None;
+    }
     // `Instance.new("Part")`
     if let Some(rest) = e.strip_prefix("Instance.new(") {
         let arg = rest.split([',', ')']).next().unwrap_or("").trim();
@@ -867,13 +1388,30 @@ fn infer_expr_type(
             }
         }
     }
+    // String literal
+    if (e.starts_with('"') && e.ends_with('"'))
+        || (e.starts_with('\'') && e.ends_with('\''))
+        || (e.starts_with('`') && e.ends_with('`'))
+    {
+        return Some(InferredType::Datatype("string".to_string()));
+    }
+    // Boolean literal
+    if e == "true" || e == "false" {
+        return Some(InferredType::Primitive("boolean".to_string()));
+    }
+    // Numeric literal
+    if e.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || (e.starts_with('-') && e.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+    {
+        return Some(InferredType::Primitive("number".to_string()));
+    }
     // Datatype constructors: `Vector3.new(...)`, `Color3.fromRGB(...)`, etc.
     if let Some((head, _)) = e.split_once('.') {
         if stdlib_or_datatype_members(head.trim()).is_some() && head.trim() != "Instance" {
             return Some(InferredType::Datatype(head.trim().to_string()));
         }
     }
-    // Dotted/colon chain: `game:GetService("Players")`, `game.Workspace.Baseplate`, `script.Parent`
+    // Dotted/colon chain: `game:GetService("Players")`, `game.Workspace.Baseplate`, `script.Parent`, `maybePart`
     let chars: Vec<char> = e.chars().collect();
     let chain = parse_receiver_chain(&chars, chars.len());
     if !chain.is_empty() {
@@ -893,6 +1431,9 @@ fn resolve_chain(
     }
     let first = chain[0].as_str();
     if let Some(cls) = first.strip_prefix("__INSTANCE_NEW__:") {
+        return Some(InferredType::Instance { r: None, class: cls.to_string() });
+    }
+    if let Some(cls) = first.strip_prefix("__CLASS__:") {
         return Some(InferredType::Instance { r: None, class: cls.to_string() });
     }
     if first == "Enum" {
@@ -926,7 +1467,21 @@ fn resolve_chain(
     };
 
     for seg in &chain[1..] {
+        if let Some(cls) = seg.strip_prefix("__CLASS__:") {
+            cur = InferredType::Instance { r: None, class: cls.to_string() };
+            continue;
+        }
+        cur = cur.unwrap_optional();
         match cur {
+            InferredType::Module(ref exports) => {
+                if let Some(exp) = exports.iter().find(|e| e.name == seg.as_str()) {
+                    if let Some(t) = &exp.ty {
+                        cur = (**t).clone();
+                        continue;
+                    }
+                }
+                return None;
+            }
             InferredType::Instance { r, class } => {
                 if seg == "Parent" {
                     if let (Some(d), Some(inst_ref)) = (doc, r) {
@@ -949,12 +1504,7 @@ fn resolve_chain(
                 // Live child lookup in Document by Instance.Name first (matching Roblox Studio),
                 // falling back to ClassName for services.
                 if let (Some(d), Some(inst_ref)) = (doc, r) {
-                    let child_by_name = d.dom.get_by_ref(inst_ref).and_then(|parent| {
-                        parent.children().iter().copied().find(|&c| {
-                            d.dom.get_by_ref(c).is_some_and(|ci| ci.name == seg.as_str())
-                        })
-                    });
-                    if let Some(child_ref) = child_by_name.or_else(|| d.find_child(inst_ref, seg)) {
+                    if let Some(child_ref) = find_child_by_name_or_class(d, inst_ref, seg) {
                         if let Some(child) = d.dom.get_by_ref(child_ref) {
                             cur = InferredType::Instance {
                                 r: Some(child_ref),
@@ -969,6 +1519,10 @@ fn resolve_chain(
                     if seg.eq_ignore_ascii_case("workspace") {
                         let ws_ref = doc.and_then(|d| d.find_child(d.dom.root_ref(), "Workspace"));
                         cur = InferredType::Instance { r: ws_ref, class: "Workspace".to_string() };
+                        continue;
+                    }
+                    if seg == "ServerRegion" {
+                        cur = InferredType::Datatype("string".to_string());
                         continue;
                     }
                     if let Some(api) = rustudio_core::api::get() {
@@ -995,6 +1549,7 @@ fn resolve_chain(
                     "Color" | "BackgroundColor3" | "TextColor3" | "ImageColor3" | "Ambient" => {
                         InferredType::Datatype("Color3".to_string())
                     }
+                    "ServerRegion" => InferredType::Datatype("string".to_string()),
                     "LocalPlayer" => InferredType::Instance { r: None, class: "Player".to_string() },
                     "Character" => InferredType::Instance { r: None, class: "Model".to_string() },
                     "CurrentCamera" => InferredType::Instance { r: None, class: "Camera".to_string() },
@@ -1121,7 +1676,7 @@ pub fn build_completions(
         add(label, insert, AcKind::Plugin, "plugin".to_string());
     }
 
-    let locals = infer_locals(src, doc, script_ref);
+    let locals = infer_locals(src, cursor, doc, script_ref);
 
     match &ctx.trigger {
         TriggerKind::StringArg { func, receiver_chain } => {
@@ -1178,8 +1733,17 @@ pub fn build_completions(
         }
 
         TriggerKind::Member { sep, chain } => {
-            let resolved = resolve_chain(chain, &locals, doc, script_ref);
+            let resolved = resolve_chain(chain, &locals, doc, script_ref)
+                .map(InferredType::unwrap_optional);
             match resolved {
+                Some(InferredType::Module(exports)) => {
+                    for exp in exports {
+                        if *sep == ':' && exp.kind != AcKind::Method {
+                            continue;
+                        }
+                        add(&exp.name, &exp.name, exp.kind, exp.detail);
+                    }
+                }
                 Some(InferredType::Enum(None)) if *sep == '.' => {
                     if let Some(api) = rustudio_core::api::get() {
                         for ename in api.enums.keys() {
@@ -1242,10 +1806,11 @@ pub fn build_completions(
                                 }
                             }
                         }
-                        // For `game.`, always include core DataModel services & `workspace` property
+                        // For `game.`, always include core DataModel services & `workspace`/`ServerRegion` properties
                         if class == "DataModel" {
                             add("Workspace", "Workspace", AcKind::Service, "Workspace".to_string());
                             add("workspace", "workspace", AcKind::Property, "Workspace".to_string());
+                            add("ServerRegion", "ServerRegion", AcKind::Property, "string".to_string());
                             for svc in [
                                 "Players", "ReplicatedStorage", "ReplicatedFirst",
                                 "ServerScriptService", "ServerStorage", "StarterGui",
@@ -1275,22 +1840,33 @@ pub fn build_completions(
 
         TriggerKind::Identifier => {
             for &kw in LUAU_KEYWORDS {
-                add(kw, kw, AcKind::Keyword, "keyword".to_string());
+                let detail = match kw {
+                    "const" => "keyword (immutable local)",
+                    "export" => "keyword (module export)",
+                    _ => "keyword",
+                };
+                add(kw, kw, AcKind::Keyword, detail.to_string());
+            }
+            for &(label, insert, detail) in LUAU_SNIPPETS {
+                add(label, insert, AcKind::Keyword, detail.to_string());
             }
             for &(name, detail, kind) in LUAU_GLOBALS {
                 add(name, name, kind, detail.to_string());
+            }
+            for (ident, ty) in &locals {
+                if ident == &ctx.prefix {
+                    continue;
+                }
+                add(ident, ident, AcKind::Local, ty.format_detail());
             }
             for ident in dynamic_idents {
                 if ident == &ctx.prefix {
                     continue;
                 }
-                let detail = match locals.get(ident) {
-                    Some(InferredType::Instance { class, .. }) => class.clone(),
-                    Some(InferredType::Datatype(dt)) => dt.clone(),
-                    Some(InferredType::Enum(Some(e))) => format!("Enum.{e}"),
-                    Some(InferredType::Enum(None)) => "Enum".to_string(),
-                    None => "local".to_string(),
-                };
+                let detail = locals
+                    .get(ident)
+                    .map(InferredType::format_detail)
+                    .unwrap_or_else(|| "local".to_string());
                 add(ident, ident, AcKind::Local, detail);
             }
         }
@@ -1403,7 +1979,12 @@ pub fn go_to_definition(
     if let (Some(doc), Some(sr)) = (doc, script_ref) {
         for line in src.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("local ") {
+            if let Some(rest) = trimmed
+                .strip_prefix("export local ")
+                .or_else(|| trimmed.strip_prefix("export const "))
+                .or_else(|| trimmed.strip_prefix("local "))
+                .or_else(|| trimmed.strip_prefix("const "))
+            {
                 let rest = rest.trim_start();
                 if let Some(after_name) = rest.strip_prefix(&ident) {
                     let after_name = after_name.trim_start();
@@ -1437,9 +2018,13 @@ pub fn go_to_definition(
                 false
             }
         };
-        if matches_decl("local function ")
+        if matches_decl("export function ")
+            || matches_decl("local function ")
             || matches_decl("function ")
+            || matches_decl("export local ")
+            || matches_decl("export const ")
             || matches_decl("local ")
+            || matches_decl("const ")
         {
             return Some(GoToTarget::Line(idx + 1));
         }
@@ -1472,24 +2057,24 @@ fn resolve_require_path(doc: &Document, script_ref: Ref, expr: &str) -> Option<R
             .or_else(|| seg.strip_prefix(r#"FindFirstChild(""#).and_then(|s| s.strip_suffix(r#"")"#)))
             .or_else(|| seg.strip_prefix(r#"GetService(""#).and_then(|s| s.strip_suffix(r#"")"#)))
         {
-            cur = doc.find_child(cur, inner)?;
+            cur = find_child_by_name_or_class(doc, cur, inner)?;
         } else {
             // Handle `Parent:WaitForChild("Foo")` chained with colon
             if let Some((head, tail)) = seg.split_once(':') {
                 if head == "Parent" {
                     cur = doc.dom.get_by_ref(cur)?.parent();
                 } else if !head.is_empty() {
-                    cur = doc.find_child(cur, head)?;
+                    cur = find_child_by_name_or_class(doc, cur, head)?;
                 }
                 if let Some(arg) = tail
                     .split_once('(')
                     .and_then(|(_, a)| a.strip_suffix(')'))
                     .map(|a| a.trim_matches(['"', '\'']))
                 {
-                    cur = doc.find_child(cur, arg)?;
+                    cur = find_child_by_name_or_class(doc, cur, arg)?;
                 }
             } else {
-                cur = doc.find_child(cur, seg)?;
+                cur = find_child_by_name_or_class(doc, cur, seg)?;
             }
         }
     }
@@ -1668,5 +2253,138 @@ mod tests {
         let src = "local v = Vector3.new(1, 2, 3)\nv.Mag";
         let (_, items) = build_completions(src, src.len(), None, None, &[], &[]).unwrap();
         assert!(items.iter().any(|i| i.label == "Magnitude"));
+    }
+
+    #[test]
+    fn if_local_if_const_while_local_inference_and_optional_unwrap() {
+        // `if local` unwraps `Color3?` -> `Color3` inside body
+        let src_prefix = "local maybeColor: Color3? = nil\nif local col = maybeColor then\n    co";
+        let (_, items) = build_completions(src_prefix, src_prefix.len(), None, None, &[], &[]).unwrap();
+        let col_item = items.iter().find(|i| i.label == "col").expect("col should be in scope");
+        assert_eq!(col_item.detail, "Color3", "expected unwrapped Color3, got {}", col_item.detail);
+
+        // `if local` member completion on unwrapped `Color3?`
+        let src_mem = "local maybeColor: Color3? = nil\nif local col = maybeColor then\n    col:Get";
+        let (_, items) = build_completions(src_mem, src_mem.len(), None, None, &[], &[]).unwrap();
+        assert!(items.iter().any(|i| i.label == "GetLuminance"));
+
+        // `if const` with `Vector3?`
+        let src_const = "if const pos: Vector3? = getPos() then\n    pos.Mag";
+        let (_, items) = build_completions(src_const, src_const.len(), None, None, &[], &[]).unwrap();
+        assert!(items.iter().any(|i| i.label == "Magnitude"));
+
+        // `while local` with `BasePart?`
+        let src_while = "while local part: BasePart? = nextPart() do\n    part.Trans";
+        let (_, items) = build_completions(src_while, src_while.len(), None, None, &[], &[]).unwrap();
+        assert!(items.iter().any(|i| i.label == "Transparency"));
+
+        // `const` and `export` keywords + snippets
+        let (_, kw_items) = build_completions("con", 3, None, None, &[], &[]).unwrap();
+        assert!(kw_items.iter().any(|i| i.label == "const" && i.kind == AcKind::Keyword));
+        let (_, exp_items) = build_completions("exp", 3, None, None, &[], &[]).unwrap();
+        assert!(exp_items.iter().any(|i| i.label == "export" && i.kind == AcKind::Keyword));
+        assert!(exp_items.iter().any(|i| i.label == "export function" && i.kind == AcKind::Keyword));
+    }
+
+    #[test]
+    fn export_module_completions_and_cyclic_require_guard() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+
+        let mut doc = Document::new_place();
+        let rs_ref = doc
+            .find_child(doc.dom.root_ref(), "ReplicatedStorage")
+            .expect("ReplicatedStorage should exist");
+
+        let mod_a_src = r#"
+local ModB = require(script.Parent.ModB)
+export const MAX_PLAYERS = 32
+export local accentColor = Color3.fromRGB(0, 170, 255)
+export function greet(name: string): string
+    return "hi " .. name
+end
+"#;
+        let mod_b_src = r#"
+local ModA = require(script.Parent.ModA)
+export const VERSION = "2.0"
+export function ping()
+    return true
+end
+"#;
+        let caller_src = "local M = require(script.Parent.ModA)
+M.";
+
+        let mod_a_ref = doc.dom.insert(
+            rs_ref,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("ModA")
+                .with_property("Source", Variant::String(mod_a_src.to_string())),
+        );
+        let _mod_b_ref = doc.dom.insert(
+            rs_ref,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("ModB")
+                .with_property("Source", Variant::String(mod_b_src.to_string())),
+        );
+        let caller_ref = doc.dom.insert(
+            rs_ref,
+            InstanceBuilder::new("Script")
+                .with_name("Main")
+                .with_property("Source", Variant::String(caller_src.to_string())),
+        );
+
+        // Caller requiring ModA (which cyclically requires ModB -> ModA) must terminate and list all exports.
+        let (_, items) = build_completions(
+            caller_src,
+            caller_src.len(),
+            Some(&doc),
+            Some(caller_ref),
+            &[],
+            &[],
+        )
+        .expect("M. should produce module export completions");
+        assert!(items.iter().any(|i| i.label == "MAX_PLAYERS" && i.kind == AcKind::Property));
+        assert!(items.iter().any(|i| i.label == "accentColor" && i.kind == AcKind::Property));
+        assert!(items.iter().any(|i| i.label == "greet" && i.kind == AcKind::Method));
+
+        // Chaining through exported Color3 value: `M.accentColor:Get`
+        let chain_src = "local M = require(script.Parent.ModA)
+M.accentColor:Get";
+        let (_, chain_items) = build_completions(
+            chain_src,
+            chain_src.len(),
+            Some(&doc),
+            Some(caller_ref),
+            &[],
+            &[],
+        )
+        .expect("M.accentColor:Get should complete Color3 methods");
+        assert!(chain_items.iter().any(|i| i.label == "GetContrastingColor"));
+
+        // Direct self-cycle inside ModA (`local Self = require(script)`) must terminate cleanly.
+        let self_cycle_src = "local Self = require(script)
+local B = require(script.Parent.ModB)
+B.";
+        let (_, b_items) = build_completions(
+            self_cycle_src,
+            self_cycle_src.len(),
+            Some(&doc),
+            Some(mod_a_ref),
+            &[],
+            &[],
+        )
+        .expect("B. should complete ModB exports even with cyclic require back to ModA");
+        assert!(b_items.iter().any(|i| i.label == "VERSION"));
+        assert!(b_items.iter().any(|i| i.label == "ping"));
+    }
+
+    #[test]
+    fn color3_nov_2026_methods_and_datamodel_server_region() {
+        let (_, items) = build_completions("Color3:Get", 10, None, None, &[], &[]).unwrap();
+        assert!(items.iter().any(|i| i.label == "GetLuminance" && i.kind == AcKind::Method));
+        assert!(items.iter().any(|i| i.label == "GetContrastRatio" && i.kind == AcKind::Method));
+        assert!(items.iter().any(|i| i.label == "GetContrastingColor" && i.kind == AcKind::Method));
+
+        let (_, dm_items) = build_completions("game.Server", 11, None, None, &[], &[]).unwrap();
+        assert!(dm_items.iter().any(|i| i.label == "ServerRegion" && i.kind == AcKind::Property && i.detail == "string"));
     }
 }

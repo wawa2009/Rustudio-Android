@@ -627,6 +627,7 @@ pub enum Action {
     StopAudio,
     OpenUrl(String),
     ImportLocalModel(PathBuf),
+    PlaceRenamed { universe_id: u64, place_id: u64, name: String },
 }
 
 pub struct AssetManager {
@@ -976,6 +977,39 @@ impl AssetManager {
         });
     }
 
+    /// Updates a place's cached name in the Places tab (e.g. after renaming an
+    /// experience and its root place in Experience Settings).
+    pub fn rename_place(&mut self, universe_id: u64, place_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if place_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        if universe_id > 0 && self.places.universe_id > 0 && self.places.universe_id != universe_id {
+            return;
+        }
+        let mut description = String::new();
+        if let Some(existing) = self.places.places.iter_mut().find(|p| p.id == place_id) {
+            existing.name = trimmed.to_string();
+            description = existing.description.clone();
+        }
+        for (pending_entry, _) in &mut self.places.pending_created {
+            if pending_entry.id == place_id {
+                pending_entry.name = trimmed.to_string();
+                if description.is_empty() {
+                    description = pending_entry.description.clone();
+                }
+            }
+        }
+        if let Some((_, prev_desc, _)) = self.places.pending_edits.get(&place_id) {
+            if description.is_empty() {
+                description = prev_desc.clone();
+            }
+        }
+        self.places
+            .pending_edits
+            .insert(place_id, (trimmed.to_string(), description, Instant::now()));
+    }
+
     pub fn submit_update_place(&mut self, universe_id: u64, place_id: u64, name: String, patch: PlaceUpdate) {
         if self.update_place_inflight.contains(&place_id) {
             return;
@@ -1211,6 +1245,7 @@ impl AssetManager {
                     match result {
                         Ok(outcome) => {
                             let new_place_id = outcome.place_id;
+                            let patch_succeeded = outcome.patch_warning.is_none();
                             self.create_place_modal = None;
                             if let Some(warn) = outcome.patch_warning {
                                 self.log.push((
@@ -1241,8 +1276,14 @@ impl AssetManager {
                                 } else {
                                     self.places.places.push(entry.clone());
                                 }
+                                let now = Instant::now();
                                 self.places.pending_created.retain(|(e, _)| e.id != new_place_id);
-                                self.places.pending_created.push((entry, Instant::now()));
+                                self.places.pending_created.push((entry, now));
+                                if patch_succeeded {
+                                    self.places
+                                        .pending_edits
+                                        .insert(new_place_id, (name.clone(), description.clone(), now));
+                                }
                             }
                             self.ensure_places(universe_id, true);
                         }
@@ -1293,10 +1334,15 @@ impl AssetManager {
                                     pending_entry.description = description.clone();
                                 }
                             }
+                            let target_universe = if universe_id > 0 { universe_id } else { self.places.universe_id };
+                            self.actions.push(Action::PlaceRenamed {
+                                universe_id: target_universe,
+                                place_id,
+                                name: name.clone(),
+                            });
                             self.places
                                 .pending_edits
                                 .insert(place_id, (name, description, Instant::now()));
-                            let target_universe = if universe_id > 0 { universe_id } else { self.places.universe_id };
                             if target_universe > 0 {
                                 self.ensure_places(target_universe, true);
                             }
@@ -1991,5 +2037,70 @@ mod tests {
         assert!(modal.submitting);
         assert!(modal.error.is_none());
         assert!(am.create_place_inflight);
+    }
+
+    #[test]
+    fn places_created_preserves_chosen_name_when_replica_returns_stale_default() {
+        let mut am = AssetManager::default();
+        am.places.universe_id = 42;
+        am.places.root_place_id = Some(100);
+        am.places.generation = 1;
+        am.places.places.push(AssetEntry::from_place(
+            &CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+            true,
+        ));
+        am.create_place_inflight = true;
+
+        am.pool
+            .tx
+            .send(Msg::PlaceCreated {
+                universe_id: 42,
+                name: "Boss Arena".into(),
+                description: "Final room".into(),
+                result: Ok(CreatePlaceOutcome { place_id: 205, patch_warning: None }),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(am.places.pending_edits.contains_key(&205));
+
+        // Immediately after creation, Roblox's lagging read replica returns the new place ID
+        // with a stale default name ("goy_dev's Place: 12022"). pending_edits must preserve "Boss Arena".
+        let gen = am.places.generation;
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+                    CloudPlace {
+                        id: 205,
+                        universe_id: 42,
+                        name: "goy_dev's Place: 12022".into(),
+                        description: "".into(),
+                    },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        let created = am.places.places.iter().find(|p| p.id == 205).unwrap();
+        assert_eq!(created.name, "Boss Arena");
+        assert_eq!(created.description, "Final room");
+        assert!(am.places.pending_edits.contains_key(&205));
+
+        // Once the replica catches up with the real name/description, pending_edits clears.
+        am.pool
+            .tx
+            .send(Msg::Places {
+                universe_id: 42,
+                generation: gen,
+                result: Ok(vec![
+                    CloudPlace { id: 100, universe_id: 42, name: "Start".into(), description: "".into() },
+                    CloudPlace { id: 205, universe_id: 42, name: "Boss Arena".into(), description: "Final room".into() },
+                ]),
+            })
+            .unwrap();
+        assert!(am.poll());
+        assert!(!am.places.pending_edits.contains_key(&205));
     }
 }

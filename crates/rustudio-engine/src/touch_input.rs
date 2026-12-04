@@ -57,6 +57,22 @@ use egui::{Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Tou
 pub const HOLD: Duration = Duration::from_millis(mech::TOUCH_HOLD_MS);
 /// Moved this far (points) before [`HOLD`]: a scroll (or a look).
 pub const SLOP: f32 = mech::TOUCH_SLOP_POINTS;
+/// Finger jitter tolerance (points) for UI chrome buttons before a tap turns into a scroll.
+/// Matches `max_click_dist = 12.0` configured for Android in `src/android/mod.rs`.
+pub const UI_TAP_SLOP: f32 = 12.0;
+/// Extra jitter tolerance (points) while a dropdown / popup menu is open so tapping
+/// menu items never accidentally degrades into a scroll or dismisses the menu.
+pub const POPUP_TAP_SLOP: f32 = 16.0;
+/// Expire orphaned UI/viewport touches that receive no events for this long (e.g. missed
+/// Android `ACTION_UP`/`ACTION_CANCEL` after edge gestures or system bar swipes).
+pub const STALE_TOUCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// If a new UI tap arrives while another finger holds `self.pointer` with no activity
+/// for this long, treat the old pointer as orphaned and hand off immediately.
+pub const STALE_POINTER_ON_NEW_START: Duration = Duration::from_millis(1500);
+/// Expire orphaned `foreign` touches after switching from Start Page to Editor.
+const STALE_FOREIGN_TIMEOUT: Duration = Duration::from_secs(2);
+/// On `TouchPhase::Cancel`, prune any other UI/viewport touches idle longer than this.
+const CANCEL_ORPHAN_AGE: Duration = Duration::from_millis(500);
 /// Still for this long on the chrome: a right click (a context menu).
 pub const LONG_PRESS: Duration = Duration::from_millis(mech::TOUCH_LONG_PRESS_MS);
 /// A fling slower than this (points / s) stops.
@@ -290,6 +306,12 @@ pub struct Touch {
     /// Set once 2+ viewport fingers are down; suppresses starting a new 1-finger
     /// pointer (e.g. PluginMouse Button1Down) until all viewport fingers lift back to 0.
     viewport_multi_lock: bool,
+    /// Last activity timestamp per active `TouchId`, used to prune orphaned touches
+    /// whose `End`/`Cancel` was lost by Android gesture navigation or popup dismissal.
+    last_seen: BTreeMap<TouchId, Instant>,
+    /// Last activity timestamp per `foreign` `TouchId` so a missed lift during
+    /// Start-Page -> Editor transition never permanently disables `Touch::filter`.
+    foreign_last_seen: BTreeMap<TouchId, Instant>,
 }
 
 fn key_event(key: Key, pressed: bool) -> Event {
@@ -340,35 +362,61 @@ impl Touch {
     /// the editor's frame counter, to tell fresh zones from stale ones.
     pub fn filter(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, frame_no: u64) {
         let now = Instant::now();
-        // The pointer of a finger lifted (or cancelled into Multi) last frame
-        // leaves now, ahead of this frame's events.
-        if std::mem::take(&mut self.gone)
-            && self.pointer.as_ref().is_none_or(|p| p.mode == Mode::Multi)
-        {
-            raw.events.insert(0, Event::PointerGone);
+        // Prune orphaned foreign touches when the layer is enabled so a missed lift
+        // during Start Page -> Editor transition never permanently bypasses `filter`.
+        if !self.off && !self.foreign.is_empty() {
+            self.foreign.retain(|id| {
+                self.foreign_last_seen
+                    .get(id)
+                    .is_some_and(|t| now.saturating_duration_since(*t) < STALE_FOREIGN_TIMEOUT)
+            });
+            self.foreign_last_seen.retain(|id, _| self.foreign.contains(id));
         }
         // Switched off, or fingers from then still down: egui gets the
         // events as winit made them (its own touch rules: drag-to-scroll,
         // long press menus), until every such finger has lifted.
         if self.off || !self.foreign.is_empty() {
+            if std::mem::take(&mut self.gone)
+                && self.pointer.as_ref().is_none_or(|p| p.mode == Mode::Multi)
+            {
+                raw.events.insert(0, Event::PointerGone);
+            }
             for ev in &raw.events {
                 match ev {
                     Event::Touch { id, phase: TouchPhase::Start, .. } => {
                         self.last_touch = Some(now);
                         self.foreign.insert(*id);
+                        self.foreign_last_seen.insert(*id, now);
+                    }
+                    Event::Touch { id, phase: TouchPhase::Move, .. } => {
+                        self.last_touch = Some(now);
+                        if self.foreign.contains(id) {
+                            self.foreign_last_seen.insert(*id, now);
+                        }
                     }
                     Event::Touch { id, phase: TouchPhase::End | TouchPhase::Cancel, .. } => {
                         self.last_touch = Some(now);
                         self.foreign.remove(id);
+                        self.foreign_last_seen.remove(id);
                     }
-                    Event::Touch { .. } => self.last_touch = Some(now),
-                    Event::WindowFocused(false) => self.foreign.clear(),
+                    Event::WindowFocused(false) => {
+                        self.foreign.clear();
+                        self.foreign_last_seen.clear();
+                    }
                     _ => {}
                 }
             }
             return;
         }
         let mut out: Vec<Event> = Vec::with_capacity(raw.events.len() + 8);
+        // The pointer of a finger lifted (or cancelled into Multi) last frame
+        // leaves now, ahead of this frame's events. Push directly into `out` so
+        // `synthetic = !self.active.is_empty()` cannot swallow it.
+        if std::mem::take(&mut self.gone)
+            && self.pointer.as_ref().is_none_or(|p| p.mode == Mode::Multi)
+        {
+            out.push(Event::PointerGone);
+        }
         // Pointer events in a batch with touch events (or while a finger is
         // down) are egui-winit's stand-ins for the finger: ours replace them.
         let mut synthetic = !self.active.is_empty();
@@ -379,6 +427,9 @@ impl Touch {
                     // pauses: everything lets go.
                     self.let_go(&mut out);
                     self.active.clear();
+                    self.last_seen.clear();
+                    self.foreign.clear();
+                    self.foreign_last_seen.clear();
                     out.push(ev);
                 }
                 Event::Touch { id, phase, pos, .. } => {
@@ -491,6 +542,7 @@ impl Touch {
                     }
                 }
                 self.active.insert(id);
+                self.last_seen.insert(id, now);
                 if self.fling.take().is_some() {
                     out.push(wheel(Vec2::ZERO, TouchPhase::End));
                     out.push(Event::PointerGone);
@@ -509,18 +561,14 @@ impl Touch {
                     && !self.zones.playing
                     && (self.zones.joystick.is_some_and(|r| r.contains(pos))
                         || self.zones.joystick_touch == Some(id));
-                let on_editor_ui_overlay = fresh
-                    && !self.zones.playing
-                    && self.zones.ui.iter().any(|r| r.contains(pos))
-                    && !self.zones.direct_drag.iter().any(|r| r.contains(pos));
-                if (on_joystick || on_editor_ui_overlay)
+                if on_joystick
                     && !Self::modal_active(ctx)
                     && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
                 {
-                    // Finger landed on the Edit-mode virtual joystick (drawn above ScreenGui)
-                    // or another editor overlay control: keep raw Event::Touch for that control
-                    // and never convert it into a viewport Mode::Look camera drag, 2D ScreenGui
-                    // direct_drag, or PluginMouse click.
+                    // Finger landed on the Edit-mode virtual joystick (drawn above ScreenGui):
+                    // keep raw Event::Touch strictly for the joystick and never capture
+                    // arbitrary `self.zones.ui` rects here (those are already excluded from
+                    // `on_view` so normal `TouchOwner::Ui` synthesizes PointerButton clicks).
                     self.owners.insert(id, TouchOwner::EditorJoystick);
                     self.ui_fingers.insert(id);
                     return false;
@@ -558,7 +606,31 @@ impl Touch {
                             self.gone = true;
                         }
                     }
-                } else if self.pointer.is_none() {
+                } else {
+                    // If a new UI touch arrives while `self.pointer` is held by a different
+                    // finger that already finished a long-press (`Mode::Done`) or has gone
+                    // silent (missed `End`/`Cancel`), cleanly release the stale pointer so
+                    // buttons and dropdown menus always respond on the first tap.
+                    if !in_view {
+                        let reclaim_id = self.pointer.as_ref().and_then(|p| {
+                            if p.id == id {
+                                return None;
+                            }
+                            let stale = self
+                                .last_seen
+                                .get(&p.id)
+                                .is_none_or(|t| now.saturating_duration_since(*t) >= STALE_POINTER_ON_NEW_START);
+                            if p.mode == Mode::Done || stale {
+                                Some((p.id, stale))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((old_id, stale)) = reclaim_id {
+                            self.release_pointer_and_optionally_orphan(old_id, stale, out);
+                        }
+                    }
+                    if self.pointer.is_none() {
                     // (a lift in this same frame owes no PointerGone: the
                     // pointer is this finger now)
                     self.gone = false;
@@ -595,9 +667,13 @@ impl Touch {
                         self.viewport_multi_lock = true;
                     }
                 }
+                }
                 return owner == TouchOwner::Ui;
             }
             TouchPhase::Move => {
+                if self.active.contains(&id) {
+                    self.last_seen.insert(id, now);
+                }
                 let owner = self.owners.get(&id).copied();
                 if self.ui_fingers.contains(&id) || self.zones.joystick_touch == Some(id) {
                     return false;
@@ -630,18 +706,28 @@ impl Touch {
                 }
                 match p.mode {
                     Mode::Pending => {
-                        if (pos - p.start).length() > SLOP {
+                        let slop = if p.in_view {
+                            SLOP
+                        } else if egui::Popup::is_any_open(ctx) {
+                            POPUP_TAP_SLOP
+                        } else {
+                            UI_TAP_SLOP
+                        };
+                        if (pos - p.start).length() > slop {
                             if p.in_view && (self.zones.handle_hover || self.zones.plugin_exclusive_mouse) {
                                 // Finger landed on a 3D transform gizmo, Roblox plugin
                                 // ArcHandles / Handles ring, or an active exclusive-mouse
                                 // plugin: drag with Primary instead of orbiting the camera!
+                                // Emit only p.start on the press frame (no trailing
+                                // PointerMoved(pos)) so step_adorns() and PluginMouse
+                                // hit-test the exact touchdown point.
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Primary, true));
-                                out.push(Event::PointerMoved(pos));
                                 p.mode = Mode::Press;
-                            } else if p.in_view && frame_no == p.start_frame {
-                                // Defer Pending -> Look by 1 frame so the viewport has a frame
-                                // to hover-test 3D gizmo handles at p.start before orbiting.
+                            } else if p.in_view && frame_no <= p.start_frame.saturating_add(1) {
+                                // Defer Pending -> Look across 1 full viewport pass so
+                                // newly hovered 3D gizmo handles and adornments can
+                                // hit-test p.start before falling back to Mode::Look.
                             } else if p.in_view {
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Secondary, true));
@@ -686,7 +772,11 @@ impl Touch {
             }
             TouchPhase::End | TouchPhase::Cancel => {
                 self.active.remove(&id);
+                self.last_seen.remove(&id);
                 let owner = self.owners.remove(&id);
+                if phase == TouchPhase::Cancel {
+                    self.prune_stale_touches(now, CANCEL_ORPHAN_AGE, out);
+                }
                 if self.active_viewport_touches() == 0 {
                     self.viewport_multi_lock = false;
                 }
@@ -764,6 +854,7 @@ impl Touch {
     /// Timers: the hold that turns a pending finger into a press, the
     /// handle check, the fling.
     fn tick(&mut self, ctx: &egui::Context, now: Instant, frame_no: u64, out: &mut Vec<Event>) {
+        self.prune_stale_touches(now, STALE_TOUCH_TIMEOUT, out);
         // Play ended or switched to native game touch under a held stick or
         // jump: their keys come up immediately so Space/WASD never stick.
         if (self.stick.is_some() || self.jump.is_some())
@@ -857,8 +948,12 @@ impl Touch {
         }
         let mut out: Vec<Event> = Vec::new();
         self.let_go(&mut out);
+        let now = Instant::now();
         let down = std::mem::take(&mut self.active);
-        self.foreign.extend(down);
+        for id in down {
+            self.foreign.insert(id);
+            self.foreign_last_seen.insert(id, now);
+        }
         if !out.is_empty() {
             out.append(&mut raw.events);
             raw.events = out;
@@ -872,9 +967,75 @@ impl Touch {
 
     /// Ends whatever is in progress the way a lift would, without a tap:
     /// the held keys, a press or look's button, a scroll or fling's wheel.
+    fn release_pointer_and_optionally_orphan(
+        &mut self,
+        old_id: TouchId,
+        remove_orphan: bool,
+        out: &mut Vec<Event>,
+    ) {
+        if let Some(p) = self.pointer.take() {
+            match p.mode {
+                Mode::Pending | Mode::Multi | Mode::Done => {}
+                Mode::Scroll => out.push(wheel(Vec2::ZERO, TouchPhase::End)),
+                Mode::Look => {
+                    out.push(Event::PointerMoved(p.pos));
+                    out.push(button(p.pos, PointerButton::Secondary, false));
+                }
+                Mode::Press => out.push(button(p.pos, PointerButton::Primary, false)),
+            }
+        }
+        if remove_orphan {
+            self.active.remove(&old_id);
+            self.owners.remove(&old_id);
+            self.last_seen.remove(&old_id);
+            if self.active_viewport_touches() == 0 {
+                self.viewport_multi_lock = false;
+            }
+        }
+    }
+
+    /// Prunes orphaned `Ui` / `Viewport` touches that have had no events for at least
+    /// `max_age` (never expires Playtest `Game`/`PlayStick`/`PlayJump`/`EditorJoystick`
+    /// controls that may legitimately be held still).
+    fn prune_stale_touches(&mut self, now: Instant, max_age: Duration, out: &mut Vec<Event>) {
+        let stale_ids: Vec<TouchId> = self
+            .active
+            .iter()
+            .copied()
+            .filter(|id| {
+                let is_ui_or_viewport = matches!(
+                    self.owners.get(id),
+                    None | Some(TouchOwner::Ui | TouchOwner::Viewport)
+                );
+                if !is_ui_or_viewport {
+                    return false;
+                }
+                self.last_seen
+                    .get(id)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= max_age)
+            })
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        for id in stale_ids {
+            self.active.remove(&id);
+            self.owners.remove(&id);
+            self.last_seen.remove(&id);
+            if self.pointer.as_ref().is_some_and(|p| p.id == id) {
+                self.release_pointer_and_optionally_orphan(id, false, out);
+                out.push(Event::PointerGone);
+            }
+        }
+        if self.active_viewport_touches() == 0 {
+            self.viewport_multi_lock = false;
+        }
+    }
+
     fn let_go(&mut self, out: &mut Vec<Event>) {
         self.ui_fingers.clear();
         self.owners.clear();
+        self.last_seen.clear();
         self.viewport_multi_lock = false;
         self.release_all(out);
         self.cancel_game_fingers();
@@ -1346,7 +1507,18 @@ mod tests {
         let mut t = Touch::default();
         t.zones = Zones { viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 500.0)), frame: 1, ..Default::default() };
         run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, Pos2::new(100.0, 100.0))]);
-        let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, Pos2::new(140.0, 100.0))]);
+        // Frame start_frame + 1 (frame 2) still defers Pending -> Look so the viewport
+        // has 1 full pass to hover-test 3D gizmos/adornments at p.start.
+        t.zones.frame = 2;
+        let mut raw_defer = egui::RawInput { events: vec![touch(1, TouchPhase::Move, Pos2::new(125.0, 100.0))], ..Default::default() };
+        t.filter(&ctx, &mut raw_defer, 2);
+        assert_eq!(t.mode(), Some(Mode::Pending), "{:?}", raw_defer.events);
+        assert!(buttons(&raw_defer.events).is_empty(), "{:?}", raw_defer.events);
+        // Frame start_frame + 2 (frame 3) completes deferral and enters Mode::Look.
+        t.zones.frame = 3;
+        let mut raw = egui::RawInput { events: vec![touch(1, TouchPhase::Move, Pos2::new(140.0, 100.0))], ..Default::default() };
+        t.filter(&ctx, &mut raw, 3);
+        let out = raw.events;
         assert!(out.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })), "{out:?}");
         let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::End, Pos2::new(140.0, 100.0))]);
         assert!(out.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. })), "{out:?}");
@@ -1655,5 +1827,170 @@ mod tests {
         assert_eq!(buttons(&out_fresh), vec![(PointerButton::Primary, true)], "{out_fresh:?}");
         let out_fresh_end = run(&mut t, &ctx, vec![touch(4, TouchPhase::End, Pos2::new(440.0, 250.0))]);
         assert_eq!(buttons(&out_fresh_end), vec![(PointerButton::Primary, false)], "{out_fresh_end:?}");
+    }
+
+    #[test]
+    fn stale_orphaned_pointer_does_not_block_subsequent_button_taps() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        // Touch 1 lands on UI chrome and its End event is lost (orphaned).
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, Pos2::new(50.0, 20.0))]);
+        assert!(t.any());
+        // Age touch 1 past STALE_POINTER_ON_NEW_START.
+        t.last_seen.insert(TouchId(1), Instant::now() - STALE_POINTER_ON_NEW_START - Duration::from_millis(50));
+
+        // Touch 2 taps a button on UI chrome -> must reclaim pointer and emit Primary click.
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Start, Pos2::new(180.0, 24.0))]);
+        let out = run(&mut t, &ctx, vec![touch(2, TouchPhase::End, Pos2::new(183.0, 26.0))]);
+        assert_eq!(buttons(&out), vec![(PointerButton::Primary, true), (PointerButton::Primary, false)], "{out:?}");
+        assert!(!t.any(), "orphaned touch 1 must have been pruned");
+    }
+
+    #[test]
+    fn touch_cancel_and_timeout_prune_orphaned_touches() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        // Touch 1 leaks on UI chrome.
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, Pos2::new(40.0, 20.0))]);
+        t.last_seen.insert(TouchId(1), Instant::now() - CANCEL_ORPHAN_AGE - Duration::from_millis(50));
+        // Touch 2 starts and is cancelled by Android gesture nav -> prunes both 2 and orphaned 1.
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Start, Pos2::new(80.0, 20.0))]);
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Cancel, Pos2::new(80.0, 20.0))]);
+        assert!(!t.any());
+        assert!(t.pointer.is_none());
+
+        // Touch 3 leaks and sits idle past STALE_TOUCH_TIMEOUT -> pruned on tick().
+        run(&mut t, &ctx, vec![touch(3, TouchPhase::Start, Pos2::new(60.0, 20.0))]);
+        t.last_seen.insert(TouchId(3), Instant::now() - STALE_TOUCH_TIMEOUT - Duration::from_millis(50));
+        let out = run(&mut t, &ctx, vec![]);
+        assert!(out.iter().any(|e| matches!(e, Event::PointerGone)), "{out:?}");
+        assert!(!t.any());
+        assert!(t.pointer.is_none());
+    }
+
+    #[test]
+    fn ui_button_tap_tolerates_android_finger_jitter_up_to_12pt() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        let start = Pos2::new(120.0, 30.0);
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, start)]);
+        // 10.5 pt finger roll (previously > 8.0 SLOP turned this into Mode::Scroll and killed the click!).
+        let moved = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, start + Vec2::new(10.5, 0.0))]);
+        assert!(!moved.iter().any(|e| matches!(e, Event::MouseWheel { .. })), "{moved:?}");
+        assert_eq!(t.mode(), Some(Mode::Pending));
+        let ended = run(&mut t, &ctx, vec![touch(1, TouchPhase::End, start + Vec2::new(10.5, 0.0))]);
+        assert_eq!(buttons(&ended), vec![(PointerButton::Primary, true), (PointerButton::Primary, false)], "{ended:?}");
+    }
+
+    #[test]
+    fn stale_foreign_touch_expires_after_enabling_touch_layer() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        let mut raw = egui::RawInput::default();
+        t.set_enabled(false, &mut raw);
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, Pos2::new(10.0, 10.0))]);
+        t.set_enabled(true, &mut raw);
+        // Simulate missed End on Start Page finger by aging foreign_last_seen.
+        t.foreign_last_seen.insert(TouchId(1), Instant::now() - STALE_FOREIGN_TIMEOUT - Duration::from_millis(50));
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Start, Pos2::new(100.0, 20.0))]);
+        let out = run(&mut t, &ctx, vec![touch(2, TouchPhase::End, Pos2::new(100.0, 20.0))]);
+        assert_eq!(buttons(&out), vec![(PointerButton::Primary, true), (PointerButton::Primary, false)], "{out:?}");
+        assert!(t.foreign.is_empty());
+    }
+
+    #[test]
+    fn zones_ui_order_background_tap_synthesizes_primary_not_joystick() {
+        let ctx = egui::Context::default();
+        let panel_rect = Rect::from_min_max(Pos2::new(260.0, 320.0), Pos2::new(760.0, 480.0));
+        let tap_pos = Pos2::new(400.0, 400.0);
+        // Paint an egui Area at Order::Background so ctx.layer_id_at(tap_pos)
+        // explicitly resolves to Order::Background (matching plugin/animator panels).
+        let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Area::new(egui::Id::new("bg_panel_test"))
+                .order(egui::Order::Background)
+                .fixed_pos(panel_rect.min)
+                .show(ui.ctx(), |ui| {
+                    ui.allocate_exact_size(panel_rect.size(), egui::Sense::click());
+                });
+        });
+        full_output.textures_delta.clear();
+        assert_eq!(
+            ctx.layer_id_at(tap_pos).map(|l| l.order),
+            Some(egui::Order::Background),
+            "expected Order::Background layer at tap_pos"
+        );
+
+        let mut t = Touch::default();
+        t.zones = Zones {
+            viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0)),
+            playing: false,
+            ui: vec![panel_rect],
+            joystick: Some(Rect::from_min_max(Pos2::new(28.0, 360.0), Pos2::new(140.0, 472.0))),
+            frame: 1,
+            ..Default::default()
+        };
+        let out_start = run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, tap_pos)]);
+        assert_eq!(
+            t.owner(TouchId(1)),
+            Some(TouchOwner::Ui),
+            "zones.ui tap on Order::Background must be TouchOwner::Ui, never EditorJoystick"
+        );
+        assert!(!out_start.iter().any(|e| matches!(e, Event::Touch { .. })), "{out_start:?}");
+        let out_end = run(&mut t, &ctx, vec![touch(1, TouchPhase::End, tap_pos)]);
+        assert_eq!(
+            buttons(&out_end),
+            vec![(PointerButton::Primary, true), (PointerButton::Primary, false)],
+            "{out_end:?}"
+        );
+    }
+
+    #[test]
+    fn pending_to_press_emits_press_at_start_without_same_frame_move_to_pos() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.zones = Zones {
+            viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0)),
+            playing: false,
+            handle_hover: false,
+            frame: 1,
+            ..Default::default()
+        };
+        let start = Pos2::new(200.0, 200.0);
+        let moved = Pos2::new(240.0, 200.0);
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, start)]);
+        assert_eq!(t.mode(), Some(Mode::Pending));
+
+        // Viewport hover-tests p.start and reports handle_hover = true before Move arrives.
+        t.zones.handle_hover = true;
+        let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, moved)]);
+        assert_eq!(t.mode(), Some(Mode::Press));
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if *pos == start
+            )),
+            "expected Primary press at p.start: {out:?}"
+        );
+        assert!(
+            out.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == start)),
+            "expected PointerMoved(p.start) on press frame: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == moved)),
+            "must not append PointerMoved(pos) on the Pending -> Press frame: {out:?}"
+        );
+
+        // Next move frame drags normally to the live finger position.
+        let next_pos = Pos2::new(260.0, 200.0);
+        let out_next = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, next_pos)]);
+        assert!(
+            out_next.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == next_pos)),
+            "expected subsequent drag move: {out_next:?}"
+        );
     }
 }

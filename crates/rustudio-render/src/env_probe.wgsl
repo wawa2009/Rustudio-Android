@@ -25,7 +25,7 @@ fn vs_probe(@builtin(vertex_index) i: u32) -> ProbeOut {
     let x = f32(i32(i & 1u) * 4 - 1);
     let y = f32(i32(i >> 1u) * 4 - 1);
     var o: ProbeOut;
-    o.pos = vec4<f32>(x, y, 0.0, 1.0);
+    o.pos = vec4<f32>(x, y, 0.5, 1.0);
     o.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
     return o;
 }

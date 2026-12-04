@@ -26,7 +26,6 @@ use egui::{
     Align2, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, Stroke,
     StrokeKind, UiBuilder, Vec2,
 };
-use rustudio_engine::theme;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Tab;
@@ -44,7 +43,7 @@ pub const COLLAPSED_MIN_WIDTH: f32 = 150.0;
 /// Maximum width of a collapsed title strip.
 pub const COLLAPSED_MAX_WIDTH: f32 = 240.0;
 /// Default minimum expanded window dimensions (`[width, height]`).
-pub const DEFAULT_MIN_SIZE: [f32; 2] = [220.0, 140.0];
+pub const DEFAULT_MIN_SIZE: [f32; 2] = [176.0, 116.0];
 /// Touch-friendly bottom-right corner resize hit target size.
 pub const RESIZE_CORNER_HIT: f32 = 36.0;
 /// Edge resize strip thickness in touch mode.
@@ -55,6 +54,34 @@ pub const RESIZE_EDGE_HIT_DESKTOP: f32 = 8.0;
 const WINDOW_CORNER_RADIUS: u8 = 6;
 const PLACEMENT_MARGIN: f32 = 10.0;
 const PLACEMENT_GAP: f32 = 8.0;
+/// Fast ease-out cubic animation duration (155ms) for window appear and collapse/expand.
+const WINDOW_ANIM_SECS: f32 = 0.155;
+/// Fast ease-out cubic animation duration (145ms) for focus border/chrome transitions.
+const FOCUS_ANIM_SECS: f32 = 0.145;
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+#[inline]
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let lerp = |u: u8, v: u8| -> u8 { (u as f32 + (v as f32 - u as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
 
 fn default_min_size() -> [f32; 2] {
     DEFAULT_MIN_SIZE
@@ -87,6 +114,14 @@ pub fn collapsed_width(expanded_width: f32) -> f32 {
 pub fn window_id_for_tab(tab: &Tab) -> String {
     match tab {
         Tab::Script(r) => format!("script:{r:?}"),
+        Tab::Plugin(n) => {
+            let k = tab.key();
+            if k == "plugin:" || k.is_empty() {
+                format!("plugin:{n}")
+            } else {
+                k.to_string()
+            }
+        }
         other => other.key().to_string(),
     }
 }
@@ -131,13 +166,21 @@ pub struct FloatingWindowState {
     pub min_size: [f32; 2],
     /// Whether the window is currently collapsed to a compact title strip.
     pub collapsed: bool,
-    /// Whether the window is minimized to the bottom minimized bar.
+    /// Whether the window is minimized to its side-edge collapse rail.
     pub minimized: bool,
+    /// Remembered edge rail side (`Left`, `Right`, or `Bottom`) when minimized.
+    pub rail_side: Option<crate::panels::RailSide>,
     /// Monotonically increasing focus order (higher renders on top).
     pub z_order: u64,
 }
 
 impl FloatingWindowState {
+    /// Returns which edge rail (`Left`, `Right`, or `Bottom`) this window belongs to when minimized.
+    pub fn effective_rail_side(&self) -> crate::panels::RailSide {
+        self.rail_side
+            .unwrap_or_else(|| crate::panels::default_rail_side(self.tab.key()))
+    }
+
     /// Current visible dimensions, accounting for `collapsed` state.
     pub fn visible_size(&self, title_h: f32) -> Vec2 {
         if self.collapsed {
@@ -289,6 +332,8 @@ pub struct SavedFloatingWindow {
     #[serde(default)]
     pub minimized: bool,
     #[serde(default)]
+    pub rail_side: Option<crate::panels::RailSide>,
+    #[serde(default)]
     pub z_order: u64,
 }
 
@@ -317,9 +362,10 @@ pub struct TitleBarLayout {
 impl TitleBarLayout {
     /// Computes deterministic touch- or desktop-sized title-bar hit rectangles.
     pub fn compute(title_rect: Rect, touch_mode: bool) -> Self {
-        let close_w = if touch_mode { 32.0 } else { 26.0 };
-        let dock_w = if touch_mode { 46.0 } else { 40.0 };
-        let min_w = if touch_mode { 32.0 } else { 26.0 };
+        let narrow = title_rect.width() < 200.0;
+        let close_w = if touch_mode { if narrow { 26.0 } else { 32.0 } } else { if narrow { 22.0 } else { 26.0 } };
+        let dock_w = if touch_mode { if narrow { 38.0 } else { 46.0 } } else { if narrow { 34.0 } else { 40.0 } };
+        let min_w = if touch_mode { if narrow { 26.0 } else { 32.0 } } else { if narrow { 22.0 } else { 26.0 } };
         let pad_x = 4.0;
         let pad_y = 3.0;
         let gap = 3.0;
@@ -560,6 +606,10 @@ pub struct MobileWindowManager {
     /// Preserves each window's preferred expanded height across transient
     /// viewport shrinks (e.g. Android soft keyboard open/close).
     preferred_height: HashMap<String, f32>,
+    /// Window IDs that just opened or restored and should play their 155ms entrance animation.
+    newly_opened: Vec<String>,
+    /// Reusable z-order sorting buffer to avoid per-frame `Vec` allocations in `show()`.
+    order_buf: Vec<usize>,
 }
 
 impl Default for MobileWindowManager {
@@ -578,6 +628,8 @@ impl MobileWindowManager {
             touch_mode: cfg!(target_os = "android"),
             title_press: HashMap::new(),
             preferred_height: HashMap::new(),
+            newly_opened: Vec::new(),
+            order_buf: Vec::new(),
         }
     }
 
@@ -634,8 +686,14 @@ impl MobileWindowManager {
 
     /// Returns `true` if a floating window hosting `tab` is open.
     pub fn contains_tab(&self, tab: &Tab) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        if self.windows.iter().any(|w| w.tab == *tab) {
+            return true;
+        }
         let id = window_id_for_tab(tab);
-        self.windows.iter().any(|w| w.id == id || w.tab == *tab)
+        self.windows.iter().any(|w| w.id == id)
     }
 
     /// Returns the `id` of the topmost (highest `z_order`) floating window.
@@ -660,6 +718,20 @@ impl MobileWindowManager {
 
     /// Opens `tab` as a floating window, or focuses (and expands) it if already open.
     pub fn open_or_focus(&mut self, tab: Tab, title: String, bounds: Rect) {
+        self.open_or_focus_with_size(tab, title, bounds, None, None);
+    }
+
+    /// Opens `tab` as a floating window with an optional requested initial size
+    /// and position (used by plugin `DockWidgetPluginGui` float widgets and
+    /// Plugin Mode overlays), or focuses and expands it if already open.
+    pub fn open_or_focus_with_size(
+        &mut self,
+        tab: Tab,
+        title: String,
+        bounds: Rect,
+        initial_size: Option<Vec2>,
+        initial_pos: Option<Pos2>,
+    ) {
         let id = window_id_for_tab(&tab);
         let title_h = self.current_title_bar_height();
 
@@ -674,7 +746,21 @@ impl MobileWindowManager {
             return;
         }
 
-        let (pos, size) = default_placement_for(tab.key(), bounds, &self.windows);
+        let (default_pos, default_size) = default_placement_for(tab.key(), bounds, &self.windows);
+        let size = match initial_size {
+            Some(sz) if sz.x.is_finite() && sz.y.is_finite() && sz.x > 0.0 && sz.y > 0.0 => {
+                Vec2::new(sz.x.max(120.0), sz.y.max(title_h + 40.0))
+            }
+            _ => default_size,
+        };
+        let pos = match initial_pos {
+            Some(p) if p.is_finite() => p,
+            _ => default_pos,
+        };
+        let min_size = [
+            DEFAULT_MIN_SIZE[0].min(size.x).max(120.0),
+            DEFAULT_MIN_SIZE[1].min(size.y).max(title_h + 40.0),
+        ];
         let z = self.alloc_z();
         let mut win = FloatingWindowState {
             id,
@@ -682,14 +768,46 @@ impl MobileWindowManager {
             title,
             pos: [pos.x, pos.y],
             size: [size.x, size.y],
-            min_size: DEFAULT_MIN_SIZE,
+            min_size,
             collapsed: false,
             minimized: false,
+            rail_side: Some(crate::panels::default_rail_side(tab.key())),
             z_order: z,
         };
         win.clamp_to_bounds(bounds, title_h);
         self.preferred_height.insert(win.id.clone(), win.size[1]);
+        if !self.newly_opened.iter().any(|x| x == &win.id) {
+            self.newly_opened.push(win.id.clone());
+        }
         self.windows.push(win);
+    }
+
+    /// Updates the displayed title of an open floating window hosting `tab`
+    /// (for live `DockWidgetPluginGui.Title` updates).
+    pub fn set_title(&mut self, tab: &Tab, title: String) {
+        if title.is_empty() {
+            return;
+        }
+        let id = window_id_for_tab(tab);
+        if let Some(w) = self.windows.iter_mut().find(|w| w.tab == *tab || w.id == id) {
+            if w.title != title {
+                w.title = title;
+            }
+        }
+    }
+
+    /// Updates the expanded size of a floating window hosting `tab` and clamps it to `bounds`.
+    pub fn set_size(&mut self, tab: &Tab, size: Vec2, bounds: Rect) {
+        if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+            return;
+        }
+        let id = window_id_for_tab(tab);
+        let title_h = self.current_title_bar_height();
+        if let Some(w) = self.windows.iter_mut().find(|w| w.tab == *tab || w.id == id) {
+            w.size = [size.x, size.y];
+            w.clamp_to_bounds(bounds, title_h);
+            self.preferred_height.insert(w.id.clone(), w.size[1]);
+        }
     }
 
     /// Closes the floating window matching `key` (`id` or `tab.key()`), returning
@@ -699,6 +817,7 @@ impl MobileWindowManager {
         let removed = self.windows.remove(idx);
         self.title_press.remove(&removed.id);
         self.preferred_height.remove(&removed.id);
+        self.newly_opened.retain(|x| x != &removed.id);
         Some(removed.tab)
     }
 
@@ -711,10 +830,15 @@ impl MobileWindowManager {
         }
     }
 
-    /// Clamps every floating window so it stays inside `bounds`.
+    /// Clamps every visible (non-minimized) floating window so it stays inside `bounds`.
+    /// Minimized windows are skipped so transient collapse rails or soft keyboards
+    /// never shift their saved `(pos, size)` before they are restored.
     pub fn clamp_all(&mut self, bounds: Rect) {
         let title_h = self.current_title_bar_height();
         for w in &mut self.windows {
+            if w.minimized {
+                continue;
+            }
             if let Some(&pref_h) = self.preferred_height.get(&w.id) {
                 if bounds.height() > w.size[1] && w.size[1] < pref_h {
                     w.size[1] = pref_h.min(bounds.height());
@@ -732,24 +856,67 @@ impl MobileWindowManager {
     /// Touch input handlers and the 3D viewport can query this to avoid passing
     /// touch drags or taps through floating windows.
     pub fn hit_rects(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        self.fill_hit_rects(&mut out);
+        out
+    }
+
+    /// Writes the screen rectangles occupied by visible floating windows in
+    /// ascending `z_order` into `out`, reusing its capacity.
+    pub fn fill_hit_rects(&self, out: &mut Vec<Rect>) {
+        self.fill_hit_rects_filtered(out, |_| true);
+    }
+
+    /// Writes the screen rectangles occupied by visible floating windows matching
+    /// `filter` in ascending `z_order` into `out`, reusing its capacity.
+    pub fn fill_hit_rects_filtered(
+        &self,
+        out: &mut Vec<Rect>,
+        filter: impl Fn(&FloatingWindowState) -> bool,
+    ) {
+        out.clear();
+        if self.windows.is_empty() {
+            return;
+        }
         let title_h = self.current_title_bar_height();
         let mut order: Vec<usize> = (0..self.windows.len())
-            .filter(|&i| !self.windows[i].minimized)
+            .filter(|&i| !self.windows[i].minimized && filter(&self.windows[i]))
             .collect();
         order.sort_by_key(|&i| (self.windows[i].z_order, i));
-        order
-            .into_iter()
-            .map(|i| self.windows[i].visible_rect(title_h))
-            .collect()
+        out.reserve(order.len());
+        for i in order {
+            out.push(self.windows[i].visible_rect(title_h));
+        }
     }
 
     /// Returns title-bar and resize-grip rects for immediate touch dragging.
     pub fn drag_handle_rects(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        self.fill_drag_handle_rects(&mut out);
+        out
+    }
+
+    /// Writes title-bar and resize-grip rects for immediate touch dragging
+    /// into `out`, reusing its capacity.
+    pub fn fill_drag_handle_rects(&self, out: &mut Vec<Rect>) {
+        self.fill_drag_handle_rects_filtered(out, |_| true);
+    }
+
+    /// Writes title-bar and resize-grip rects for visible floating windows matching
+    /// `filter` into `out`, reusing its capacity.
+    pub fn fill_drag_handle_rects_filtered(
+        &self,
+        out: &mut Vec<Rect>,
+        filter: impl Fn(&FloatingWindowState) -> bool,
+    ) {
+        out.clear();
+        if self.windows.is_empty() {
+            return;
+        }
         let title_h = self.current_title_bar_height();
         let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
         let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
-        let mut out = Vec::new();
-        for w in self.windows.iter().filter(|w| !w.minimized) {
+        for w in self.windows.iter().filter(|w| !w.minimized && filter(w)) {
             let r = w.visible_rect(title_h);
             let title_r = Rect::from_min_max(r.min, Pos2::new(r.max.x, (r.min.y + title_h).min(r.max.y)));
             let lay = TitleBarLayout::compute(title_r, self.touch_mode);
@@ -762,7 +929,6 @@ impl MobileWindowManager {
                 out.push(corner);
             }
         }
-        out
     }
 
     /// Returns `true` if `pos` falls inside any visible (non-minimized) floating window.
@@ -779,9 +945,17 @@ impl MobileWindowManager {
             let z = self.next_z;
             self.next_z = self.next_z.saturating_add(1);
             w.z_order = z;
+            if !self.newly_opened.iter().any(|x| x == id) {
+                self.newly_opened.push(id.to_string());
+            }
             return true;
         }
         false
+    }
+
+    /// Returns `true` if any floating window is currently minimized.
+    pub fn has_minimized(&self) -> bool {
+        self.windows.iter().any(|w| w.minimized)
     }
 
     /// Lists currently minimized floating windows as `(id, title, tab)`.
@@ -790,6 +964,15 @@ impl MobileWindowManager {
             .iter()
             .filter(|w| w.minimized)
             .map(|w| (w.id.clone(), w.title.clone(), w.tab))
+            .collect()
+    }
+
+    /// Lists currently minimized floating windows with their assigned edge rail side.
+    pub fn minimized_windows_with_side(&self) -> Vec<(String, String, Tab, crate::panels::RailSide)> {
+        self.windows
+            .iter()
+            .filter(|w| w.minimized)
+            .map(|w| (w.id.clone(), w.title.clone(), w.tab, w.effective_rail_side()))
             .collect()
     }
 
@@ -811,6 +994,7 @@ impl MobileWindowManager {
                     min_size: w.min_size,
                     collapsed: w.collapsed,
                     minimized: w.minimized,
+                    rail_side: w.rail_side,
                     z_order: w.z_order,
                 })
             })
@@ -859,6 +1043,7 @@ impl MobileWindowManager {
                 min_size: [min_w, min_h],
                 collapsed: entry.collapsed,
                 minimized: entry.minimized,
+                rail_side: entry.rail_side,
                 z_order: entry.z_order,
             });
             mgr.preferred_height.insert(entry.id.clone(), size_h);
@@ -875,6 +1060,20 @@ impl MobileWindowManager {
         ctx: &egui::Context,
         bounds: Rect,
         modal_open: bool,
+        render_body: impl FnMut(&mut egui::Ui, &mut Tab),
+    ) -> Vec<MobileWindowAction> {
+        self.show_filtered(ctx, bounds, modal_open, |_| true, render_body)
+    }
+
+    /// Renders only floating windows matching `filter` on `egui::Order::Middle`
+    /// inside `bounds` (used by Fullscreen Plugin Mode so built-in floating panels
+    /// stay hidden while plugin widgets and RuANIMATOR remain draggable and resizable).
+    pub fn show_filtered(
+        &mut self,
+        ctx: &egui::Context,
+        bounds: Rect,
+        modal_open: bool,
+        filter: impl Fn(&FloatingWindowState) -> bool,
         mut render_body: impl FnMut(&mut egui::Ui, &mut Tab),
     ) -> Vec<MobileWindowAction> {
         self.clamp_all(bounds);
@@ -888,30 +1087,79 @@ impl MobileWindowManager {
         } else {
             RESIZE_EDGE_HIT_DESKTOP
         };
-        let top_z = self.windows.iter().filter(|w| !w.minimized).map(|w| w.z_order).max().unwrap_or(0);
+        let top_z = self
+            .windows
+            .iter()
+            .filter(|w| !w.minimized && filter(w))
+            .map(|w| w.z_order)
+            .max()
+            .unwrap_or(0);
 
-        let mut order: Vec<usize> = (0..self.windows.len()).collect();
+        let mut order = std::mem::take(&mut self.order_buf);
+        order.clear();
+        order.extend(0..self.windows.len());
         order.sort_by_key(|&i| (self.windows[i].z_order, i));
 
+        let pal = crate::studio_ui::theme::current();
         let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let suppress_z_focus = modal_open || popup_open;
 
         let mut actions = Vec::new();
-        let mut to_remove: Vec<String> = Vec::new();
-        let mut to_minimize: Vec<String> = Vec::new();
-        let mut to_focus: Option<String> = None;
+        let mut to_remove: Vec<usize> = Vec::new();
+        let mut to_minimize: Vec<usize> = Vec::new();
+        let mut to_focus: Option<usize> = None;
 
-        for idx in order {
-            if self.windows[idx].minimized {
+        for &idx in &order {
+            if self.windows[idx].minimized || !filter(&self.windows[idx]) {
                 continue;
             }
             let win_id = self.windows[idx].id.clone();
             let is_focused = self.windows[idx].z_order == top_z;
             let collapsed = self.windows[idx].collapsed;
-            let vis_size = self.windows[idx].visible_size(title_h);
-            let pos = Pos2::new(self.windows[idx].pos[0], self.windows[idx].pos[1]);
-            let title_text = self.windows[idx].title.clone();
+            let expanded_size = Vec2::new(self.windows[idx].size[0], self.windows[idx].size[1]);
+            let collapsed_sz = Vec2::new(collapsed_width(expanded_size.x), title_h);
+            let base_pos = Pos2::new(self.windows[idx].pos[0], self.windows[idx].pos[1]);
             let tab_copy = self.windows[idx].tab;
+
+            // Zero-idle-repaint 155ms ease-out cubic entrance, collapse/expand, and focus transitions.
+            let appear_id = Id::new(("mw_appear", &win_id));
+            if let Some(pos_idx) = self.newly_opened.iter().position(|x| x == &win_id) {
+                self.newly_opened.swap_remove(pos_idx);
+                let _ = ctx.animate_bool_with_time(appear_id, false, 0.0);
+            }
+            let appear_t = ctx.animate_bool_with_time(appear_id, true, WINDOW_ANIM_SECS);
+            let appear_ease = ease_out_cubic(appear_t);
+
+            let expand_t = ctx.animate_bool_with_time(
+                Id::new(("mw_expand", &win_id)),
+                !collapsed,
+                WINDOW_ANIM_SECS,
+            );
+            let expand_ease = ease_out_cubic(expand_t);
+            let focus_ease = ease_out_cubic(ctx.animate_bool_with_time(
+                Id::new(("mw_focus", &win_id)),
+                is_focused,
+                FOCUS_ANIM_SECS,
+            ));
+
+            let vis_size = if expand_t <= 0.0 {
+                collapsed_sz
+            } else if expand_t >= 1.0 {
+                expanded_size
+            } else {
+                Vec2::new(
+                    collapsed_sz.x + (expanded_size.x - collapsed_sz.x) * expand_ease,
+                    collapsed_sz.y + (expanded_size.y - collapsed_sz.y) * expand_ease,
+                )
+            };
+            let pos = if appear_t < 1.0 {
+                Pos2::new(base_pos.x, base_pos.y + (1.0 - appear_ease) * 8.0)
+            } else {
+                base_pos
+            };
 
             egui::Area::new(Id::new(("mobile_floating_window", &win_id)))
                 .order(Order::Middle)
@@ -920,37 +1168,40 @@ impl MobileWindowManager {
                 .constrain(false)
                 .interactable(!modal_open)
                 .show(ctx, |ui| {
-                    // Only enforce Middle z_order when no modal dialog is open above us.
-                    if !modal_open {
+                    // Only enforce Middle z_order when no modal dialog or dropdown popup is open above us.
+                    if !suppress_z_focus {
                         ui.ctx().move_to_top(ui.layer_id());
+                    }
+                    if appear_t < 1.0 {
+                        ui.multiply_opacity(0.2 + 0.8 * appear_ease);
                     }
 
                     let (win_rect, _bg_resp) = ui.allocate_exact_size(vis_size, Sense::click_and_drag());
                     let painter = ui.painter().clone();
 
-                    // Promote focus on pointer press anywhere inside the window.
-                    // Because we iterate back-to-front, the topmost window under the
-                    // pointer naturally wins `to_focus`.
-                    if primary_pressed
-                        && pointer_pos.is_some_and(|p| win_rect.contains(p))
+                    // Promote focus on pointer press anywhere inside the window, unless a
+                    // foreground dropdown/popup/modal owns the layer under the pointer.
+                    if !suppress_z_focus
+                        && primary_pressed
+                        && pointer_pos.is_some_and(|p| {
+                            win_rect.contains(p)
+                                && !ctx.layer_id_at(p).is_some_and(|l| l.order > Order::Middle)
+                        })
                     {
-                        to_focus = Some(win_id.clone());
+                        to_focus = Some(idx);
                     }
 
                     // Window container background & border.
                     let rounding = CornerRadius::same(WINDOW_CORNER_RADIUS);
-                    let border_color = if is_focused {
-                        theme::ACCENT
-                    } else {
-                        theme::DIVIDER
-                    };
-                    let border_width = if is_focused { 1.5 } else { 1.0 };
+                    let border_color = lerp_color(pal.border, pal.accent, focus_ease);
+                    let border_width = 1.0 + 0.5 * focus_ease;
 
-                    painter.rect_filled(win_rect, rounding, theme::PANEL);
+                    painter.rect_filled(win_rect, rounding, pal.panel);
 
                     // Title bar background.
                     let title_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), title_h));
-                    let title_rounding = if collapsed {
+                    let show_body = expand_ease > 0.02;
+                    let title_rounding = if !show_body {
                         rounding
                     } else {
                         CornerRadius {
@@ -960,20 +1211,16 @@ impl MobileWindowManager {
                             se: 0,
                         }
                     };
-                    let title_bg = if is_focused {
-                        theme::PANEL_DARK
-                    } else {
-                        theme::MENU_BAR
-                    };
+                    let title_bg = lerp_color(pal.bar, pal.chrome, focus_ease);
                     painter.rect_filled(title_rect, title_rounding, title_bg);
 
-                    if !collapsed {
+                    if show_body {
                         painter.line_segment(
                             [
                                 Pos2::new(title_rect.min.x, title_rect.max.y),
                                 Pos2::new(title_rect.max.x, title_rect.max.y),
                             ],
-                            Stroke::new(1.0, theme::DIVIDER),
+                            Stroke::new(1.0, pal.divider),
                         );
                     }
 
@@ -981,11 +1228,7 @@ impl MobileWindowManager {
 
                     // Collapse/expand chevron indicator.
                     let chevron = if collapsed { "▸" } else { "▾" };
-                    let chevron_color = if is_focused {
-                        theme::TEXT
-                    } else {
-                        theme::TEXT_DIM
-                    };
+                    let chevron_color = lerp_color(pal.text_muted, pal.text, focus_ease);
                     painter.text(
                         layout.chevron_rect.center(),
                         Align2::CENTER_CENTER,
@@ -994,14 +1237,38 @@ impl MobileWindowManager {
                         chevron_color,
                     );
 
-                    // Clipped window title text.
+                    // Tabler vector icon + clipped window title text.
                     let title_clip = painter.with_clip_rect(layout.title_text_rect);
+                    let has_tabler = ui.fonts_mut(|f| {
+                        f.families()
+                            .iter()
+                            .any(|fam| *fam == egui::FontFamily::Name("tabler".into()))
+                    });
+                    let text_x = if has_tabler {
+                        let icon_sz = if self.touch_mode { 14.0 } else { 13.0 };
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(
+                                layout.title_text_rect.min.x + icon_sz * 0.5,
+                                layout.title_text_rect.center().y,
+                            ),
+                            Vec2::splat(icon_sz),
+                        );
+                        rustudio_engine::ti::paint(
+                            &title_clip,
+                            icon_rect,
+                            self.windows[idx].tab.icon_name(),
+                            chevron_color,
+                        );
+                        layout.title_text_rect.min.x + icon_sz + 5.0
+                    } else {
+                        layout.title_text_rect.min.x
+                    };
                     title_clip.text(
-                        Pos2::new(layout.title_text_rect.min.x, layout.title_text_rect.center().y),
+                        Pos2::new(text_x, layout.title_text_rect.center().y),
                         Align2::LEFT_CENTER,
-                        &title_text,
+                        &self.windows[idx].title,
                         FontId::proportional(if self.touch_mode { 13.5 } else { 12.5 }),
-                        if is_focused { theme::TEXT } else { theme::TEXT_DIM },
+                        chevron_color,
                     );
 
                     // Title-bar action button: Minimize (−).
@@ -1009,17 +1276,17 @@ impl MobileWindowManager {
                         .interact(layout.min_rect, ui.id().with("min_btn"), Sense::click())
                         .on_hover_text("Minimize panel");
                     let min_fill = if min_resp.is_pointer_button_down_on() {
-                        theme::ACTIVE_TAB
+                        pal.tab_active
                     } else if min_resp.hovered() {
-                        theme::HOVER_BG
+                        pal.hover
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.min_rect, CornerRadius::same(4), min_fill);
                     painter.rect_stroke(
                         layout.min_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1027,10 +1294,10 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "−",
                         FontId::proportional(if self.touch_mode { 15.0 } else { 13.5 }),
-                        theme::TEXT,
+                        pal.text,
                     );
                     if min_resp.clicked() {
-                        to_minimize.push(win_id.clone());
+                        to_minimize.push(idx);
                     }
 
                     // Title-bar action button: Dock back.
@@ -1038,17 +1305,17 @@ impl MobileWindowManager {
                         .interact(layout.dock_rect, ui.id().with("dock_btn"), Sense::click())
                         .on_hover_text("Dock back into main layout");
                     let dock_fill = if dock_resp.is_pointer_button_down_on() {
-                        theme::ACTIVE_TAB
+                        pal.tab_active
                     } else if dock_resp.hovered() {
-                        theme::HOVER_BG
+                        pal.hover
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.dock_rect, CornerRadius::same(4), dock_fill);
                     painter.rect_stroke(
                         layout.dock_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1056,29 +1323,30 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "Dock",
                         FontId::proportional(if self.touch_mode { 11.5 } else { 10.5 }),
-                        theme::TEXT,
+                        pal.text,
                     );
                     if dock_resp.clicked() {
                         actions.push(MobileWindowAction::DockBack(tab_copy));
-                        to_remove.push(win_id.clone());
+                        to_remove.push(idx);
                     }
 
                     // Title-bar action button: Close (×).
                     let close_resp = ui
                         .interact(layout.close_rect, ui.id().with("close_btn"), Sense::click())
                         .on_hover_text("Close panel");
+                    let close_hot = close_resp.hovered() || close_resp.is_pointer_button_down_on();
                     let close_fill = if close_resp.is_pointer_button_down_on() {
-                        theme::ERROR.gamma_multiply(0.55)
+                        pal.danger
                     } else if close_resp.hovered() {
-                        theme::ERROR.gamma_multiply(0.35)
+                        pal.danger.gamma_multiply(0.8)
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.close_rect, CornerRadius::same(4), close_fill);
                     painter.rect_stroke(
                         layout.close_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1086,11 +1354,11 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "×",
                         FontId::proportional(if self.touch_mode { 15.0 } else { 13.5 }),
-                        theme::TEXT,
+                        if close_hot { pal.text_on_accent } else { pal.text },
                     );
                     if close_resp.clicked() {
                         actions.push(MobileWindowAction::Closed(tab_copy));
-                        to_remove.push(win_id.clone());
+                        to_remove.push(idx);
                     }
 
                     // Title-bar drag + tap-to-collapse (strictly excludes Dock/Close buttons).
@@ -1112,7 +1380,7 @@ impl MobileWindowManager {
                         || (title_resp.is_pointer_button_down_on()
                             && !self.title_press.contains_key(&win_id))
                     {
-                        to_focus = Some(win_id.clone());
+                        to_focus = Some(idx);
                         if let Some(origin) = title_resp.interact_pointer_pos().or(pointer_pos) {
                             self.title_press.insert(
                                 win_id.clone(),
@@ -1127,7 +1395,7 @@ impl MobileWindowManager {
                     }
 
                     if title_resp.dragged() {
-                        to_focus = Some(win_id.clone());
+                        to_focus = Some(idx);
                         let delta = title_resp.drag_delta();
                         if let Some(state) = self.title_press.get_mut(&win_id) {
                             state.accumulated_dist += delta.length();
@@ -1174,7 +1442,7 @@ impl MobileWindowManager {
                             {
                                 self.windows[idx].collapsed = !self.windows[idx].collapsed;
                                 self.windows[idx].clamp_to_bounds(bounds, title_h);
-                                to_focus = Some(win_id.clone());
+                                to_focus = Some(idx);
                                 toggled_this_frame = true;
                             }
                         }
@@ -1189,13 +1457,13 @@ impl MobileWindowManager {
                         if is_title_tap(click_pos, click_pos, 0.0, &button_rects) {
                             self.windows[idx].collapsed = !self.windows[idx].collapsed;
                             self.windows[idx].clamp_to_bounds(bounds, title_h);
-                            to_focus = Some(win_id.clone());
+                            to_focus = Some(idx);
                         }
                     }
 
                     // Expanded body content & non-occluding resize grips.
-                    if !self.windows[idx].collapsed {
-                        let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
+                    if show_body {
+                        let edge_in = if self.touch_mode { 6.0 } else { 4.0 };
                         let edge_out = (edge_hit - edge_in).max(6.0);
                         let corner_out = if self.touch_mode { 14.0 } else { 8.0 };
                         let body_rect = Rect::from_min_max(
@@ -1206,12 +1474,21 @@ impl MobileWindowManager {
                             ),
                         );
                         if body_rect.is_positive() {
-                            let mut child_ui =
-                                ui.new_child(UiBuilder::new().max_rect(body_rect));
-                            child_ui.set_clip_rect(body_rect);
+                            let mut child_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(body_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                            child_ui.set_min_size(Vec2::ZERO);
+                            child_ui.set_max_size(body_rect.size());
+                            if expand_ease < 0.999 {
+                                child_ui.multiply_opacity(expand_ease);
+                            }
                             render_body(&mut child_ui, &mut self.windows[idx].tab);
                         }
 
+                        if !self.windows[idx].collapsed {
                         // Bottom-right corner resize grip straddling the outer border (disjoint from body_rect).
                         let corner_rect = Rect::from_min_max(
                             Pos2::new(body_rect.max.x, body_rect.max.y),
@@ -1226,7 +1503,7 @@ impl MobileWindowManager {
                             ui.ctx().set_cursor_icon(CursorIcon::ResizeSouthEast);
                         }
                         if corner_resp.drag_started() || corner_resp.dragged() {
-                            to_focus = Some(win_id.clone());
+                            to_focus = Some(idx);
                             self.windows[idx].resize_by(corner_resp.drag_delta(), bounds, title_h);
                             self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
                         }
@@ -1246,7 +1523,7 @@ impl MobileWindowManager {
                                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                             }
                             if right_resp.drag_started() || right_resp.dragged() {
-                                to_focus = Some(win_id.clone());
+                                to_focus = Some(idx);
                                 self.windows[idx].resize_by(
                                     Vec2::new(right_resp.drag_delta().x, 0.0),
                                     bounds,
@@ -1270,7 +1547,7 @@ impl MobileWindowManager {
                                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                             }
                             if bottom_resp.drag_started() || bottom_resp.dragged() {
-                                to_focus = Some(win_id.clone());
+                                to_focus = Some(idx);
                                 self.windows[idx].resize_by(
                                     Vec2::new(0.0, bottom_resp.drag_delta().y),
                                     bounds,
@@ -1282,9 +1559,9 @@ impl MobileWindowManager {
 
                         // Draw subtle diagonal resize grip indicator in bottom-right corner.
                         let grip_color = if corner_resp.hovered() || corner_resp.dragged() {
-                            theme::ACCENT
+                            pal.accent
                         } else {
-                            theme::TEXT_DIM
+                            pal.text_dim
                         };
                         let grip_stroke = Stroke::new(1.25, grip_color);
                         for offset in [5.0_f32, 9.5, 14.0] {
@@ -1295,6 +1572,7 @@ impl MobileWindowManager {
                                 ],
                                 grip_stroke,
                             );
+                        }
                         }
                     }
 
@@ -1308,17 +1586,39 @@ impl MobileWindowManager {
                 });
         }
 
-        if let Some(focus_id) = to_focus {
-            self.focus(&focus_id);
+        self.order_buf = order;
+
+        if let Some(focus_idx) = to_focus {
+            if let Some(w) = self.windows.get_mut(focus_idx) {
+                let z = self.next_z;
+                self.next_z = self.next_z.saturating_add(1);
+                w.z_order = z;
+            }
         }
 
-        for id in to_minimize {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+        for min_idx in to_minimize {
+            if let Some(w) = self.windows.get_mut(min_idx) {
+                self.title_press.remove(&w.id);
+                if w.rail_side.is_none() {
+                    w.rail_side = Some(crate::panels::default_rail_side(w.tab.key()));
+                }
                 w.minimized = true;
             }
         }
-        for id in to_remove {
-            self.close(&id);
+        if !to_remove.is_empty() {
+            to_remove.sort_unstable();
+            to_remove.dedup();
+            for rem_idx in to_remove.into_iter().rev() {
+                if rem_idx < self.windows.len() {
+                    let removed = self.windows.remove(rem_idx);
+                    self.title_press.remove(&removed.id);
+                    self.preferred_height.remove(&removed.id);
+                    self.newly_opened.retain(|x| x != &removed.id);
+                }
+            }
+        }
+        if !primary_down {
+            self.title_press.clear();
         }
 
         actions
@@ -1387,6 +1687,7 @@ mod tests {
             min_size: DEFAULT_MIN_SIZE,
             collapsed: false,
             minimized: false,
+            rail_side: Some(crate::panels::RailSide::Right),
             z_order: 1,
         };
 
@@ -1604,5 +1905,274 @@ mod tests {
 
         // Only the expanded Explorer body should render; collapsed Output hides its body.
         assert_eq!(rendered_tabs, vec![Tab::Explorer]);
+    }
+
+    #[test]
+    fn stale_title_press_clears_when_pointer_is_not_down() {
+        let ctx = egui::Context::default();
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        // Simulate an interrupted title-bar press that never received drag_stopped/clicked.
+        mgr.title_press.insert(
+            "explorer".to_string(),
+            TitlePressState {
+                press_origin: Pos2::new(50.0, 50.0),
+                start_window_pos: [10.0, 10.0],
+                accumulated_dist: 42.0,
+                moved_beyond_slop: true,
+            },
+        );
+        assert!(!mgr.title_press.is_empty());
+
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = mgr.show(ui.ctx(), bounds, false, |body_ui, _| {
+                body_ui.label("body");
+            });
+        });
+        out.textures_delta.clear();
+        assert!(mgr.title_press.is_empty(), "stale title_press must clear when pointer is up");
+    }
+
+    #[test]
+    fn minimized_and_closed_windows_leave_no_stale_hit_or_drag_rects() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), bounds);
+        assert_eq!(mgr.hit_rects().len(), 2);
+        assert!(!mgr.drag_handle_rects().is_empty());
+
+        // Minimize Explorer -> must disappear from hit_rects and drag_handle_rects.
+        mgr.windows_mut()[0].minimized = true;
+        assert_eq!(mgr.hit_rects().len(), 1);
+        assert_eq!(mgr.minimized_windows().len(), 1);
+
+        // Close Properties -> zero hit_rects and zero drag_handle_rects remain.
+        mgr.close("properties");
+        assert!(mgr.hit_rects().is_empty());
+        assert!(mgr.drag_handle_rects().is_empty());
+    }
+
+    #[test]
+    fn minimized_floating_windows_report_assigned_rail_sides() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), bounds);
+        mgr.open_or_focus(Tab::Output, "Output".into(), bounds);
+
+        for w in mgr.windows_mut() {
+            w.minimized = true;
+        }
+        let mins = mgr.minimized_windows_with_side();
+        assert_eq!(mins.len(), 3);
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Explorer && *s == crate::panels::RailSide::Left));
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Properties && *s == crate::panels::RailSide::Right));
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Output && *s == crate::panels::RailSide::Bottom));
+
+        // Round-trip through SavedFloatingWindow preserves rail_side.
+        let saved = mgr.to_saved();
+        let restored = MobileWindowManager::from_saved(&saved);
+        let restored_mins = restored.minimized_windows_with_side();
+        assert_eq!(restored_mins, mins);
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_exact_pos_size_and_rail_side_across_bounds_shrink() {
+        let full_bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), full_bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), full_bounds);
+
+        // Place Explorer flush against the left edge and Properties flush against the right edge.
+        {
+            let ex = &mut mgr.windows_mut()[0];
+            ex.pos = [full_bounds.min.x + 2.0, full_bounds.min.y + 12.0];
+            ex.size = [260.0, 290.0];
+            ex.rail_side = Some(crate::panels::RailSide::Left);
+        }
+        {
+            let pr = &mut mgr.windows_mut()[1];
+            pr.pos = [full_bounds.max.x - 280.0 - 2.0, full_bounds.min.y + 44.0];
+            pr.size = [280.0, 310.0];
+            pr.rail_side = Some(crate::panels::RailSide::Right);
+        }
+        let ex_orig = (mgr.windows()[0].pos, mgr.windows()[0].size, mgr.windows()[0].rail_side);
+        let pr_orig = (mgr.windows()[1].pos, mgr.windows()[1].size, mgr.windows()[1].rail_side);
+
+        // Minimize both windows.
+        for w in mgr.windows_mut() {
+            w.minimized = true;
+        }
+
+        // Simulate collapse rails shrinking the available dock_rect while minimized.
+        let shrunken_bounds = Rect::from_min_max(
+            Pos2::new(full_bounds.min.x + 34.0, full_bounds.min.y),
+            Pos2::new(full_bounds.max.x - 34.0, full_bounds.max.y - 24.0),
+        );
+        mgr.clamp_all(shrunken_bounds);
+
+        // Restore both windows and clamp to full bounds again -> exact (pos, size, rail_side) preserved!
+        assert!(mgr.restore("explorer"));
+        assert!(mgr.restore("properties"));
+        mgr.clamp_all(full_bounds);
+
+        assert_eq!(
+            (mgr.windows()[0].pos, mgr.windows()[0].size, mgr.windows()[0].rail_side),
+            ex_orig,
+            "Explorer floating window must restore at exact (pos, size, rail_side)"
+        );
+        assert_eq!(
+            (mgr.windows()[1].pos, mgr.windows()[1].size, mgr.windows()[1].rail_side),
+            pr_orig,
+            "Properties floating window must restore at exact (pos, size, rail_side)"
+        );
+    }
+
+    #[test]
+    fn open_or_focus_with_size_and_set_title_for_plugin_tabs() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+
+        // Open two distinct plugin widgets with explicit size and position.
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(0),
+            "Rig Builder".into(),
+            bounds,
+            Some(Vec2::new(260.0, 200.0)),
+            Some(Pos2::new(120.0, 90.0)),
+        );
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(1),
+            "Terrain Brush".into(),
+            bounds,
+            Some(Vec2::new(300.0, 240.0)),
+            Some(Pos2::new(420.0, 110.0)),
+        );
+
+        assert_eq!(mgr.len(), 2);
+        let id0 = window_id_for_tab(&Tab::Plugin(0));
+        let id1 = window_id_for_tab(&Tab::Plugin(1));
+        assert_ne!(id0, id1, "distinct Tab::Plugin slots must have distinct window IDs");
+
+        let w0 = mgr.get(&id0).expect("plugin 0 open");
+        assert_eq!(w0.title, "Rig Builder");
+        assert_eq!(w0.pos, [120.0, 90.0]);
+        assert_eq!(w0.size, [260.0, 200.0]);
+
+        let w1 = mgr.get(&id1).expect("plugin 1 open");
+        assert_eq!(w1.title, "Terrain Brush");
+        assert_eq!(w1.pos, [420.0, 110.0]);
+        assert_eq!(w1.size, [300.0, 240.0]);
+        assert_eq!(mgr.focused_id(), Some(id1.as_str()));
+
+        // Live DockWidgetPluginGui.Title update via set_title.
+        mgr.set_title(&Tab::Plugin(0), "Rig Builder v2".into());
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder v2");
+        assert_eq!(mgr.get(&id1).unwrap().title, "Terrain Brush");
+
+        // Empty title must be ignored rather than blanking the title bar.
+        mgr.set_title(&Tab::Plugin(0), String::new());
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder v2");
+
+        // Re-focusing Plugin(0) promotes it without duplicating and updates non-empty title.
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(0),
+            "Rig Builder Pro".into(),
+            bounds,
+            Some(Vec2::new(500.0, 400.0)),
+            None,
+        );
+        assert_eq!(mgr.len(), 2);
+        assert_eq!(mgr.focused_id(), Some(id0.as_str()));
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder Pro");
+    }
+
+    #[test]
+    fn plugin_and_anim_editor_dragging_and_filtered_plugin_mode_rects() {
+        let bounds = tablet_bounds();
+        let title_h = TITLE_BAR_HEIGHT_TOUCH;
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+
+        // Built-in panel (hidden in Plugin Mode) + Plugin widget + RuANIMATOR.
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(2),
+            "Moon Animator".into(),
+            bounds,
+            Some(Vec2::new(280.0, 210.0)),
+            Some(Pos2::new(80.0, 80.0)),
+        );
+        mgr.open_or_focus_with_size(
+            Tab::AnimEditor,
+            "RuANIMATOR".into(),
+            bounds,
+            Some(Vec2::new(640.0, 200.0)),
+            Some(Pos2::new(100.0, 420.0)),
+        );
+        mgr.set_title(&Tab::AnimEditor, "RuANIMATOR - Idle".into());
+        assert_eq!(
+            mgr.get(&window_id_for_tab(&Tab::AnimEditor)).unwrap().title,
+            "RuANIMATOR - Idle"
+        );
+
+        let pm_filter = |w: &FloatingWindowState| {
+            matches!(w.tab, Tab::Plugin(_)) || w.tab == Tab::AnimEditor
+        };
+
+        // Filtered hit rects and drag handle rects exclude Explorer and include Plugin + AnimEditor.
+        let mut hit_rects = Vec::new();
+        let mut drag_rects = Vec::new();
+        mgr.fill_hit_rects_filtered(&mut hit_rects, pm_filter);
+        mgr.fill_drag_handle_rects_filtered(&mut drag_rects, pm_filter);
+        assert_eq!(hit_rects.len(), 2, "only Plugin and AnimEditor should be hit-tested in Plugin Mode");
+        // Each expanded window contributes 1 title-bar drag rect + 1 bottom-right resize corner rect.
+        assert_eq!(drag_rects.len(), 4);
+
+        // Drag both Tab::Plugin(2) and Tab::AnimEditor and verify movement + bounds clamping.
+        let plug_id = window_id_for_tab(&Tab::Plugin(2));
+        let anim_id = window_id_for_tab(&Tab::AnimEditor);
+
+        {
+            let w = mgr.windows_mut().iter_mut().find(|w| w.id == plug_id).unwrap();
+            let before = w.pos;
+            w.drag_by(Vec2::new(150.0, 75.0), bounds, title_h);
+            assert_eq!(w.pos, [before[0] + 150.0, before[1] + 75.0]);
+            // Clamp far outside bounds.
+            w.drag_by(Vec2::new(5000.0, -5000.0), bounds, title_h);
+            assert!(bounds.contains_rect(w.visible_rect(title_h)));
+        }
+        {
+            let w = mgr.windows_mut().iter_mut().find(|w| w.id == anim_id).unwrap();
+            let before = w.pos;
+            w.drag_by(Vec2::new(90.0, -120.0), bounds, title_h);
+            assert_eq!(w.pos, [before[0] + 90.0, before[1] - 120.0]);
+            assert!(bounds.contains_rect(w.visible_rect(title_h)));
+        }
+
+        // Verify show_filtered only renders Plugin + AnimEditor bodies (skipping Explorer).
+        let ctx = egui::Context::default();
+        let mut rendered = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let actions = mgr.show_filtered(ui.ctx(), bounds, false, pm_filter, |body_ui, tab| {
+                rendered.push(*tab);
+                body_ui.label("plugin mode body");
+            });
+            assert!(actions.is_empty());
+        });
+        out.textures_delta.clear();
+        assert_eq!(rendered.len(), 2);
+        assert!(rendered.contains(&Tab::Plugin(2)));
+        assert!(rendered.contains(&Tab::AnimEditor));
+        assert!(!rendered.contains(&Tab::Explorer));
     }
 }

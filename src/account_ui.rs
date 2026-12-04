@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use egui::RichText;
 use rustudio_account::{CookieSource, SavedAccount};
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 struct AvatarHeadshotCache {
     requested: HashSet<u64>,
@@ -128,15 +128,16 @@ impl Editor {
             Some(r) => egui::pos2((r.max.x - W).max(screen.min.x + 8.0), r.max.y + 6.0),
             None => egui::pos2(screen.max.x - W - 8.0, screen.min.y + 40.0),
         };
+        let pal = theme::current();
         let frame = egui::Frame::new()
-            .fill(theme::PANEL_DARK)
-            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-            .corner_radius(6.0)
+            .fill(pal.popup_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(10.0)
             .shadow(egui::epaint::Shadow {
                 offset: [0, 6],
                 blur: 18,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(110),
+                color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 110 }),
             });
         let shown = egui::Popup::new(
             egui::Id::new("account_popover"), ctx.clone(), pos, egui::LayerId::background(),
@@ -180,6 +181,7 @@ impl Editor {
             Retry,
             BrowserSignIn,
         }
+        let pal = theme::current();
         let mut todo: Option<Do> = None;
         let a = &mut self.game.account;
         let accounts = a.accounts();
@@ -200,27 +202,27 @@ impl Editor {
                     ui.add_space(3.0);
                     match (&me, signed, checking) {
                         (Some(m), true, _) => {
-                            ui.label(RichText::new(disp(m)).size(15.0).strong().color(theme::TEXT));
+                            ui.label(RichText::new(disp(m)).size(15.0).strong().color(pal.text));
                             ui.add_space(2.0);
-                            ui.label(RichText::new(format!("@{}", m.name)).size(12.0).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(format!("@{}", m.name)).size(12.0).color(pal.text_muted));
                         }
                         (_, _, true) => {
                             let who = match &a.state {
                                 SessionState::Checking(Some(w)) => w.clone(),
                                 _ => "Signing in".into(),
                             };
-                            ui.label(RichText::new(who).size(15.0).strong().color(theme::TEXT));
+                            ui.label(RichText::new(who).size(15.0).strong().color(pal.text));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(11.0).color(theme::TEXT_DIM));
+                                ui.add(egui::Spinner::new().size(11.0).color(pal.text_muted));
                                 ui.add_space(6.0);
-                                ui.label(RichText::new("Checking with Roblox…").size(12.0).color(theme::TEXT_DIM));
+                                ui.label(RichText::new("Checking with Roblox…").size(12.0).color(pal.text_muted));
                             });
                         }
                         _ => {
-                            ui.label(RichText::new("Not signed in").size(15.0).strong().color(theme::TEXT));
+                            ui.label(RichText::new("Not signed in").size(15.0).strong().color(pal.text));
                             ui.add_space(2.0);
-                            ui.label(RichText::new("Sign in to open your places").size(12.0).color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Sign in to open your places").size(12.0).color(pal.text_muted));
                         }
                     }
                 });
@@ -228,7 +230,7 @@ impl Editor {
             if let SessionState::SignedOut(why) = &a.state {
                 if why != "signed out" && !why.starts_with("signed out (") {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(why).size(12.0).color(theme::WARN));
+                    ui.label(RichText::new(why).size(12.0).color(pal.warning));
                 }
             }
         });
@@ -237,7 +239,7 @@ impl Editor {
         if a.adding || (!signed && !checking && accounts.is_empty()) {
             // Add account: one field, one button.
             pad(ui, 14.0, 12.0, |ui| {
-                ui.label(RichText::new("Add account").size(13.0).strong().color(theme::TEXT));
+                ui.label(RichText::new("Add account").size(13.0).strong().color(pal.text));
                 ui.add_space(8.0);
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut a.cookie_input)
@@ -257,33 +259,35 @@ impl Editor {
                 ui.label(
                     RichText::new("From a browser signed in to roblox.com")
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(pal.text_muted),
                 );
                 if let Some(e) = &a.add_error {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(e).size(12.0).color(theme::ERROR));
+                    ui.label(RichText::new(e).size(12.0).color(pal.danger));
                 }
                 ui.add_space(10.0);
                 if let Some(q) = &mut a.quick {
                     let code = q.code.lock().unwrap().clone();
                     let note = q.note.lock().unwrap().clone();
                     egui::Frame::new()
-                        .fill(theme::PANEL_DARK)
+                        .fill(pal.card)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(8.0)
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
                                 match &code {
                                     Some(c) => {
-                                        ui.label(RichText::new("Enter this code on Roblox").size(12.0).color(theme::TEXT_DIM));
+                                        ui.label(RichText::new("Enter this code on Roblox").size(12.0).color(pal.text_muted));
                                         ui.add_space(4.0);
-                                        ui.label(RichText::new(c).size(26.0).monospace().strong().color(theme::TEXT));
+                                        ui.label(RichText::new(c).size(26.0).monospace().strong().color(pal.text));
                                         if q.copied {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new("Code copied to clipboard — just paste it on Roblox!")
                                                     .size(11.5)
-                                                    .color(egui::Color32::from_rgb(98, 204, 92)),
+                                                    .color(pal.success),
                                             );
                                         }
                                         ui.add_space(6.0);
@@ -301,11 +305,11 @@ impl Editor {
                                         });
                                     }
                                     None => {
-                                        ui.add(egui::Spinner::new().size(14.0).color(theme::TEXT_DIM));
+                                        ui.add(egui::Spinner::new().size(14.0).color(pal.text_muted));
                                     }
                                 }
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(note).size(11.5).color(theme::TEXT_DIM));
+                                ui.label(RichText::new(note).size(11.5).color(pal.text_muted));
                             });
                         });
                     if let Some(c) = code.as_deref().filter(|_| !q.opened) {
@@ -320,14 +324,17 @@ impl Editor {
                 } else {
                     let browser = ui.add_enabled(
                         !a.busy(),
-                        egui::Button::new(RichText::new("Sign in with your browser").color(theme::TEXT))
-                            .min_size(egui::vec2(ui.available_width(), 26.0)),
+                        egui::Button::new(RichText::new("Sign in with your browser").color(pal.text))
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
+                            .corner_radius(8.0)
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Shows a code to confirm on roblox.com, in the browser you're signed in to")
                             .size(11.5)
-                            .color(theme::TEXT_DIM),
+                            .color(pal.text_muted),
                     );
                     if browser.clicked() {
                         todo = Some(Do::BrowserSignIn);
@@ -335,7 +342,7 @@ impl Editor {
                 }
                 ui.add_space(10.0);
                 let mut go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let row = egui::vec2(ui.available_width(), 26.0);
+                let row = egui::vec2(ui.available_width(), 28.0);
                 ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let ready = !a.busy() && !a.cookie_input.trim().is_empty();
@@ -343,14 +350,15 @@ impl Editor {
                     go |= ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new(label).color(egui::Color32::WHITE))
-                                .fill(theme::ACCENT)
-                                .min_size(egui::vec2(76.0, 26.0)),
+                            egui::Button::new(RichText::new(label).color(pal.text_on_accent))
+                                .fill(pal.accent)
+                                .corner_radius(8.0)
+                                .min_size(egui::vec2(76.0, 28.0)),
                         )
                         .clicked();
                     if (signed || !accounts.is_empty() || a.quick.is_some())
                         && ui
-                            .add(egui::Button::new("Cancel").fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(64.0, 26.0)))
+                            .add(egui::Button::new(RichText::new("Cancel").color(pal.text_muted)).fill(egui::Color32::TRANSPARENT).corner_radius(8.0).min_size(egui::vec2(64.0, 28.0)))
                             .clicked()
                     {
                         if let Some(q) = &a.quick {
@@ -376,18 +384,18 @@ impl Editor {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
                     let hover = resp.hovered() && !busy;
                     if hover {
-                        ui.painter().rect_filled(r.shrink2(egui::vec2(6.0, 1.0)), 4.0, theme::HOVER_BG);
+                        ui.painter().rect_filled(r.shrink2(egui::vec2(6.0, 1.0)), 6.0, pal.hover);
                     }
                     let head = egui::Rect::from_min_size(egui::pos2(r.min.x + 16.0, r.center().y - 14.0), egui::vec2(28.0, 28.0));
                     a.paint_head(ui, head, x.id, &x.name);
                     let tx = head.max.x + 12.0;
-                    ui.painter().text(egui::pos2(tx, r.center().y - 7.0), egui::Align2::LEFT_CENTER, disp(x), egui::FontId::proportional(13.0), theme::TEXT);
-                    ui.painter().text(egui::pos2(tx, r.center().y + 8.0), egui::Align2::LEFT_CENTER, format!("@{}", x.name), egui::FontId::proportional(11.5), theme::TEXT_DIM);
+                    ui.painter().text(egui::pos2(tx, r.center().y - 7.0), egui::Align2::LEFT_CENTER, disp(x), egui::FontId::proportional(13.0), pal.text);
+                    ui.painter().text(egui::pos2(tx, r.center().y + 8.0), egui::Align2::LEFT_CENTER, format!("@{}", x.name), egui::FontId::proportional(11.5), pal.text_muted);
                     let xr = egui::Rect::from_center_size(egui::pos2(r.max.x - 26.0, r.center().y), egui::vec2(22.0, 22.0));
                     let mut on_x = false;
                     if a.confirm_remove == Some(x.id) {
                         let rr = egui::Rect::from_min_max(egui::pos2(r.max.x - 92.0, r.center().y - 12.0), egui::pos2(r.max.x - 14.0, r.center().y + 12.0));
-                        let b = ui.put(rr, egui::Button::new(RichText::new("Remove").size(12.0).color(egui::Color32::WHITE)).fill(theme::ERROR.gamma_multiply(0.8)));
+                        let b = ui.put(rr, egui::Button::new(RichText::new("Remove").size(12.0).color(pal.text_on_accent)).fill(pal.danger).corner_radius(6.0));
                         if b.clicked() {
                             todo = Some(Do::Remove(x.id));
                         }
@@ -395,9 +403,9 @@ impl Editor {
                     } else if hover || resp.hovered() {
                         let xh = ui.interact(xr, ui.id().with(("remove", x.id)), egui::Sense::click());
                         if xh.hovered() {
-                            ui.painter().rect_filled(xr, 4.0, theme::ACTIVE_TAB);
+                            ui.painter().rect_filled(xr, 6.0, pal.pill_hover);
                         }
-                        rustudio_engine::ti::paint(ui.painter(), xr.shrink(4.0), "x", if xh.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+                        rustudio_engine::ti::paint(ui.painter(), xr.shrink(4.0), "x", if xh.hovered() { pal.text } else { pal.text_muted });
                         if xh.clicked() {
                             a.confirm_remove = Some(x.id);
                         }
@@ -410,7 +418,7 @@ impl Editor {
                 }
                 if let Some(e) = &a.add_error {
                     pad(ui, 16.0, 4.0, |ui| {
-                        ui.label(RichText::new(e).size(12.0).color(theme::ERROR));
+                        ui.label(RichText::new(e).size(12.0).color(pal.danger));
                     });
                 }
                 ui.add_space(2.0);
@@ -448,7 +456,7 @@ impl Editor {
                     Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "login keyring",
                     _ => "cookie file",
                 };
-                ui.label(RichText::new(format!("{id}  ·  {avatar}  ·  {place}")).size(11.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("{id}  ·  {avatar}  ·  {place}")).size(11.0).color(pal.text_muted));
             });
         }
 
@@ -471,8 +479,9 @@ impl Editor {
     /// Paints the top-right account profile circle with the signed-in user's
     /// circular avatar headshot (falling back to the default user icon).
     pub(crate) fn paint_account_avatar(&mut self, ui: &egui::Ui, r: egui::Rect) {
+        let pal = theme::current();
         let signed = self.game.account.signed_in();
-        let fill = if signed { theme::ACCENT.gamma_multiply(0.8) } else { theme::PANEL_ALT };
+        let fill = if signed { pal.accent } else { pal.pill_bg };
         ui.painter().circle_filled(r.center(), r.width() * 0.5, fill);
         if let Some(id) = self.game.account.user_id() {
             if let Some(tex) = poll_circular_headshot(ui.ctx(), id)
@@ -482,7 +491,8 @@ impl Editor {
                 return;
             }
         }
-        rustudio_engine::ti::paint(ui.painter(), r.shrink(5.0), "user", theme::TEXT);
+        let icon_col = if signed { pal.text_on_accent } else { pal.text };
+        rustudio_engine::ti::paint(ui.painter(), r.shrink(5.0), "user", icon_col);
     }
 
 }
@@ -501,27 +511,31 @@ fn pad(ui: &mut egui::Ui, x: f32, y: f32, f: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn divider(ui: &mut egui::Ui) {
+    let pal = theme::current();
     let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(r, 0.0, theme::DIVIDER);
+    ui.painter().rect_filled(r, 0.0, pal.divider);
 }
 
 /// A round plate with an icon (no headshot).
 fn icon_plate(ui: &mut egui::Ui, icon: &str, size: f32) {
+    let pal = theme::current();
     let (r, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter().circle_filled(r.center(), size * 0.5, theme::PANEL_ALT);
-    rustudio_engine::ti::paint(ui.painter(), r.shrink(size * 0.25), icon, theme::TEXT_DIM);
+    ui.painter().circle_filled(r.center(), size * 0.5, pal.card);
+    ui.painter().circle_stroke(r.center(), size * 0.5, egui::Stroke::new(1.0, pal.border));
+    rustudio_engine::ti::paint(ui.painter(), r.shrink(size * 0.25), icon, pal.text_muted);
 }
 
 /// A full-width menu row: icon and label, hover highlight.
 fn pop_row(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> egui::Response {
+    let pal = theme::current();
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), sense);
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), sense);
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(r.shrink2(egui::vec2(6.0, 1.0)), 4.0, theme::HOVER_BG);
+        ui.painter().rect_filled(r.shrink2(egui::vec2(6.0, 1.0)), 6.0, pal.hover);
     }
-    let c = if enabled { theme::TEXT } else { theme::TEXT_DIM };
+    let c = if enabled { pal.text } else { pal.text_dim };
     let ir = egui::Rect::from_center_size(egui::pos2(r.min.x + 30.0, r.center().y), egui::vec2(17.0, 17.0));
-    rustudio_engine::ti::paint(ui.painter(), ir, icon, if enabled { theme::TEXT_DIM } else { theme::DIVIDER });
+    rustudio_engine::ti::paint(ui.painter(), ir, icon, if enabled { pal.text_muted } else { pal.divider });
     ui.painter().text(egui::pos2(r.min.x + 52.0, r.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), c);
     resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
 }

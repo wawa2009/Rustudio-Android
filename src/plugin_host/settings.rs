@@ -13,7 +13,9 @@
 //! plugin-data; RUSTUDIO_PLUGIN_DATA moves it, for tests), never in a
 //! Studio or Vinegar folder.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use mlua::{Lua, Value};
@@ -27,6 +29,71 @@ pub use rustudio_engine::runtime::domains::plugin_api::{set_user_id, user_id};
 /// Serializes reads and writes of the settings files (the edit and Play
 /// VMs share them).
 static LOCK: Mutex<()> = Mutex::new(());
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn push_warning(msg: String) {
+    eprintln!("[plugin_host::settings] warning: {msg}");
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.contains(&msg) {
+        w.push(msg);
+    }
+}
+
+/// Drains any settings / persistence recovery warnings for the Output panel.
+pub fn take_warnings() -> Vec<String> {
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *w)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file + `sync_all` + rename,
+/// so a sudden shutdown mid-write never leaves a truncated or corrupt JSON file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{}: missing parent directory", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{base}.tmp.{pid}.{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+            if let Err(e2) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: {e2}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", path.display()));
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
 
 pub fn data_root() -> PathBuf {
     match std::env::var_os("RUSTUDIO_PLUGIN_DATA") {
@@ -44,14 +111,42 @@ pub fn file(key: &str) -> PathBuf {
 }
 
 fn read_all(key: &str) -> Map<String, Json> {
-    std::fs::read(file(key))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Json>(&b).ok())
-        .and_then(|v| match v {
-            Json::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default()
+    let path = file(key);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Map::new(),
+        Err(e) => {
+            push_warning(format!(
+                "Could not read plugin settings {}: {e}; using empty settings",
+                path.display()
+            ));
+            return Map::new();
+        }
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        push_warning(format!(
+            "Plugin settings file {} was empty/truncated; recovering with empty settings",
+            path.display()
+        ));
+        return Map::new();
+    }
+    match serde_json::from_slice::<Json>(&bytes) {
+        Ok(Json::Object(m)) => m,
+        Ok(_) => {
+            push_warning(format!(
+                "Plugin settings file {} did not contain a JSON object; recovering with empty settings",
+                path.display()
+            ));
+            Map::new()
+        }
+        Err(e) => {
+            push_warning(format!(
+                "Plugin settings file {} is corrupt ({e}); recovering with empty settings",
+                path.display()
+            ));
+            Map::new()
+        }
+    }
 }
 
 pub fn get(key: &str, name: &str) -> Option<Json> {
@@ -59,7 +154,7 @@ pub fn get(key: &str, name: &str) -> Option<Json> {
     read_all(key).remove(name)
 }
 
-/// Sets (or with None removes) one setting and writes the file.
+/// Sets (or with None removes) one setting and writes the file atomically.
 pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = read_all(key);
@@ -72,11 +167,8 @@ pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
         }
     }
     let path = file(key);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
     let text = studio_json(&Json::Object(all), true);
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    write_atomic(&path, text.as_bytes())
 }
 
 /// Studio's own layout for the file: `{ "a":1, "t":{  "x":[ true,"y" ] } }`.

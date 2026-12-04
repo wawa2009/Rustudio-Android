@@ -365,7 +365,8 @@ pub(crate) unsafe fn probe_cframe_header(l: *mut mlua::ffi::lua_State) {
     use std::sync::atomic::Ordering;
     unsafe {
         let p = mlua::ffi::lua_touserdata(l, -1) as *const u8;
-        let ok = !p.is_null()
+        let ok = cfg!(not(target_arch = "x86"))
+            && !p.is_null()
             && *p.sub(13) == CFRAME_TAG as u8
             && (p.sub(12) as *const i32).read_unaligned() == CFRAME_LEN as i32
             && mlua::ffi::lua_userdatatag(l, -1) == CFRAME_TAG
@@ -827,6 +828,26 @@ fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     (h, s, max)
 }
 
+/// WCAG 2.1 relative luminance for sRGB Color3 (HDR values clamped to [0, 1]).
+fn color3_luminance(rgb: [f32; 3]) -> f64 {
+    let lin = |v: f32| -> f64 {
+        let c = (v as f64).clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// WCAG 2.1 contrast ratio in [1, 21], symmetric in its arguments.
+fn color3_contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let l1 = color3_luminance(a);
+    let l2 = color3_luminance(b);
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
 impl UserData for LColor3 {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Color3");
@@ -854,6 +875,26 @@ impl UserData for LColor3 {
             let c = this.0.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
             // Lower case, as Studio's (0.747: MainBackground:ToHex() "191a1f").
             Ok(format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        });
+        m.add_method("GetLuminance", |_, this, ()| {
+            Ok(color3_luminance(this.0))
+        });
+        m.add_method("GetContrastRatio", |_, this, other: LColor3| {
+            Ok(color3_contrast_ratio(this.0, other.0))
+        });
+        m.add_method("GetContrastingColor", |_, this, args: mlua::Variadic<LColor3>| {
+            let defaults = [LColor3([0.0, 0.0, 0.0]), LColor3([1.0, 1.0, 1.0])];
+            let candidates: &[LColor3] = if args.is_empty() { &defaults } else { &args };
+            let mut best = candidates[0];
+            let mut best_ratio = color3_contrast_ratio(this.0, best.0);
+            for &cand in &candidates[1..] {
+                let ratio = color3_contrast_ratio(this.0, cand.0);
+                if ratio > best_ratio {
+                    best = cand;
+                    best_ratio = ratio;
+                }
+            }
+            Ok(best)
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
@@ -4904,6 +4945,79 @@ mod direct_call_tests {
             .eval()
             .unwrap();
         assert!(n > 100, "{n} raisers captured");
+    }
+
+    #[test]
+    fn color3_contrast_methods() {
+        let lua = mlua::Lua::new();
+        super::install(&lua, &lua.globals()).unwrap();
+        lua.load(
+            r#"
+            local black = Color3.new(0, 0, 0)
+            local white = Color3.new(1, 1, 1)
+            local red = Color3.new(1, 0, 0)
+            local green = Color3.new(0, 1, 0)
+            local blue = Color3.new(0, 0, 1)
+
+            local function approx(a, b, eps)
+                assert(math.abs(a - b) < (eps or 1e-5), string.format("%g ~= %g", a, b))
+            end
+
+            -- Luminance basics
+            approx(black:GetLuminance(), 0)
+            approx(white:GetLuminance(), 1)
+            approx(red:GetLuminance(), 0.2126)
+            approx(green:GetLuminance(), 0.7152)
+            approx(blue:GetLuminance(), 0.0722)
+            -- sRGB linear segment (<= 0.04045)
+            local dark = Color3.new(0.04045, 0.04045, 0.04045)
+            approx(dark:GetLuminance(), 0.04045 / 12.92, 1e-6)
+            -- HDR clamping to [0, 1]
+            local hdr = Color3.new(2.5, -0.5, 1.2)
+            approx(hdr:GetLuminance(), Color3.new(1, 0, 1):GetLuminance(), 1e-6)
+
+            -- Contrast ratio
+            approx(black:GetContrastRatio(white), 21)
+            approx(white:GetContrastRatio(black), 21)
+            approx(red:GetContrastRatio(red), 1)
+            approx(red:GetContrastRatio(blue), blue:GetContrastRatio(red), 1e-9)
+
+            -- GetContrastingColor defaults (black vs white)
+            assert(black:GetContrastingColor() == white)
+            assert(white:GetContrastingColor() == black)
+            assert(Color3.new(0.9, 0.9, 0.9):GetContrastingColor() == black)
+            assert(Color3.new(0.1, 0.1, 0.1):GetContrastingColor() == white)
+
+            -- Custom candidates
+            local mid = Color3.new(0.5, 0.5, 0.5)
+            local c1 = Color3.new(0.4, 0.4, 0.4)
+            local c2 = Color3.new(0.0, 0.0, 0.0)
+            assert(mid:GetContrastingColor(c1, c2) == c2)
+
+            -- Tie-breaking returns the first candidate
+            local grayA = Color3.new(0.2, 0.2, 0.2)
+            local grayB = Color3.new(0.2, 0.2, 0.2)
+            assert(white:GetContrastingColor(grayA, grayB) == grayA)
+            -- Two distinct colors with identical luminance: tie returns first
+            local t1 = Color3.new(0.5, 0.5, 0.5)
+            local t2 = Color3.new(0.5, 0.5, 0.5)
+            assert(black:GetContrastingColor(t1, t2) == t1)
+            local tie1 = Color3.new(0, 0, 0)
+            local tie2 = Color3.new(1, 1, 1)
+            -- Exact luminance where contrast(L, 0) == contrast(1, L): (L+0.05)/0.05 == 1.05/(L+0.05) => L = sqrt(0.0525) - 0.05 ~= 0.1791287847
+            local midL = Color3.new(0.4603133, 0.4603133, 0.4603133)
+            local r1 = midL:GetContrastRatio(tie1)
+            local r2 = midL:GetContrastRatio(tie2)
+            assert(math.abs(r1 - r2) < 1e-3)
+            -- Exact tie using identical candidates with different RGB but same luminance (HDR clamped)
+            local hdrWhite1 = Color3.new(1, 1, 1)
+            local hdrWhite2 = Color3.new(2, 2, 2)
+            assert(black:GetContrastingColor(hdrWhite1, hdrWhite2) == hdrWhite1)
+            assert(black:GetContrastingColor(hdrWhite2, hdrWhite1) == hdrWhite2)
+            "#,
+        )
+        .exec()
+        .unwrap();
     }
 }
 

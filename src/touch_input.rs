@@ -259,6 +259,35 @@ fn wheel(delta: Vec2, phase: TouchPhase) -> Event {
     Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase, modifiers: Modifiers::NONE }
 }
 
+/// Coalesces consecutive `Event::Touch { phase: TouchPhase::Move, .. }` events
+/// per `TouchId` within a frame while preserving exact ordering around
+/// `Start` / `End` / `Cancel` events for each finger.
+pub fn coalesce_touch_moves(events: &mut Vec<Event>) {
+    if events.len() <= 1 {
+        return;
+    }
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    let mut last_move: std::collections::HashMap<TouchId, usize> = std::collections::HashMap::new();
+    for ev in events.drain(..) {
+        match ev {
+            Event::Touch { id, phase: TouchPhase::Move, .. } => {
+                if let Some(&idx) = last_move.get(&id) {
+                    out[idx] = ev;
+                } else {
+                    last_move.insert(id, out.len());
+                    out.push(ev);
+                }
+            }
+            Event::Touch { id, .. } => {
+                last_move.remove(&id);
+                out.push(ev);
+            }
+            other => out.push(other),
+        }
+    }
+    *events = out;
+}
+
 impl Touch {
     /// Whether the zones describe the frame that just ended.
     fn zones_fresh(&self, frame_no: u64) -> bool {
@@ -302,6 +331,7 @@ impl Touch {
             }
             return;
         }
+        coalesce_touch_moves(&mut raw.events);
         let mut out: Vec<Event> = Vec::with_capacity(raw.events.len() + 8);
         // Pointer events in a batch with touch events (or while a finger is
         // down) are egui-winit's stand-ins for the finger: ours replace them.
@@ -1150,5 +1180,55 @@ mod tests {
         assert!(out.iter().any(|e| matches!(e, Event::PointerGone)), "{out:?}");
         assert!(out.iter().any(|e| matches!(e, Event::WindowFocused(false))), "{out:?}");
         assert!(!t.any() && t.held.is_empty() && t.pointer.is_none());
+    }
+
+    #[test]
+    fn coalesces_90hz_move_storm_for_game_fingers() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.zones = Zones {
+            viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0)),
+            playing: true,
+            game: true,
+            frame: 1,
+            ..Default::default()
+        };
+        let events = vec![
+            touch(1, TouchPhase::Start, Pos2::new(100.0, 300.0)),
+            touch(1, TouchPhase::Move, Pos2::new(110.0, 300.0)),
+            touch(1, TouchPhase::Move, Pos2::new(120.0, 300.0)),
+            touch(1, TouchPhase::Move, Pos2::new(135.0, 300.0)),
+            touch(1, TouchPhase::Move, Pos2::new(150.0, 300.0)),
+        ];
+        let out = run(&mut t, &ctx, events);
+        assert!(out.is_empty(), "{out:?}");
+        let got = t.take_game_events();
+        assert_eq!(got.len(), 2, "expected Start + 1 coalesced Move, got {got:?}");
+        assert_eq!(got[0].phase, TouchPhase::Start);
+        assert_eq!(got[1].phase, TouchPhase::Move);
+        assert_eq!(got[1].pos, Pos2::new(150.0, 300.0));
+    }
+
+    #[test]
+    fn thumbstick_releases_cleanly_on_cancel_and_play_stop() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.zones = play_zones_for_tests();
+        let at = t.zones.stick.unwrap().center();
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, at)]);
+        let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, at + Vec2::new(0.0, -50.0))]);
+        assert!(out.iter().any(|e| matches!(e, Event::Key { key: Key::W, pressed: true, .. })));
+        // Cancel releases stick and W key cleanly.
+        let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::Cancel, at + Vec2::new(0.0, -50.0))]);
+        assert!(out.iter().any(|e| matches!(e, Event::Key { key: Key::W, pressed: false, .. })));
+        assert!(t.stick.is_none() && t.held.is_empty());
+        // Holding stick while Play stops releases W key on next tick.
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Start, at)]);
+        run(&mut t, &ctx, vec![touch(2, TouchPhase::Move, at + Vec2::new(50.0, 0.0))]);
+        assert!(t.held.contains(&Key::D));
+        t.zones.playing = false;
+        let out = run(&mut t, &ctx, vec![]);
+        assert!(out.iter().any(|e| matches!(e, Event::Key { key: Key::D, pressed: false, .. })));
+        assert!(t.stick.is_none() && t.held.is_empty());
     }
 }

@@ -8,13 +8,12 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
 use crate::app::Editor;
 use rustudio_core::doc::{DocKind, Document};
 use crate::icons;
-use rustudio_engine::theme;
 
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 14.0;
@@ -303,26 +302,28 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
 
 /// Draws a compact rounded checkbox (filled with checkmark when checked, hollow when unchecked).
 fn paint_checkbox(painter: &egui::Painter, rect: Rect, checked: bool) {
+    let pal = crate::studio_ui::theme::current();
     if checked {
-        painter.rect_filled(rect, 2.5, theme::SELECT);
+        painter.rect_filled(rect, 3.0, pal.accent);
         let c = rect.center();
         let w = rect.width();
         let h = rect.height();
         let p0 = Pos2::new(c.x - w * 0.28, c.y + h * 0.02);
         let p1 = Pos2::new(c.x - w * 0.06, c.y + h * 0.25);
         let p2 = Pos2::new(c.x + w * 0.30, c.y - h * 0.24);
-        let stroke = Stroke::new(1.6, Color32::WHITE);
+        let stroke = Stroke::new(1.6, pal.text_on_accent);
         painter.line_segment([p0, p1], stroke);
         painter.line_segment([p1, p2], stroke);
     } else {
-        painter.rect_filled(rect, 2.5, theme::PANEL_DARK);
-        painter.rect_stroke(rect, 2.5, Stroke::new(1.2, theme::TEXT_DIM), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 3.0, pal.input_bg);
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.2, pal.border_strong), egui::StrokeKind::Inside);
     }
 }
 
 impl Editor {
     pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("explorer_build");
+        let pal = crate::studio_ui::theme::current();
         // The keyboard belongs to the Explorer after a click in it.
         let panel = ui.max_rect();
         if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None }) {
@@ -338,7 +339,7 @@ impl Editor {
             use rustudio_engine::runtime::Side;
             let mut pick = showing;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("View").small().color(theme::TEXT_DIM));
+                ui.label(RichText::new("View").small().color(pal.text_muted));
                 let r = ui
                     .selectable_value(&mut pick, Side::Server, "Server")
                     .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
@@ -353,17 +354,20 @@ impl Editor {
             }
         }
         ui.horizontal(|ui| {
+            let row_avail_w = ui.available_width().max(96.0);
+            let compact_hdr = row_avail_w < 190.0;
+            ui.spacing_mut().item_spacing.x = if compact_hdr { 3.0 } else { 4.0 };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = self.explorer.multi_select;
-                let text_col = if active { Color32::WHITE } else { theme::TEXT };
+                let text_col = if active { pal.text_on_accent } else { pal.text };
                 let label_galley = ui.painter().layout_no_wrap(
                     "Multi".to_string(),
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(if compact_hdr { 11.0 } else { 12.0 }),
                     text_col,
                 );
-                let box_sz = 11.0;
-                let pad_x = 6.0;
-                let gap = 4.0;
+                let box_sz = if compact_hdr { 10.0 } else { 11.0 };
+                let pad_x = if compact_hdr { 4.0 } else { 6.0 };
+                let gap = if compact_hdr { 3.0 } else { 4.0 };
                 let btn_w = pad_x + box_sz + gap + label_galley.size().x + pad_x;
                 let btn_h = ui.spacing().interact_size.y.max(20.0);
                 let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
@@ -371,19 +375,19 @@ impl Editor {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Toggle multi-select mode (tap rows to add/remove from selection)");
                 let btn_fill = if active {
-                    theme::ACCENT
+                    pal.accent
                 } else if btn_resp.hovered() {
-                    theme::ACTIVE_TAB
+                    pal.pill_hover
                 } else {
-                    theme::PANEL_ALT
+                    pal.pill_bg
                 };
                 let btn_stroke = if active {
-                    Stroke::new(1.0, theme::SELECT)
+                    Stroke::new(1.0, pal.accent)
                 } else {
-                    Stroke::new(1.0, theme::DIVIDER)
+                    Stroke::new(1.0, pal.border)
                 };
-                ui.painter().rect_filled(btn_rect, 3.0, btn_fill);
-                ui.painter().rect_stroke(btn_rect, 3.0, btn_stroke, egui::StrokeKind::Inside);
+                ui.painter().rect_filled(btn_rect, 4.0, btn_fill);
+                ui.painter().rect_stroke(btn_rect, 4.0, btn_stroke, egui::StrokeKind::Inside);
                 let cb_rect = Rect::from_center_size(
                     Pos2::new(btn_rect.min.x + pad_x + box_sz * 0.5, btn_rect.center().y),
                     Vec2::splat(box_sz),
@@ -399,10 +403,11 @@ impl Editor {
                     self.explorer.multi_select = !self.explorer.multi_select;
                 }
 
+                let search_w = (ui.available_width() - 2.0).max(40.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.explorer.filter)
                         .hint_text("Search")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(search_w),
                 );
                 self.ui_rects.insert("explorer.search", r.rect);
                 // An "x" inside the box's right end clears the search.
@@ -413,7 +418,7 @@ impl Editor {
                     );
                     let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
                     let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
-                    let col = if x.hovered() { Color32::WHITE } else { theme::TEXT_DIM };
+                    let col = if x.hovered() { pal.text } else { pal.text_muted };
                     rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
                     self.ui_rects.insert("explorer.search_clear", x_rect);
                     if x.clicked() {
@@ -425,10 +430,10 @@ impl Editor {
         if self.explorer.multi_select {
             ui.add_space(2.0);
             egui::Frame::new()
-                .fill(theme::PANEL_DARK)
-                .stroke(Stroke::new(1.0, theme::SELECT_BG))
-                .corner_radius(3.0)
-                .inner_margin(egui::Margin::symmetric(6, 2))
+                .fill(pal.panel_alt)
+                .stroke(Stroke::new(1.0, pal.accent))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let count = self.game.doc.selection.len();
@@ -436,13 +441,13 @@ impl Editor {
                             RichText::new(format!("{count} selected"))
                                 .small()
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let done = ui.add(
-                                egui::Button::new(RichText::new("Done").small().strong().color(Color32::WHITE))
-                                    .fill(theme::ACCENT)
-                                    .corner_radius(3.0),
+                                egui::Button::new(RichText::new("Done").small().strong().color(pal.text_on_accent))
+                                    .fill(pal.accent)
+                                    .corner_radius(4.0),
                             );
                             self.ui_rects.insert("explorer.multi_done", done.rect);
                             if done.clicked() {
@@ -453,10 +458,10 @@ impl Editor {
                                 egui::Button::new(
                                     RichText::new("Clear")
                                         .small()
-                                        .color(if count > 0 { theme::TEXT } else { theme::TEXT_DIM }),
+                                        .color(if count > 0 { pal.text } else { pal.text_dim }),
                                 )
-                                .fill(theme::PANEL_ALT)
-                                .corner_radius(3.0),
+                                .fill(pal.pill_bg)
+                                .corner_radius(4.0),
                             );
                             self.ui_rects.insert("explorer.multi_clear", clear.rect);
                             if clear.clicked() {
@@ -485,19 +490,28 @@ impl Editor {
             | (u8::from(vis_prefs.show_hidden) << 1)
             | (u8::from(vis_prefs.show_core_gui) << 2)
             | (u8::from(vis_prefs.show_plugin_gui) << 3);
-        let key = (
-            self.game.doc.id,
-            self.game.doc.tree_revision,
-            expanded_key(&self.explorer),
-            vis_bits,
-            self.explorer.filter.clone(),
-        );
+        let exp_key = expanded_key(&self.explorer);
         let rows = match &self.explorer.rows_cache {
-            Some((k, rows)) if *k == key => rows.clone(),
+            Some((k, rows))
+                if k.0 == self.game.doc.id
+                    && k.1 == self.game.doc.tree_revision
+                    && k.2 == exp_key
+                    && k.3 == vis_bits
+                    && k.4 == self.explorer.filter =>
+            {
+                rows.clone()
+            }
             _ => {
                 let _p = rustudio_core::bench::scope("explorer_rebuild");
                 let (rows, forced) = flatten(&self.game.doc, &self.explorer);
                 let rows = std::rc::Rc::new(rows);
+                let key = (
+                    self.game.doc.id,
+                    self.game.doc.tree_revision,
+                    exp_key,
+                    vis_bits,
+                    self.explorer.filter.clone(),
+                );
                 self.explorer.forced_open = forced;
                 self.explorer.rows_cache = Some((key, rows.clone()));
                 rows
@@ -551,10 +565,12 @@ impl Editor {
                     row_w = needed;
                 }
             }
+            let sel_set: Option<HashSet<Ref>> = (self.game.doc.selection.len() > 8)
+                .then(|| self.game.doc.selection.iter().copied().collect());
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, row_w, &mut actions);
+                self.explorer_row(ui, r, depth, i, row_w, sel_set.as_ref(), &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + ROW_H))));
                 self.hud.explorer_rows += 1;
             }
@@ -578,12 +594,12 @@ impl Editor {
         self.explorer.offset = out.state.offset.y;
         self.explorer.view_h = out.inner_rect.height();
         let (vis_top, vis_bottom) = (out.inner_rect.min.y, out.inner_rect.max.y);
-        self.explorer.row_rects = drawn.clone();
         self.explorer.visible = drawn
-            .into_iter()
+            .iter()
             .filter(|(_, r)| r.min.y >= vis_top - 0.5 && r.max.y <= vis_bottom + 0.5)
-            .map(|(r, _)| r)
+            .map(|(r, _)| *r)
             .collect();
+        self.explorer.row_rects = drawn;
         for a in actions {
             self.apply_row_action(a, &rows);
         }
@@ -658,7 +674,8 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_w: f32, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, sel_set: Option<&HashSet<Ref>>, actions: &mut Vec<RowAction>) {
+        let pal = crate::studio_ui::theme::current();
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
         };
@@ -671,7 +688,10 @@ impl Editor {
         });
         let parent = inst.parent();
         let has_children = !inst.children().is_empty();
-        let selected = self.game.doc.selection.contains(&r);
+        let selected = match sel_set {
+            Some(set) => set.contains(&r),
+            None => self.game.doc.selection.contains(&r),
+        };
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, ROW_H), Sense::click_and_drag());
@@ -695,9 +715,11 @@ impl Editor {
             drop_at(pos.y)
         });
         if selected {
-            painter.rect_filled(rect, 0.0, theme::SELECT_BG);
+            painter.rect_filled(rect, 3.0, pal.explorer_selected);
         } else if resp.hovered() || drop.is_some() {
-            painter.rect_filled(rect, 0.0, theme::HOVER_BG);
+            painter.rect_filled(rect, 3.0, pal.hover);
+        } else if row_idx % 2 == 1 {
+            painter.rect_filled(rect, 0.0, pal.explorer_row_alt);
         }
         let left_pad = if cfg!(target_os = "android") { 8.0 } else { 4.0 };
         let cb_w = if self.explorer.multi_select { 18.0 } else { 0.0 };
@@ -711,12 +733,12 @@ impl Editor {
         let x0 = rect.min.x + left_pad + cb_w + depth as f32 * INDENT;
         match drop {
             Some(Drop::Into) => {
-                painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                painter.rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
             }
             Some(d) => {
                 let y = if d == Drop::Above { rect.min.y + 1.0 } else { rect.max.y - 1.0 };
-                painter.line_segment([Pos2::new(x0, y), Pos2::new(rect.max.x - 4.0, y)], Stroke::new(2.0, theme::ACCENT));
-                painter.circle_filled(Pos2::new(x0, y), 3.0, theme::ACCENT);
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(rect.max.x - 4.0, y)], Stroke::new(2.0, pal.accent));
+                painter.circle_filled(Pos2::new(x0, y), 3.0, pal.accent);
             }
             None => {}
         }
@@ -735,7 +757,7 @@ impl Editor {
         let tri_rect = Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0));
         if has_children {
             let glyph = if expanded { "caret-down-filled" } else { "caret-right-filled" };
-            rustudio_engine::ti::paint(&painter, tri_rect, glyph, theme::TEXT_DIM);
+            rustudio_engine::ti::paint(&painter, tri_rect, glyph, pal.text_muted);
         }
         let icon_rect = Rect::from_center_size(Pos2::new(x0 + 22.0, rect.center().y), Vec2::splat(16.0));
         if !icons::paint_part_icon(&painter, icon_rect, &class, shape) {
@@ -743,19 +765,31 @@ impl Editor {
         }
         let text_pos = Pos2::new(x0 + 34.0, rect.center().y);
         // The "+" just right of the name while the row is hovered (Studio's quick insert).
-        let label = if name.is_empty() { format!("({class})") } else { name.clone() };
-        let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::TEXT).size().x);
-        let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - 10.0);
-        let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+        // Only measure text width when the row is actually hot so we don't lay out every
+        // visible row's name twice per frame.
+        let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
         let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
-        let row_hot = (ui.rect_contains_pointer(rect) || (touch_mode && selected))
+        let row_hot = show_plus
+            && (ui.rect_contains_pointer(rect) || (touch_mode && selected))
             && !egui::DragAndDrop::has_any_payload(ui.ctx());
-        let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
+        let (plus_rect, plus) = if row_hot {
+            let label = if name.is_empty() { format!("({class})") } else { name.clone() };
+            let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), pal.text).size().x);
+            let vis_right = rect.max.x.min(ui.clip_rect().max.x);
+            let plus_x = (text_pos.x + name_w + 6.0 + 8.0)
+                .min(vis_right - 10.0)
+                .max(rect.min.x + 10.0);
+            let pr = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+            let resp = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
+            (pr, Some(resp))
+        } else {
+            (Rect::NOTHING, None)
+        };
         if let Some(p) = &plus {
             if p.hovered() {
-                painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::ACTIVE_TAB);
+                painter.rect_filled(plus_rect.expand(1.0), 4.0, pal.pill_hover);
             }
-            rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { Color32::WHITE } else { theme::TEXT });
+            rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { pal.text } else { pal.text_muted });
             self.explorer.plus_rect = Some((r, plus_rect));
         }
 
@@ -785,9 +819,24 @@ impl Editor {
                 self.explorer.renaming = Some((r, text));
             }
         } else {
-            let color = if selected { Color32::WHITE } else { theme::TEXT };
-            let (label, col) = if name.is_empty() { (format!("({class})"), theme::TEXT_DIM) } else { (name.clone(), color) };
-            painter.text(text_pos, egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+            let color = if selected { pal.selection_text } else { pal.text };
+            let (label, col) = if name.is_empty() { (format!("({class})"), pal.text_dim) } else { (name.clone(), color) };
+            let text_max_x = if plus.is_some() {
+                (plus_rect.min.x - 4.0).max(text_pos.x)
+            } else {
+                (rect.max.x - 4.0).max(text_pos.x)
+            };
+            let text_clip = Rect::from_min_max(
+                Pos2::new(text_pos.x, rect.min.y),
+                Pos2::new(text_max_x, rect.max.y),
+            );
+            painter.with_clip_rect(text_clip).text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                col,
+            );
         }
 
         // Interaction.
@@ -827,7 +876,7 @@ impl Editor {
         }
         // A Toolbox card dropped on this row: inserted into it.
         if resp.dnd_hover_payload::<crate::toolbox::ui::ToolboxDrag>().is_some() {
-            painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, rustudio_engine::theme::SELECT), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
         }
         // (egui's dnd_release_payload takes whatever payload there is, of
         // any type: ask only for the kind being carried, or an Explorer drag
@@ -873,7 +922,30 @@ impl Editor {
                 actions.push(RowAction::Action("paste_into"));
                 ui.close();
             }
-            ui.add_enabled_ui(false, |ui| ui.menu_button("Copy As", |_| {}));
+            ui.menu_button("Copy As", |ui| {
+                if item(ui, "Copy Name", true) {
+                    ui.ctx().copy_text(name.clone());
+                    actions.push(RowAction::Notify(format!("Copied Name: {name}")));
+                    ui.close();
+                }
+                if item(ui, "Copy Full Name", true) {
+                    let full = format_full_name(&self.game.doc, r);
+                    ui.ctx().copy_text(full.clone());
+                    actions.push(RowAction::Notify(format!("Copied Full Name: {full}")));
+                    ui.close();
+                }
+                if item(ui, "Copy Luau Path", true) {
+                    let luau = format_luau_path(&self.game.doc, r);
+                    ui.ctx().copy_text(luau.clone());
+                    actions.push(RowAction::Notify(format!("Copied Luau Path: {luau}")));
+                    ui.close();
+                }
+                if item(ui, "Copy ClassName", true) {
+                    ui.ctx().copy_text(class.clone());
+                    actions.push(RowAction::Notify(format!("Copied ClassName: {class}")));
+                    ui.close();
+                }
+            });
             ui.separator();
             if item(ui, "Duplicate", true) {
                 actions.push(RowAction::Action("duplicate"));
@@ -900,13 +972,33 @@ impl Editor {
                 actions.push(RowAction::Action("ungroup"));
                 ui.close();
             }
-            ui.add_enabled_ui(false, |ui| ui.menu_button("Solid Modeling", |_| {}));
+            let can_union = self.can_csg_combine();
+            let can_negate = self.can_csg_negate();
+            let can_separate = self.can_csg_separate();
+            ui.menu_button("Solid Modeling", |ui| {
+                if item(ui, "Union", can_union) {
+                    actions.push(RowAction::CsgUnion);
+                    ui.close();
+                }
+                if item(ui, "Intersect", can_union) {
+                    actions.push(RowAction::CsgIntersect);
+                    ui.close();
+                }
+                if item(ui, "Negate", can_negate) {
+                    actions.push(RowAction::CsgNegate);
+                    ui.close();
+                }
+                if item(ui, "Separate", can_separate) {
+                    actions.push(RowAction::CsgSeparate);
+                    ui.close();
+                }
+            });
             ui.menu_button("Insert", |ui| {
                 if item(ui, "Insert Part", true) {
                     actions.push(RowAction::Insert("Part", r));
                     ui.close();
                 }
-                if item(ui, "Insert Object…", true) {
+                if item(ui, "Insert Object...", true) {
                     let at = resp
                         .interact_pointer_pos()
                         .or_else(|| ui.ctx().pointer_latest_pos())
@@ -924,22 +1016,45 @@ impl Editor {
                     actions.push(RowAction::SelectChildren(r));
                     ui.close();
                 }
+                if item(ui, "Expand All", has_children) {
+                    actions.push(RowAction::ExpandAll(r));
+                    ui.close();
+                }
+                if item(ui, "Collapse All", has_children) {
+                    actions.push(RowAction::CollapseAll(r));
+                    ui.close();
+                }
             });
             ui.separator();
             if item(ui, "Zoom to", true) {
                 actions.push(RowAction::Action("focus"));
                 ui.close();
             }
-            item(ui, "Show Orientation Indicator", false);
             ui.separator();
-            item(ui, "Convert to Package", false);
+            let can_export_selection = can_export_explorer_row(
+                &self.game.doc,
+                &self.game.scene,
+                &self.game.doc.selection,
+                r,
+                selected,
+                self.explorer.multi_select,
+            );
             ui.menu_button("Save / Export", |ui| {
-                if item(ui, "Save to Roblox…", true) {
+                if item(ui, "Save to Roblox...", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
-                if item(ui, "Save to File…", true) {
+                if item(ui, "Save to File...", true) {
                     actions.push(RowAction::SaveSelection);
+                    ui.close();
+                }
+                ui.separator();
+                if item(ui, "Export Selection as .obj...", can_export_selection) {
+                    actions.push(RowAction::ExportSelectionObj);
+                    ui.close();
+                }
+                if item(ui, "Export Selection as .glb...", can_export_selection) {
+                    actions.push(RowAction::ExportSelectionGlb);
                     ui.close();
                 }
             });
@@ -1025,6 +1140,8 @@ impl Editor {
                 self.insert_from_file_into(Some(parent));
             }
             RowAction::SaveSelection => self.save_selection(),
+            RowAction::ExportSelectionObj => self.export_selection_obj(),
+            RowAction::ExportSelectionGlb => self.export_selection_glb(),
             RowAction::SaveSelectionToRoblox => {
                 let refs = self.game.doc.selection.clone();
                 if refs.is_empty() {
@@ -1036,7 +1153,9 @@ impl Editor {
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| "Model".to_string());
                     let asset_type = if refs.len() == 1
-                        && first_inst.is_some_and(|i| i.class.as_str() == "KeyframeSequence")
+                        && first_inst.is_some_and(|i| {
+                            matches!(i.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                        })
                     {
                         "Animation"
                     } else {
@@ -1060,8 +1179,126 @@ impl Editor {
             RowAction::OpenScript(r) => {
                 self.open_script.push(r);
             }
+            RowAction::Notify(msg) => {
+                self.info(msg);
+            }
+            RowAction::ExpandAll(r) => {
+                let mut stack = vec![r];
+                while let Some(cur) = stack.pop() {
+                    if let Some(inst) = self.game.doc.dom.get_by_ref(cur) {
+                        if !inst.children().is_empty() {
+                            self.explorer.expanded.insert(cur);
+                            stack.extend_from_slice(inst.children());
+                        }
+                    }
+                }
+            }
+            RowAction::CollapseAll(r) => {
+                let mut stack = vec![r];
+                while let Some(cur) = stack.pop() {
+                    self.explorer.expanded.remove(&cur);
+                    if let Some(inst) = self.game.doc.dom.get_by_ref(cur) {
+                        stack.extend_from_slice(inst.children());
+                    }
+                }
+            }
+            RowAction::CsgUnion => self.csg_combine(false),
+            RowAction::CsgIntersect => self.csg_combine(true),
+            RowAction::CsgNegate => self.csg_negate(),
+            RowAction::CsgSeparate => self.csg_separate(),
         }
     }
+}
+
+/// Returns true if the effective Explorer selection for right-clicked row `r`
+/// contains at least one exportable 3D world part in `scene`.
+fn can_export_explorer_row(
+    doc: &Document,
+    scene: &rustudio_render::scene::Scene,
+    selection: &[Ref],
+    r: Ref,
+    selected: bool,
+    multi_select: bool,
+) -> bool {
+    if selected {
+        return crate::export_3d::selection_has_parts(doc, scene, selection);
+    }
+    if multi_select && !selection.is_empty() {
+        let mut effective = selection.to_vec();
+        effective.push(r);
+        return crate::export_3d::selection_has_parts(doc, scene, &effective);
+    }
+    crate::export_3d::selection_has_parts(doc, scene, &[r])
+}
+
+/// Formats an instance's full dot-separated path (e.g. `game.Workspace.Model.Part`).
+pub fn format_full_name(doc: &Document, r: Ref) -> String {
+    let root = doc.dom.root_ref();
+    if r == root {
+        return "game".to_string();
+    }
+    let mut chain = Vec::new();
+    let mut cur = r;
+    let mut guard = 0;
+    while cur.is_some() && cur != root && guard < 256 {
+        let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+        chain.push(inst.name.as_str());
+        cur = inst.parent();
+        guard += 1;
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        "game".to_string()
+    } else {
+        format!("game.{}", chain.join("."))
+    }
+}
+
+fn escape_luau_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a valid Luau path expression to `r`
+/// (e.g. `game:GetService("Workspace"):WaitForChild("Model"):WaitForChild("Part")`).
+pub fn format_luau_path(doc: &Document, r: Ref) -> String {
+    let root = doc.dom.root_ref();
+    if r == root {
+        return "game".to_string();
+    }
+    let mut chain: Vec<(&str, &str)> = Vec::new();
+    let mut cur = r;
+    let mut guard = 0;
+    while cur.is_some() && cur != root && guard < 256 {
+        let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+        chain.push((inst.name.as_str(), inst.class.as_str()));
+        cur = inst.parent();
+        guard += 1;
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        return "game".to_string();
+    }
+    let (first_name, first_class) = chain[0];
+    let mut out = if rustudio_core::doc::is_service(first_class) {
+        format!("game:GetService(\"{}\")", escape_luau_str(first_class))
+    } else {
+        format!("game:WaitForChild(\"{}\")", escape_luau_str(first_name))
+    };
+    for &(seg_name, _) in &chain[1..] {
+        out.push_str(&format!(":WaitForChild(\"{}\")", escape_luau_str(seg_name)));
+    }
+    out
 }
 
 enum RowAction {
@@ -1077,9 +1314,18 @@ enum RowAction {
     GroupFolder,
     SaveSelection,
     SaveSelectionToRoblox,
+    ExportSelectionObj,
+    ExportSelectionGlb,
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),
+    Notify(String),
+    ExpandAll(Ref),
+    CollapseAll(Ref),
+    CsgUnion,
+    CsgIntersect,
+    CsgNegate,
+    CsgSeparate,
 }
 
 #[cfg(test)]
@@ -1156,5 +1402,47 @@ mod tests {
         assert!(combined.contains(&enemy));
         assert!(!combined.contains(&wedge));
         assert!(!combined.contains(&folder));
+    }
+
+    #[test]
+    fn copy_as_full_name_and_luau_path() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("My Model"));
+        let part = doc.insert(model, InstanceBuilder::new("Part").with_name("Door \"A\""));
+
+        assert_eq!(format_full_name(&doc, doc.dom.root_ref()), "game");
+        assert_eq!(format_full_name(&doc, ws), "game.Workspace");
+        assert_eq!(format_full_name(&doc, part), r#"game.Workspace.My Model.Door "A""#);
+
+        assert_eq!(format_luau_path(&doc, doc.dom.root_ref()), "game");
+        assert_eq!(format_luau_path(&doc, ws), r#"game:GetService("Workspace")"#);
+        assert_eq!(
+            format_luau_path(&doc, part),
+            r#"game:GetService("Workspace"):WaitForChild("My Model"):WaitForChild("Door \"A\"")"#
+        );
+    }
+
+    #[test]
+    fn explorer_export_selection_enables_only_when_row_has_parts() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        let base_part = doc.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        let folder_with_mesh = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Props"));
+        let mesh_part = doc.insert(folder_with_mesh, InstanceBuilder::new("MeshPart").with_name("Crate"));
+        let empty_folder = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Empty"));
+        let script = doc.insert(ws, InstanceBuilder::new("Script").with_name("Init"));
+        let mut scene = rustudio_render::scene::Scene::default();
+        scene.sync(&mut doc);
+
+        assert!(can_export_explorer_row(&doc, &scene, &[], model, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], base_part, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], folder_with_mesh, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], mesh_part, false, false));
+        assert!(!can_export_explorer_row(&doc, &scene, &[], empty_folder, false, false));
+        assert!(!can_export_explorer_row(&doc, &scene, &[], script, false, false));
+        // Multi-selecting an empty folder alongside an already-selected part stays enabled.
+        assert!(can_export_explorer_row(&doc, &scene, &[base_part], empty_folder, false, true));
     }
 }

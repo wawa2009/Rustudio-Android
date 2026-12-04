@@ -2608,6 +2608,9 @@ fn index_routed(
         routes::Special::Parent => return inst_value(lua, parent),
         routes::Special::ScriptEnabled => return Ok(Value::Boolean(script_enabled_here(lua, r)?)),
     }
+    if class == "DataModel" && key == "ServerRegion" {
+        return Ok(Value::String(lua.create_string("Local")?));
+    }
     match rt.disp {
         // Callbacks can only be set by game scripts: Studio's __index (Luau
         // bridge) refuses to read one, set or not. CoreScripts
@@ -4064,6 +4067,11 @@ fn newindex_routed(
         "ClassName" => {
             return Err(rt_err(
                 "Unable to assign property ClassName. Property is read only",
+            ))
+        }
+        "ServerRegion" if class == "DataModel" => {
+            return Err(rt_err(
+                "Unable to assign property ServerRegion. Property is read only",
             ))
         }
         "OnInvoke" | "OnServerInvoke" | "OnClientInvoke" => {
@@ -5999,10 +6007,18 @@ end
 
 -- One module cache per identity: a command-bar require (identity 1) must
 -- not hand game scripts its result, and Studio runs the module again.
-local loaded_by, loading_by = {}, {}
+local loaded_by, loading_by, loading_stack_by = {}, {}, {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
+local CYCLIC_PLACEHOLDER_MT = {
+    __index = function()
+        error("Cannot access an exported field because it has a cyclic dependency", 0)
+    end,
+    __newindex = function()
+        error("Cannot access an exported field because it has a cyclic dependency", 0)
+    end,
+}
 -- Require by string (Luau's require-by-string, as Studio's own messages
 -- read): "./X" is a sibling of the requiring script, "../X" one level up,
 -- "@self/X" its child, "@game/Service/X" from the DataModel (estimated); ".." inside a
@@ -6088,31 +6104,64 @@ local function require_impl(m, script)
         error("Attempted to call require with invalid argument(s).", 0)
     end
     local ident = rs_identity()
-    local loaded, loading = loaded_by[ident], loading_by[ident]
+    local loaded, loading, loading_stack = loaded_by[ident], loading_by[ident], loading_stack_by[ident]
     if not loaded then
-        loaded, loading = {}, {}
-        loaded_by[ident], loading_by[ident] = loaded, loading
+        loaded, loading, loading_stack = {}, {}, {}
+        loaded_by[ident], loading_by[ident], loading_stack_by[ident] = loaded, loading, loading_stack
     end
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
     if v ~= nil then return (if v == NIL_RESULT then nil else v) end
+    local co = running()
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
-        -- that, like Roblox. The same thread asking again is a real cycle.
-        if loading[m] == running() then error("Requested module was required recursively", 0) end
+        -- that, like Roblox. The same thread asking again is a cycle.
+        local existing = loading[m]
+        if existing.thread == co then
+            local st = loading_stack[co]
+            local all_export, any_export, found = true, false, false
+            if st then
+                for i = #st, 1, -1 do
+                    local e = st[i].entry
+                    if e.uses_export then any_export = true else all_export = false end
+                    if st[i].mod == m then
+                        found = true
+                        break
+                    end
+                end
+            end
+            if found and all_export then
+                if not existing.placeholder then
+                    existing.placeholder = setmetatable({}, CYCLIC_PLACEHOLDER_MT)
+                end
+                return existing.placeholder
+            elseif any_export then
+                error("Cyclic dependencies are only supported if all modules in the cycle use export syntax", 0)
+            else
+                error("Requested module was required recursively", 0)
+            end
+        end
         while loading[m] do task.wait() end
         v = loaded[m]
         if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
         error("Requested module experienced an error while loading", 0)
     end
-    loading[m] = running()
-    local ok_load, f = pcall(rs_load_module, m)
+    local entry = { thread = co, uses_export = false, placeholder = nil }
+    loading[m] = entry
+    local ok_load, f, uses_export = pcall(rs_load_module, m)
     if not ok_load then
         loading[m] = nil
         loaded[m] = FAILED
         rs_output("module_error", tostring(f), nil)
         error("Requested module experienced an error while loading", 0)
     end
+    entry.uses_export = uses_export == true
+    local st = loading_stack[co]
+    if not st then
+        st = {}
+        loading_stack[co] = st
+    end
+    table.insert(st, { mod = m, entry = entry })
     local memoryCategory = __ac_scene_mem_begin(m)
     local mod_tb = nil
     local res = table.pack(xpcall(f, function(err)
@@ -6120,6 +6169,8 @@ local function require_impl(m, script)
         return err
     end))
     __ac_scene_mem_restore(memoryCategory)
+    table.remove(st)
+    if #st == 0 then loading_stack[co] = nil end
     loading[m] = nil
     local ok, r = res[1], res[2]
     if not ok then
@@ -6132,6 +6183,21 @@ local function require_impl(m, script)
     -- One value, which may be nil (a types-only module ends `return nil`);
     -- no return at all, or two values, is the error.
     if res.n ~= 2 then loaded[m] = FAILED; error("Module code did not return exactly one value", 0) end
+    if entry.placeholder then
+        if type(r) ~= "table" then
+            loaded[m] = FAILED
+            error("Cyclic dependencies are only supported if all modules in the cycle use export syntax", 0)
+        end
+        local ph = entry.placeholder
+        setmetatable(ph, nil)
+        for k, val in pairs(r) do
+            ph[k] = val
+        end
+        table.freeze(ph)
+        r = ph
+    elseif entry.uses_export and type(r) == "table" and not table.isfrozen(r) then
+        table.freeze(r)
+    end
     loaded[m] = if r == nil then NIL_RESULT else r
     return r
 end
@@ -6285,7 +6351,15 @@ fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit"] {
+        for f in [
+            "LuauCompileReuseLocalRegs",
+            "LuauCompileReuseLowersLimit",
+            "LuauExperimentalIfLocalSyntax",
+            "DebugLuauWhileLocalSyntax",
+            "LuauExportValueSyntax",
+            "LuauOptimizeExportTable",
+            "LuauExportedTypesParticipateInScc",
+        ] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
             }
@@ -6751,7 +6825,15 @@ impl Runtime {
         )?;
         let rs_load_module = lua.create_function(|lua, m: LInst| {
             let shared: Table = lua.named_registry_value("rustudio_shared")?;
-            compile_script(lua, m.0, &shared)
+            let uses_export = {
+                let w = world(lua)?;
+                match w.d().prop(m.0, "Source") {
+                    Some(Variant::String(s)) => module_uses_export_syntax(&s),
+                    _ => false,
+                }
+            };
+            let f = compile_script(lua, m.0, &shared)?;
+            Ok((f, uses_export))
         })?;
         let rs_index = lua.create_function(|lua, (this, key, atom): (LInst, mlua::LuaString, Option<i32>)| {
             let key = key.to_str()?;
@@ -8264,6 +8346,165 @@ fn native_drain(lua: &Lua) {
 }
 
 /// Compiles a script's Source with `script` bound in its own environment.
+/// Detects whether a Luau ModuleScript source uses Luau Modularity `export`
+/// value syntax (`export local`, `export const`, `export function`, or a
+/// type-only `export type` module with no `return`). Skips comments & strings.
+fn module_uses_export_syntax(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    fn match_long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+        if start >= bytes.len() || bytes[start] != b'[' {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'[' {
+            Some((j - start - 1, j + 1))
+        } else {
+            None
+        }
+    }
+
+    fn skip_long_bracket_body(bytes: &[u8], mut i: usize, eqs: usize) -> usize {
+        while i < bytes.len() {
+            if bytes[i] == b']' {
+                let mut j = i + 1;
+                let mut count = 0;
+                while j < bytes.len() && bytes[j] == b'=' && count < eqs {
+                    j += 1;
+                    count += 1;
+                }
+                if count == eqs && j < bytes.len() && bytes[j] == b']' {
+                    return j + 1;
+                }
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrevKind {
+        StmtBoundary,
+        ExprCont,
+        Other,
+    }
+
+    let mut prev = PrevKind::StmtBoundary;
+    let mut saw_export = false;
+    let mut has_export_type = false;
+    let mut has_return = false;
+
+    while i < len {
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments (-- or --[=[...]=])
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            if let Some((eqs, body_start)) = match_long_bracket(bytes, i) {
+                i = skip_long_bracket_body(bytes, body_start, eqs);
+            } else {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Long string [=[...]=]
+        if b == b'[' {
+            if let Some((eqs, body_start)) = match_long_bracket(bytes, i) {
+                i = skip_long_bracket_body(bytes, body_start, eqs);
+                saw_export = false;
+                prev = PrevKind::Other;
+                continue;
+            }
+        }
+        // Quoted or interpolated strings
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            saw_export = false;
+            prev = PrevKind::Other;
+            continue;
+        }
+        // Identifiers / keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if saw_export {
+                match ident {
+                    "local" | "const" | "function" => return true,
+                    "type" => {
+                        has_export_type = true;
+                        saw_export = false;
+                        prev = PrevKind::Other;
+                        continue;
+                    }
+                    _ => {
+                        saw_export = false;
+                    }
+                }
+            }
+            if ident == "export" && prev != PrevKind::ExprCont {
+                saw_export = true;
+                prev = PrevKind::Other;
+            } else {
+                if ident == "return" {
+                    has_return = true;
+                }
+                prev = match ident {
+                    "return" | "and" | "or" | "not" | "then" | "do" | "else" | "elseif" => {
+                        PrevKind::ExprCont
+                    }
+                    "end" => PrevKind::StmtBoundary,
+                    _ => PrevKind::Other,
+                };
+            }
+            continue;
+        }
+        // Multi-char operators / punctuation
+        saw_export = false;
+        if b == b';' {
+            prev = PrevKind::StmtBoundary;
+            i += 1;
+        } else if matches!(
+            b,
+            b'=' | b',' | b'(' | b'{' | b'[' | b'.' | b':' | b'+' | b'-' | b'*' | b'/' | b'%'
+                | b'^' | b'#' | b'<' | b'>' | b'~'
+        ) {
+            prev = PrevKind::ExprCont;
+            i += 1;
+        } else {
+            prev = PrevKind::Other;
+            i += 1;
+        }
+    }
+    has_export_type && !has_return
+}
+
 fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     let (source, name, core) = {
         let w = world(lua)?;
@@ -11788,6 +12029,291 @@ mod weld_offset_tests {
         rt.enter(World::new(d, RunMode::Play));
         rt.bind_globals().unwrap();
         rt.run_script_as(s, security::CORE);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn luau_beta_features_if_while_local_const() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                -- 1. if local & elseif local statements
+                local function lookup(k)
+                    local t = { a = { Name = "Alpha" }, b = { Name = "Beta" } }
+                    return t[k]
+                end
+
+                local out1 = nil
+                if local item = lookup("missing") then
+                    out1 = item.Name
+                elseif local item2 = lookup("b") then
+                    out1 = item2.Name
+                else
+                    out1 = "none"
+                end
+                assert(out1 == "Beta", "elseif local failed: " .. tostring(out1))
+
+                -- 2. if const statement
+                local out2 = nil
+                if const item = lookup("a") then
+                    out2 = item.Name
+                end
+                assert(out2 == "Alpha", "if const failed: " .. tostring(out2))
+
+                -- 3. if local / if const expressions
+                local name1 = if local p = lookup("a") then p.Name else "Unknown"
+                local name2 = if local p = lookup("missing") then p.Name else "Unknown"
+                local name3 = if const p = lookup("b") then p.Name else "Unknown"
+                local name4 = if const p = lookup("missing") then p.Name elseif const q = lookup("a") then q.Name else "Unknown"
+                assert(name1 == "Alpha", name1)
+                assert(name2 == "Unknown", name2)
+                assert(name3 == "Beta", name3)
+                assert(name4 == "Alpha", name4)
+
+                -- 4. while local with per-iteration closure capture, continue, break
+                local jobs = { 10, 20, 30, 40, 50 }
+                local closures = {}
+                while local job = table.remove(jobs, 1) do
+                    if job == 20 then
+                        continue
+                    end
+                    if job == 50 then
+                        break
+                    end
+                    table.insert(closures, function() return job end)
+                end
+                assert(#closures == 3, "expected 3 closures, got " .. tostring(#closures))
+                assert(closures[1]() == 10 and closures[2]() == 30 and closures[3]() == 40, "per-iteration capture failed")
+
+                -- 5. while const loop
+                local pending = { "x", "y", "z" }
+                local acc = ""
+                while const item = table.remove(pending, 1) do
+                    acc ..= item
+                end
+                assert(acc == "xyz", "while const failed: " .. acc)
+
+                print("OK")
+                "#.to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn luau_beta_features_export_values_and_cyclic_requires() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let rs = d.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+
+        // Basic export module
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("BasicExport").with_property(
+                "Source",
+                r#"
+                export type Pair = { number }
+                export local count = 0
+                export local a, b, c = 1, 2, 3
+                export local d
+                export const MAX_ITEMS = 10
+                export function double(v: number): number
+                    return v * 2
+                end
+                export function bump(): number
+                    count += 1
+                    return count
+                end
+                "#.to_string(),
+            ),
+        );
+
+        // Cyclic Even / Odd modules (both using export syntax)
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("Even").with_property(
+                "Source",
+                r#"
+                local Odd = require(script.Parent.Odd)
+                export const TAG = "EVEN"
+                export function isEven(n: number): boolean
+                    if n == 0 then return true end
+                    return Odd.isOdd(n - 1)
+                end
+                export function getOddRef()
+                    return Odd
+                end
+                "#.to_string(),
+            ),
+        );
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("Odd").with_property(
+                "Source",
+                r#"
+                local Even = require(script.Parent.Even)
+                export const TAG = "ODD"
+                export function isOdd(n: number): boolean
+                    if n == 0 then return false end
+                    return Even.isEven(n - 1)
+                end
+                export function getEvenRef()
+                    return Even
+                end
+                "#.to_string(),
+            ),
+        );
+
+        // Cyclic top-level field access error (read & write during init)
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("TopReadA").with_property(
+                "Source",
+                r#"
+                local B = require(script.Parent.TopReadB)
+                export const X = 42
+                export function getBResults()
+                    return B.readOk, B.readErr, B.writeOk, B.writeErr
+                end
+                "#.to_string(),
+            ),
+        );
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("TopReadB").with_property(
+                "Source",
+                r#"
+                local A = require(script.Parent.TopReadA)
+                export local readOk, readErr = pcall(function() return A.X end)
+                export local writeOk, writeErr = pcall(function() A.X = 99 end)
+                "#.to_string(),
+            ),
+        );
+
+        // Mixed cycle: ExportMixA (export) -> ManualMixB (manual return) -> ExportMixA
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("ExportMixA").with_property(
+                "Source",
+                r#"
+                local B = require(script.Parent.ManualMixB)
+                export const V = 1
+                "#.to_string(),
+            ),
+        );
+        d.dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript").with_name("ManualMixB").with_property(
+                "Source",
+                r#"
+                local A = require(script.Parent.ExportMixA)
+                return { a = A }
+                "#.to_string(),
+            ),
+        );
+
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                local RS = game:GetService("ReplicatedStorage")
+
+                -- 1. Basic export values + frozen export table
+                local Basic = require(RS.BasicExport)
+                assert(table.isfrozen(Basic), "Basic export table must be frozen")
+                assert(Basic.count == 0, "count=" .. tostring(Basic.count))
+                assert(Basic.a == 1 and Basic.b == 2 and Basic.c == 3, "multi export local failed")
+                assert(Basic.d == nil, "uninitialized export local should be nil")
+                assert(Basic.MAX_ITEMS == 10, "MAX_ITEMS=" .. tostring(Basic.MAX_ITEMS))
+                assert(Basic.double(21) == 42, "double(21) failed")
+                local mutOk = pcall(function() Basic.MAX_ITEMS = 99 end)
+                assert(not mutOk, "frozen export table should reject writes")
+
+                -- 2. Cyclic Even / Odd requires share the exact same completed frozen table
+                local Even = require(RS.Even)
+                local Odd = require(RS.Odd)
+                assert(table.isfrozen(Even), "Even export table must be frozen")
+                assert(table.isfrozen(Odd), "Odd export table must be frozen")
+                assert(rawequal(Even, Odd.getEvenRef()), "Even and Odd's cyclic Even ref must be identical")
+                assert(rawequal(Odd, Even.getOddRef()), "Odd and Even's cyclic Odd ref must be identical")
+                assert(Even.TAG == "EVEN" and Odd.TAG == "ODD")
+                assert(Even.isEven(0) == true)
+                assert(Even.isEven(4) == true)
+                assert(Even.isEven(5) == false)
+                assert(Odd.isOdd(5) == true)
+                assert(Odd.isOdd(6) == false)
+
+                -- 3. Accessing cyclic placeholder during initialization raises exact error
+                local TopReadA = require(RS.TopReadA)
+                local rOk, rErr, wOk, wErr = TopReadA.getBResults()
+                assert(not rOk and string.find(tostring(rErr), "Cannot access an exported field because it has a cyclic dependency", 1, true), "read err: " .. tostring(rErr))
+                assert(not wOk and string.find(tostring(wErr), "Cannot access an exported field because it has a cyclic dependency", 1, true), "write err: " .. tostring(wErr))
+                assert(TopReadA.X == 42)
+
+                -- 4. Mixed export/non-export cycle errors cleanly
+                local mixOk = pcall(require, RS.ExportMixA)
+                assert(not mixOk, "mixed export/manual cycle must fail")
+
+                print("OK")
+                "#.to_string(),
+            ),
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "OK"), "", "{out:?}");
+        // Verify the mixed-cycle error was logged to Output with the cyclic export syntax message
+        assert!(
+            out.iter().any(|(l, m)| *l == Level::Error && m.contains("Cyclic dependencies are only supported if all modules in the cycle use export syntax")),
+            "expected mixed-cycle error in output: {out:?}"
+        );
+    }
+
+    #[test]
+    fn luau_beta_features_server_region_and_color3_contrast() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                assert(game.ServerRegion == "Local", "ServerRegion=" .. tostring(game.ServerRegion))
+                local ok, err = pcall(function() game.ServerRegion = "US" end)
+                assert(not ok and string.find(tostring(err), "read only", 1, true), "expected read-only error: " .. tostring(err))
+
+                local black = Color3.new(0, 0, 0)
+                local white = Color3.new(1, 1, 1)
+                assert(math.abs(black:GetLuminance() - 0) < 1e-6)
+                assert(math.abs(white:GetLuminance() - 1) < 1e-6)
+                assert(math.abs(black:GetContrastRatio(white) - 21) < 1e-5)
+                assert(black:GetContrastingColor() == white)
+                assert(white:GetContrastingColor() == black)
+
+                print("OK")
+                "#.to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");

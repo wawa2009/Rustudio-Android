@@ -2577,7 +2577,8 @@ impl Editor {
                     .hint_text(hint)
                     .id(egui::Id::new("play_chat"));
                 if input_rect.is_some() {
-                    edit = edit.frame(egui::Frame::NONE).text_color(Color32::WHITE);
+                    let pal = crate::studio_ui::theme::current();
+                    edit = edit.frame(egui::Frame::NONE).text_color(pal.text_on_accent);
                 }
                 let r = ui.put(box_rect, edit);
                 if open_chat {
@@ -2635,15 +2636,23 @@ impl Editor {
         const SIDE: f32 = 16.0;
         const GAP: f32 = 12.0;
         const ICON: f32 = 24.0;
-        let white = Color32::WHITE;
+        let pal = crate::studio_ui::theme::current();
+        let fg = pal.text;
+        let bg = |a: u8| Color32::from_rgba_unmultiplied(pal.panel.r(), pal.panel.g(), pal.panel.b(), a);
         let painter = ui.painter_at(rect);
         let y = rect.min.y + (BAR_H - BUTTON) * 0.5;
         let menu_rect = Rect::from_min_size(Pos2::new(rect.min.x + SIDE, y), egui::vec2(BUTTON, BUTTON));
         self.touch.zones.ui.push(menu_rect);
         let menu_resp = ui.interact(menu_rect, ui.id().with("topbar_menu"), egui::Sense::click());
-        if menu_resp.hovered() || menu_open {
-            painter.rect_filled(menu_rect, BUTTON * 0.5, Color32::from_white_alpha(if menu_open { 40 } else { 24 }));
-        }
+        let menu_fill = if menu_open {
+            bg(230)
+        } else if menu_resp.hovered() {
+            bg(205)
+        } else {
+            bg(155)
+        };
+        painter.rect_filled(menu_rect, BUTTON * 0.5, menu_fill);
+        painter.rect_stroke(menu_rect, BUTTON * 0.5, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         // Roblox's tilt icon: a square turned 20°, hollow (a thick outline).
         let c = menu_rect.center();
         let half = ICON * 0.5 * 0.72;
@@ -2652,7 +2661,7 @@ impl Editor {
             .iter()
             .map(|(x, y): &(f32, f32)| c + rot * egui::vec2(*x * half, *y * half))
             .collect();
-        painter.add(egui::Shape::closed_line(pts, Stroke::new(ICON * 0.24, white)));
+        painter.add(egui::Shape::closed_line(pts, Stroke::new(ICON * 0.24, fg)));
         let mut chat_tap = false;
         if chat {
             // The unibar: a pill from ScreenSideOffset + TopBarPadding past
@@ -2663,7 +2672,9 @@ impl Editor {
             );
             self.touch.zones.ui.push(pill);
             let resp = ui.interact(pill, ui.id().with("topbar_chat"), egui::Sense::click());
-            painter.rect_filled(pill, BUTTON * 0.5, Color32::from_rgba_unmultiplied(17, 18, 21, if resp.hovered() { 200 } else { 140 }));
+            let pill_fill = bg(if resp.hovered() { 215 } else { 165 });
+            painter.rect_filled(pill, BUTTON * 0.5, pill_fill);
+            painter.rect_stroke(pill, BUTTON * 0.5, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
             // A speech bubble, filled while the chat is open.
             let bc = pill.center() + egui::vec2(0.0, -1.5);
             let bubble = Rect::from_center_size(bc, egui::vec2(ICON * 0.92, ICON * 0.7));
@@ -2673,14 +2684,14 @@ impl Editor {
                 Pos2::new(bubble.left() + 11.0, bubble.bottom() - 1.0),
             ];
             if chat_open {
-                painter.rect_filled(bubble, 5.0, white);
-                painter.add(egui::Shape::convex_polygon(tail.to_vec(), white, Stroke::NONE));
+                painter.rect_filled(bubble, 5.0, fg);
+                painter.add(egui::Shape::convex_polygon(tail.to_vec(), fg, Stroke::NONE));
             } else {
-                painter.rect_stroke(bubble, 5.0, Stroke::new(2.0, white), egui::StrokeKind::Inside);
-                painter.add(egui::Shape::convex_polygon(tail.to_vec(), white, Stroke::NONE));
+                painter.rect_stroke(bubble, 5.0, Stroke::new(2.0, fg), egui::StrokeKind::Inside);
+                painter.add(egui::Shape::convex_polygon(tail.to_vec(), fg, Stroke::NONE));
                 painter.add(egui::Shape::convex_polygon(
                     vec![tail[0] + egui::vec2(2.0, -2.0), tail[0] + egui::vec2(2.0, 0.0), tail[2] + egui::vec2(-2.0, 0.0)],
-                    Color32::from_rgba_unmultiplied(17, 18, 21, 200),
+                    bg(225),
                     Stroke::NONE,
                 ));
             }
@@ -2932,28 +2943,32 @@ fn draw_legacy_chat(ed: &Editor, painter: &egui::Painter, rect: Rect, chat_on: b
         .filter(|_| chat_on)
         .map(|s| s.game.chat_log.iter().rev().take(6).rev().map(|(l, _)| l.clone()).collect())
         .unwrap_or_default();
+    let pal = crate::studio_ui::theme::current();
+    let shadow = Color32::from_rgba_unmultiplied(pal.canvas.r(), pal.canvas.g(), pal.canvas.b(), 195);
     let base = Pos2::new(rect.min.x + 12.0, rect.max.y - 44.0);
     for (i, l) in lines.iter().rev().enumerate() {
         let p = base - egui::vec2(0.0, 18.0 * (i as f32 + 1.0));
-        painter.text(p + egui::vec2(1.0, 1.0), egui::Align2::LEFT_BOTTOM, l, egui::FontId::proportional(13.0), Color32::from_black_alpha(180));
-        painter.text(p, egui::Align2::LEFT_BOTTOM, l, egui::FontId::proportional(13.0), Color32::WHITE);
+        painter.text(p + egui::vec2(1.0, 1.0), egui::Align2::LEFT_BOTTOM, l, egui::FontId::proportional(13.0), shadow);
+        painter.text(p, egui::Align2::LEFT_BOTTOM, l, egui::FontId::proportional(13.0), pal.text);
     }
 }
 
 /// Studio's "Disconnected" dialog after Player:Kick.
 fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+    let pal = crate::studio_ui::theme::current();
+    painter.rect_filled(rect, 0.0, pal.overlay_scrim);
     let body = if msg.is_empty() {
         "You have been kicked by this experience or its moderators.".to_string()
     } else {
         format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
     };
-    let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
+    let g = painter.layout(body, egui::FontId::proportional(15.0), pal.text_muted, 310.0);
     let size = egui::vec2(350.0, g.size().y + 100.0);
     let r = Rect::from_center_size(rect.center(), size);
-    painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
-    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
-    painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+    painter.rect_filled(r, 8.0, pal.panel);
+    painter.rect_stroke(r, 8.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), pal.text);
+    painter.galley(r.min + egui::vec2(20.0, 50.0), g, pal.text_muted);
 }
 
 impl GameState {

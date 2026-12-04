@@ -77,11 +77,8 @@ impl Permissions {
 
     fn save(&self) {
         if let Some(f) = &self.file {
-            if let Some(d) = f.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
             if let Ok(b) = serde_json::to_vec_pretty(&self.plugins) {
-                let _ = std::fs::write(f, b);
+                let _ = super::atomic_write(f, &b);
             }
         }
     }

@@ -288,12 +288,26 @@ struct BlurOnlyTargets {
     bg_image_process_blur: wgpu::BindGroup,
 }
 
+struct BloomTargets {
+    // Bloom pyramid (levels 0..5 -> >>1..>>5).
+    bloom_sizes: [[u32; 2]; 5],
+    bloom_textures: Vec<wgpu::Texture>,
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_bright_capture: Option<wgpu::Texture>,
+    bg_scene_0: wgpu::BindGroup,
+    bg_bloom_down: [wgpu::BindGroup; 4], // levels 0->1, 1->2, 2->3, 3->4
+    bg_bloom_up: [wgpu::BindGroup; 4],   // levels 1->0, 2->1, 3->2, 4->3
+    // ImageProcess bind groups for bloom-only path indexed by bloom_slot (0..3).
+    bg_image_process_bloom: [wgpu::BindGroup; 3],
+}
+
 struct PostFxTargets {
     size: [u32; 2],
     samples: u32,
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     bg_image_process_plain: wgpu::BindGroup,
+    bloom: Option<BloomTargets>,
     blur_only: Option<BlurOnlyTargets>,
     full: Option<FullPostFxTargets>,
 }
@@ -320,11 +334,6 @@ struct FullPostFxTargets {
     dof_q_b: wgpu::TextureView,        // qw x qh
     dof_q_coc_a: wgpu::TextureView,    // qw x qh (R16Float)
     dof_q_coc_b: wgpu::TextureView,    // qw x qh (R16Float)
-    // Bloom pyramid (levels 0..5 -> >>1..>>5).
-    bloom_sizes: [[u32; 2]; 5],
-    bloom_textures: Vec<wgpu::Texture>,
-    bloom_views: Vec<wgpu::TextureView>,
-    bloom_bright_capture: Option<wgpu::Texture>,
     // Quarter-res (w>>2, h>>2) SunRays & Blur targets.
     quarter_size: [u32; 2],
     sr_depth: wgpu::TextureView,       // R16Float
@@ -354,8 +363,6 @@ struct FullPostFxTargets {
     bg_dof_q_bokeh: wgpu::BindGroup,          // (dof_q_b, coc_a)
     bg_dof_q_tent: wgpu::BindGroup,           // (dof_q_a)
     bg_dof_resolve_q: [wgpu::BindGroup; 3],
-    bg_bloom_down: [wgpu::BindGroup; 4],      // levels 0->1, 1->2, 2->3, 3->4
-    bg_bloom_up: [wgpu::BindGroup; 4],        // levels 1->0, 2->1, 3->2, 4->3
     bg_sr_march: wgpu::BindGroup,             // (sr_depth, noise)
     bg_sr_radial: wgpu::BindGroup,            // (sr_march)
     bg_blur_h: wgpu::BindGroup,               // (blur_a)
@@ -1009,9 +1016,126 @@ impl PostFx {
         }
     }
 
+    fn build_bloom_targets(
+        &self,
+        device: &wgpu::Device,
+        size: [u32; 2],
+        hdr_view: &wgpu::TextureView,
+    ) -> BloomTargets {
+        let [w, h] = size;
+        let mut bloom_sizes = [[1u32; 2]; 5];
+        let mut bloom_textures = Vec::with_capacity(5);
+        for level in 0..5 {
+            // Android bloom starts at quarter-res (level 1); avoid allocating an unused half-res level 0 texture.
+            let (bw, bh) = if cfg!(target_os = "android") && level == 0 {
+                (1, 1)
+            } else {
+                ((w >> (level + 1)).max(1), (h >> (level + 1)).max(1))
+            };
+            bloom_sizes[level] = [bw, bh];
+            let mut usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            if level == 0 {
+                usage |= wgpu::TextureUsages::COPY_SRC;
+            }
+            bloom_textures.push(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("postfx bloom"),
+                size: wgpu::Extent3d {
+                    width: bw,
+                    height: bh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr_format,
+                usage,
+                view_formats: &[],
+            }));
+        }
+        let bloom_views: Vec<_> = bloom_textures
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
+            .collect();
+        let bloom_bright_capture = std::env::var_os("RUSTUDIO_DUMP_HDR").map(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("postfx bloom bright capture"),
+                size: wgpu::Extent3d {
+                    width: bloom_sizes[0][0],
+                    height: bloom_sizes[0][1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr_format,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+        let bg_scene_0 = self.create_tex_bg4(
+            device,
+            "postfx bloom scene 0",
+            hdr_view,
+            &self.black_view,
+            &self.black_view,
+            &self.black_view,
+        );
+        let bg_bloom_down = std::array::from_fn(|i| {
+            self.create_tex_bg4(
+                device,
+                "postfx bloom down",
+                &bloom_views[i],
+                &self.black_view,
+                &self.black_view,
+                &self.black_view,
+            )
+        });
+        let bg_bloom_up = std::array::from_fn(|i| {
+            self.create_tex_bg4(
+                device,
+                "postfx bloom up",
+                &bloom_views[i + 1],
+                &self.black_view,
+                &self.black_view,
+                &self.black_view,
+            )
+        });
+        let bloom_sources = [
+            &self.black_view,
+            if cfg!(target_os = "android") {
+                &bloom_views[1]
+            } else {
+                &bloom_views[0]
+            },
+            &bloom_views[2],
+        ];
+        let bg_image_process_bloom = std::array::from_fn(|b| {
+            self.create_tex_bg4(
+                device,
+                "postfx image process bloom",
+                hdr_view,
+                bloom_sources[b],
+                &self.black_view,
+                &self.black_view,
+            )
+        });
+        BloomTargets {
+            bloom_sizes,
+            bloom_textures,
+            bloom_views,
+            bloom_bright_capture,
+            bg_scene_0,
+            bg_bloom_down,
+            bg_bloom_up,
+            bg_image_process_bloom,
+        }
+    }
+
     /// Rebuilds resolution-dependent targets and bind groups whenever the viewport
-    /// target is created or resized. On PowerVR, optional DoF/SunRays/Blur/Bloom
-    /// targets are allocated lazily on demand instead of eagerly on resize.
+    /// target is created or resized. Optional Bloom, Blur, and DoF/SunRays targets
+    /// are allocated lazily on demand so enabling Bloom alone does not allocate
+    /// unused DoF/SunRays/Blur float textures.
     pub fn rebuild_targets(
         &mut self,
         device: &wgpu::Device,
@@ -1028,19 +1152,15 @@ impl PostFx {
             &self.black_view,
             &self.black_view,
         );
-        let full = if self.is_powervr || cfg!(target_os = "android") {
-            None
-        } else {
-            Some(self.build_full_targets(device, size, samples, hdr_view, depth_view))
-        };
         self.targets = Some(PostFxTargets {
             size,
             samples,
             hdr_view: hdr_view.clone(),
             depth_view: depth_view.clone(),
             bg_image_process_plain,
+            bloom: None,
             blur_only: None,
-            full,
+            full: None,
         });
     }
 
@@ -1051,6 +1171,7 @@ impl PostFx {
         samples: u32,
         hdr_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
+        bloom_views: &[wgpu::TextureView],
     ) -> FullPostFxTargets {
         let mk_tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, copy_src: bool| {
             let mut usage =
@@ -1163,35 +1284,6 @@ impl PostFx {
         let dof_q_coc_a = mk_view("postfx dof q coc a", quarter_dof_size[0], quarter_dof_size[1], r16);
         let dof_q_coc_b = mk_view("postfx dof q coc b", quarter_dof_size[0], quarter_dof_size[1], r16);
 
-        let mut bloom_sizes = [[1u32; 2]; 5];
-        let mut bloom_textures = Vec::with_capacity(5);
-        for level in 0..5 {
-            let bw = (w >> (level + 1)).max(1);
-            let bh = (h >> (level + 1)).max(1);
-            bloom_sizes[level] = [bw, bh];
-            bloom_textures.push(mk_tex("postfx bloom", bw, bh, self.hdr_format, level == 0));
-        }
-        let bloom_views: Vec<_> = bloom_textures
-            .iter()
-            .map(|t| t.create_view(&Default::default()))
-            .collect();
-        let bloom_bright_capture = std::env::var_os("RUSTUDIO_DUMP_HDR").map(|_| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("postfx bloom bright capture"),
-                size: wgpu::Extent3d {
-                    width: bloom_sizes[0][0],
-                    height: bloom_sizes[0][1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.hdr_format,
-                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
-
         let sr_depth = mk_view("postfx sunrays depth", quarter_size[0], quarter_size[1], r16);
         let sr_march = mk_view(
             "postfx sunrays march",
@@ -1243,8 +1335,6 @@ impl PostFx {
         let bg_dof_resolve_q =
             std::array::from_fn(|i| bg2("postfx dof resolve q", scenes[i], &dof_q_b));
 
-        let bg_bloom_down = std::array::from_fn(|i| bg1("postfx bloom down", &bloom_views[i]));
-        let bg_bloom_up = std::array::from_fn(|i| bg1("postfx bloom up", &bloom_views[i + 1]));
         let bg_sr_march = bg2("postfx sr march", &sr_depth, &self.noise_view);
         let bg_sr_radial = bg1("postfx sr radial", &sr_march);
         let bg_blur_h = bg1("postfx blur h", &blur_a);
@@ -1298,10 +1388,6 @@ impl PostFx {
             dof_q_b,
             dof_q_coc_a,
             dof_q_coc_b,
-            bloom_sizes,
-            bloom_textures,
-            bloom_views,
-            bloom_bright_capture,
             quarter_size,
             sr_depth,
             sr_march,
@@ -1328,8 +1414,6 @@ impl PostFx {
             bg_dof_q_bokeh,
             bg_dof_q_tent,
             bg_dof_resolve_q,
-            bg_bloom_down,
-            bg_bloom_up,
             bg_sr_march,
             bg_sr_radial,
             bg_blur_h,
@@ -1340,11 +1424,11 @@ impl PostFx {
     }
 
     pub fn bloom_dump_textures(&self) -> Option<(&wgpu::Texture, Option<&wgpu::Texture>, [u32; 2])> {
-        let t = self.targets.as_ref()?.full.as_ref()?;
+        let b = self.targets.as_ref()?.bloom.as_ref()?;
         Some((
-            &t.bloom_textures[0],
-            t.bloom_bright_capture.as_ref(),
-            t.bloom_sizes[0],
+            &b.bloom_textures[0],
+            b.bloom_bright_capture.as_ref(),
+            b.bloom_sizes[0],
         ))
     }
 
@@ -1416,17 +1500,32 @@ impl PostFx {
         if need_blur && self.blur_pipes.is_none() {
             self.ensure_blur_pipes(device);
         }
-        let light_blur = self.is_powervr || cfg!(target_os = "android");
-        let need_full_targets = need_dof || bloom_on || sr_on || (need_blur && !light_blur);
-        let need_blur_only = light_blur && need_blur && !need_dof && !bloom_on && !sr_on;
+        let need_full_targets = need_dof || sr_on || (need_blur && bloom_on);
+        let need_bloom_targets = bloom_on || need_full_targets;
+        let need_blur_only = need_blur && !need_full_targets;
+        if need_bloom_targets && self.targets.as_ref().is_some_and(|t| t.bloom.is_none()) {
+            let hdr_view = self.targets.as_ref().expect("postfx targets").hdr_view.clone();
+            let bloom = self.build_bloom_targets(device, size, &hdr_view);
+            if let Some(t) = self.targets.as_mut() {
+                t.bloom = Some(bloom);
+            }
+        }
         if need_full_targets && self.targets.as_ref().is_some_and(|t| t.full.is_none()) {
             let (hdr_view, depth_view) = {
                 let t = self.targets.as_ref().expect("postfx targets");
                 (t.hdr_view.clone(), t.depth_view.clone())
             };
-            let full = self.build_full_targets(device, size, samples, &hdr_view, &depth_view);
+            let bloom_views = self
+                .targets
+                .as_ref()
+                .and_then(|t| t.bloom.as_ref())
+                .expect("postfx bloom targets")
+                .bloom_views
+                .clone();
+            let full = self.build_full_targets(device, size, samples, &hdr_view, &depth_view, &bloom_views);
             if let Some(t) = self.targets.as_mut() {
                 t.full = Some(full);
+                t.blur_only = None;
             }
         } else if need_blur_only
             && self.targets.as_ref().is_some_and(|t| t.blur_only.is_none() && t.full.is_none())
@@ -1530,7 +1629,7 @@ impl PostFx {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let load = wgpu::LoadOp::Load;
 
-        if (self.is_powervr || cfg!(target_os = "android")) && !need_dof && !bloom_on && !sr_on && !need_blur {
+        if !need_dof && !bloom_on && !sr_on && !need_blur {
             // Fast path: no optional PostFX active — run tone-mapping/CC directly without
             // touching optional DoF/Bloom/SunRays/Blur targets.
             let op = push_u(base_u);
@@ -1543,6 +1642,86 @@ impl PostFx {
                 &self.uniform_bg,
                 op,
                 &targets.bg_image_process_plain,
+                None,
+            );
+            if with_gpu_timing {
+                crate::gpu_timing::mark(encoder, "gpu: post");
+            }
+        } else if let (false, true, false, false, Some(b)) =
+            (need_dof, bloom_on, sr_on, need_blur, targets.bloom.as_ref())
+        {
+            // Bloom-only fast path: only the 5-level bloom pyramid is allocated
+            // (no DoF, SunRays, or Blur float targets).
+            let (start_level, levels, lod) =
+                studio_bloom_schedule(size, params.bloom_size, params.post_fx_tier);
+            for i in start_level..levels {
+                let dst_sz = b.bloom_sizes[i];
+                let mut ub = base_u;
+                ub.extra = [1.0 / dst_sz[0] as f32, 1.0 / dst_sz[1] as f32, 0.0, 0.0];
+                let ob = push_u(ub);
+                let (pipe, bg) = if i == start_level {
+                    (&self.bloom_extract, &b.bg_scene_0)
+                } else {
+                    (&self.bloom_down, &b.bg_bloom_down[i - 1])
+                };
+                draw_pass(
+                    encoder,
+                    "postfx bloom down",
+                    pipe,
+                    &b.bloom_views[i],
+                    clear,
+                    &self.uniform_bg,
+                    ob,
+                    bg,
+                    None,
+                );
+                if i == 0 {
+                    if let Some(capture) = &b.bloom_bright_capture {
+                        encoder.copy_texture_to_texture(
+                            b.bloom_textures[0].as_image_copy(),
+                            capture.as_image_copy(),
+                            capture.size(),
+                        );
+                    }
+                }
+            }
+            for i in (start_level..levels - 1).rev() {
+                let dst_sz = b.bloom_sizes[i];
+                let weight = if i == levels - 2 {
+                    lod - (levels as f32)
+                } else {
+                    1.0
+                };
+                let mut ub = base_u;
+                ub.p1[2] = weight;
+                ub.extra = [1.0 / dst_sz[0] as f32, 1.0 / dst_sz[1] as f32, 0.0, 0.0];
+                let ob = push_u(ub);
+                draw_pass(
+                    encoder,
+                    "postfx bloom up",
+                    &self.bloom_up,
+                    &b.bloom_views[i],
+                    load,
+                    &self.uniform_bg,
+                    ob,
+                    &b.bg_bloom_up[i],
+                    None,
+                );
+            }
+            if with_gpu_timing {
+                crate::gpu_timing::mark(encoder, "gpu: bloom");
+            }
+            let bloom_slot = if start_level <= 1 { 1 } else { 2 };
+            let op = push_u(base_u);
+            draw_pass(
+                encoder,
+                "postfx image process",
+                &self.image_process,
+                display_view,
+                clear,
+                &self.uniform_bg,
+                op,
+                &b.bg_image_process_bloom[bloom_slot],
                 None,
             );
             if with_gpu_timing {
@@ -1614,7 +1793,7 @@ impl PostFx {
                 crate::gpu_timing::mark(encoder, "gpu: post");
             }
         } else {
-        let Some(ref t) = targets.full else { return };
+        let (Some(ref t), Some(ref b)) = (&targets.full, &targets.bloom) else { return };
 
         // ----------------------------------------------------------- Stage 1: DepthOfField
         let mut scene_idx: usize = 0; // 0 = hdr_view, 1 = dof_scene_a, 2 = dof_scene_b
@@ -1982,20 +2161,20 @@ impl PostFx {
             let (start_level, levels, lod) =
                 studio_bloom_schedule(size, params.bloom_size, params.post_fx_tier);
             for i in start_level..levels {
-                let dst_sz = t.bloom_sizes[i];
+                let dst_sz = b.bloom_sizes[i];
                 let mut ub = base_u;
                 ub.extra = [1.0 / dst_sz[0] as f32, 1.0 / dst_sz[1] as f32, 0.0, 0.0];
                 let ob = push_u(ub);
                 let (pipe, bg) = if i == start_level {
                     (&self.bloom_extract, &t.bg_scene[scene_idx])
                 } else {
-                    (&self.bloom_down, &t.bg_bloom_down[i - 1])
+                    (&self.bloom_down, &b.bg_bloom_down[i - 1])
                 };
                 draw_pass(
                     encoder,
                     "postfx bloom down",
                     pipe,
-                    &t.bloom_views[i],
+                    &b.bloom_views[i],
                     clear,
                     &self.uniform_bg,
                     ob,
@@ -2003,9 +2182,9 @@ impl PostFx {
                     None,
                 );
                 if i == 0 {
-                    if let Some(capture) = &t.bloom_bright_capture {
+                    if let Some(capture) = &b.bloom_bright_capture {
                         encoder.copy_texture_to_texture(
-                            t.bloom_textures[0].as_image_copy(),
+                            b.bloom_textures[0].as_image_copy(),
                             capture.as_image_copy(),
                             capture.size(),
                         );
@@ -2013,7 +2192,7 @@ impl PostFx {
                 }
             }
             for i in (start_level..levels - 1).rev() {
-                let dst_sz = t.bloom_sizes[i];
+                let dst_sz = b.bloom_sizes[i];
                 let weight = if i == levels - 2 {
                     lod - (levels as f32)
                 } else {
@@ -2027,11 +2206,11 @@ impl PostFx {
                     encoder,
                     "postfx bloom up",
                     &self.bloom_up,
-                    &t.bloom_views[i],
+                    &b.bloom_views[i],
                     load,
                     &self.uniform_bg,
                     ob,
-                    &t.bg_bloom_up[i],
+                    &b.bg_bloom_up[i],
                     None,
                 );
             }

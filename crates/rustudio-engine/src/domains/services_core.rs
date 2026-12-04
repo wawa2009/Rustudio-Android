@@ -77,7 +77,7 @@ fn name_arg(args: &MultiValue, method: &str) -> mlua::Result<String> {
 fn one(lua: &Lua, f: Fast) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_iter([match f {
         Fast::Flag(b) => Value::Boolean(b),
-        Fast::Int(i) => Value::Integer(i),
+        Fast::Int(i) => Value::Number(i as f64),
         Fast::Str(s) => Value::String(lua.create_string(s)?),
     }]))
 }
@@ -412,7 +412,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             let flag = name_arg(args, name)?;
             let default = match (name, arg(args, 2)) {
                 ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(b)),
-                ("DefineFastInt", Value::Integer(i)) => Fast::Int(studio_fast_int(&flag).unwrap_or(i)),
+                ("DefineFastInt", Value::Integer(i)) => Fast::Int(studio_fast_int(&flag).unwrap_or(i as i64)),
                 ("DefineFastInt", Value::Number(n)) => Fast::Int(studio_fast_int(&flag).unwrap_or(n as i64)),
                 ("DefineFastString", Value::String(s)) => Fast::Str(s.to_str()?.to_string()),
                 _ => return Err(rt_err(format!("{name}: Argument 2 missing or nil"))),

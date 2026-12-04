@@ -853,6 +853,7 @@ pub fn classic_death_sound_use() -> bool {
 pub fn update_check() -> bool {
     env("RUSTUDIO_UI_SHOTS").is_none()
         && resolve_off_switch(env("RUSTUDIO_NO_UPDATE_CHECK").is_some(), saved("update_check").as_ref(), true)
+        && studio_flag("Studio", "AutoUpdateEnabled", true)
 }
 
 pub fn local_assets() -> Option<PathBuf> {
@@ -1066,7 +1067,7 @@ pub fn overridden_by(o: &Opt) -> Option<&'static str> {
 
 /// Options read once at startup (or when a place opens): changing one shows
 /// "Restart" beside its label until the app restarts.
-const RESTART_KEYS: &[&str] = &["present", "builtin_plugins"];
+const RESTART_KEYS: &[&str] = &["graphics_api", "present", "builtin_plugins"];
 
 static FIRST_SHOWN: std::sync::Mutex<Option<std::collections::HashMap<&'static str, String>>> =
     std::sync::Mutex::new(None);
@@ -1801,6 +1802,50 @@ pub fn set_path(key: &str, v: &str) {
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
 }
 
+/// Active UI theme ID (`"dark"`, `"light"`, `"christmas"`, or an imported XML theme ID).
+pub fn active_theme() -> String {
+    if let Some(v) = env("RUSTUDIO_THEME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(v) = saved("active_theme").and_then(|v| v.as_str().map(str::trim).map(str::to_string)) {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    "dark".to_string()
+}
+
+/// Persists the active UI theme ID (default `"dark"` removes the key from JSON).
+pub fn set_active_theme(id: &str) {
+    let t = id.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("dark") {
+        set("active_theme", None);
+    } else {
+        set("active_theme", Some(Value::String(t.to_string())));
+    }
+}
+
+/// Last app version whose post-update changelog the user has seen/dismissed.
+pub fn last_seen_version() -> Option<String> {
+    saved("last_seen_version")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+/// Persists the last app version seen by the user (suppresses re-showing the
+/// post-update changelog on subsequent launches of the same version).
+pub fn set_last_seen_version(version: &str) {
+    let v = version.trim();
+    if v.is_empty() {
+        set("last_seen_version", None);
+    } else {
+        set("last_seen_version", Some(Value::String(v.to_string())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2215,5 +2260,33 @@ mod tests {
         assert_eq!(file_for(true, true, None), None);
         assert_eq!(file_for(false, true, Some("/x.json".into())), None);
         assert_eq!(file_for(false, false, Some("/x.json".into())), Some(PathBuf::from("/x.json")));
+    }
+
+    #[test]
+    fn last_seen_version_persists() {
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
+        set_last_seen_version("1.0.9-r5");
+        assert_eq!(last_seen_version().as_deref(), Some("1.0.9-r5"));
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
+    }
+
+    #[test]
+    fn active_theme_persists_and_defaults_to_dark() {
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
+
+        set_active_theme("light");
+        assert_eq!(active_theme(), "light");
+        assert_eq!(saved("active_theme"), Some(json!("light")));
+
+        set_active_theme("christmas");
+        assert_eq!(active_theme(), "christmas");
+
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
     }
 }

@@ -58,18 +58,31 @@ impl Editor {
                 continue;
             }
             self.toolbox.ui.installing.remove(&id);
-            let ok = self.plugin_store.store.get(&cid).is_some();
             let err = self.plugin_store.errors.get(&cid).cloned();
+            let entry = self.plugin_store.store.get(&cid);
+            let file_ok = entry.as_ref().is_some_and(super::ui::plugin_file_healthy);
+            let ok = err.is_none() && file_ok;
             self.toolbox.harness.insert(format!("install_{id}"), serde_json::json!({"ok": ok, "error": err}));
             if ok {
                 self.toolbox.owned.insert(id, true);
+                if let Some(p) = entry {
+                    if !p.enabled && !p.moderated {
+                        let client = self.game.account.shared_client();
+                        self.plugin_store.set_enabled(client, &cid, true);
+                    } else if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(id) {
+                        self.plugin_store.reload(&cid);
+                    }
+                }
                 self.info(format!("Installed plugin {id}"));
+            } else {
+                let reason = err.unwrap_or_else(|| "plugin file missing or empty after download".into());
+                self.error(format!("Failed to install plugin {id}: {reason}"));
             }
         }
         for (err, line) in std::mem::take(&mut self.toolbox.log) {
             if err { self.error(line) } else { self.info(line) }
         }
-        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
+        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || !self.toolbox.ui.installing.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some(a) = self.toolbox.player.audio.as_mut() {
@@ -488,7 +501,33 @@ impl Editor {
     }
 
     /// Install: owned → install now; free and not owned → Studio's "Get" dialog.
+    /// If already recorded in `plugin_store`, repairs missing/empty files, enables disabled plugins,
+    /// or reloads plugins not currently running in `PluginHost`.
     pub fn toolbox_install_plugin(&mut self, asset: super::model::Asset) {
+        let cid = crate::plugin_store::cloud_id(asset.id);
+        if self.plugin_store.busy.contains(&cid) {
+            return;
+        }
+        if let Some(p) = self.plugin_store.store.get(&cid) {
+            if !super::ui::plugin_file_healthy(&p) {
+                self.toolbox_reinstall_plugin(asset.id);
+                return;
+            }
+            if p.moderated {
+                self.warn(format!("Plugin {} is moderated and cannot be enabled.", p.name));
+                return;
+            }
+            if !p.enabled {
+                self.toolbox_enable_plugin(asset.id);
+                return;
+            }
+            if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(asset.id) {
+                self.toolbox_reload_plugin(asset.id);
+                return;
+            }
+            self.info(format!("Plugin {} \"{}\" is already installed.", asset.id, asset.name));
+            return;
+        }
         if !self.toolbox.signed_in {
             self.warn("Sign in to install plugins.");
             return;
@@ -507,6 +546,84 @@ impl Editor {
         self.toolbox.ui.installing.insert(asset.id);
         self.toolbox.note_recent(asset.id, asset.type_id);
         self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
+    }
+
+    /// Re-downloads and dynamically reloads a plugin into `PluginHost` without restarting.
+    pub fn toolbox_reinstall_plugin(&mut self, asset_id: u64) {
+        if !self.toolbox.signed_in {
+            self.warn("Sign in to reinstall plugins.");
+            return;
+        }
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        if self.plugin_store.busy.contains(&cid) {
+            return;
+        }
+        if self.plugin_store.store.get(&cid).is_some_and(|p| !p.enabled && !p.moderated) {
+            let _ = self.plugin_store.store.set_enabled(&cid, true);
+        }
+        let client = self.game.account.shared_client();
+        self.plugin_store.install(client, asset_id);
+        self.toolbox.ui.installing.insert(asset_id);
+        if let Some(a) = self.toolbox.asset(asset_id) {
+            let type_id = a.type_id;
+            let name = a.name.clone();
+            self.toolbox.note_recent(asset_id, type_id);
+            self.info(format!("Reinstalling plugin {asset_id} \"{name}\"…"));
+        } else {
+            self.info(format!("Reinstalling plugin {asset_id}…"));
+        }
+    }
+
+    /// Enables a disabled plugin on disk and immediately loads it into `PluginHost`.
+    /// Falls back to reinstalling if the local file is missing or empty.
+    pub fn toolbox_enable_plugin(&mut self, asset_id: u64) {
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        let Some(p) = self.plugin_store.store.get(&cid) else {
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        };
+        if p.moderated {
+            self.warn(format!("Plugin {} is moderated and cannot be enabled.", p.name));
+            return;
+        }
+        if !super::ui::plugin_file_healthy(&p) {
+            self.info(format!("Plugin {} file is missing or empty; reinstalling…", p.name));
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        }
+        let client = self.game.account.shared_client();
+        self.plugin_store.set_enabled(client, &cid, true);
+        if self.plugin_store.loading_on() && !self.plugin_loaded_in_host(asset_id) {
+            self.plugin_store.reload(&cid);
+        }
+        self.info(format!("Enabled plugin {} ({asset_id})", p.name));
+    }
+
+    /// Dynamically reloads an installed plugin from disk into `PluginHost`.
+    /// Falls back to reinstalling if the local file is missing or empty.
+    pub fn toolbox_reload_plugin(&mut self, asset_id: u64) {
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        let Some(p) = self.plugin_store.store.get(&cid) else {
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        };
+        if p.moderated {
+            self.warn(format!("Plugin {} is moderated and cannot be loaded.", p.name));
+            return;
+        }
+        if !super::ui::plugin_file_healthy(&p) {
+            self.info(format!("Plugin {} file is missing or empty; reinstalling…", p.name));
+            self.toolbox_reinstall_plugin(asset_id);
+            return;
+        }
+        if !p.enabled {
+            let _ = self.plugin_store.store.set_enabled(&cid, true);
+        }
+        if !self.plugin_store.loading_on() {
+            self.warn(format!("Plugins are disabled in this session; cannot reload {}.", p.name));
+            return;
+        }
+        self.plugin_store.reload(&cid);
     }
 
     /// Insert button / click on a card / deep link.
@@ -902,10 +1019,11 @@ impl Editor {
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);
         // Preview: a marker at the drop point (and the face for decals).
+        let pal = crate::studio_ui::theme::current();
         let painter = ui.painter_at(rect);
-        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::SELECT));
+        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, pal.accent));
         if let Some(a) = self.toolbox.asset(payload.0) {
-            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), rustudio_engine::theme::TEXT);
+            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), pal.text);
         }
         let released = ui.ctx().input(|i| i.pointer.any_released());
         if released || resp.dnd_release_payload::<ToolboxDrag>().is_some() {

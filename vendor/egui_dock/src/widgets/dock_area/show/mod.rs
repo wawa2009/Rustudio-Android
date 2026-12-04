@@ -276,6 +276,27 @@ impl<Tab> DockArea<'_, Tab> {
         if surf_index.is_main() {
             self.show_root_surface_inside(ui, tab_viewer, state);
         } else {
+            let modal_open = ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false)
+            });
+            if !modal_open {
+                if let Some(ws) = self.dock_state.get_window_state(surf_index) {
+                    let win_rect = ws.rect();
+                    if win_rect.is_finite() && win_rect.width() > 0.0 && win_rect.height() > 0.0 {
+                        let title_h = self.style.as_ref().map(|s| s.tab_bar.height).unwrap_or(28.0);
+                        let title_rect = Rect::from_min_size(
+                            win_rect.min,
+                            Vec2::new(win_rect.width(), title_h.min(win_rect.height())),
+                        );
+                        ui.ctx().data_mut(|d| {
+                            d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new(
+                                "egui_dock_separator_rects",
+                            ))
+                            .push(title_rect);
+                        });
+                    }
+                }
+            }
             self.show_window_surface(ui, surf_index, tab_viewer, state, fade_style);
         }
     }
@@ -301,12 +322,37 @@ impl<Tab> DockArea<'_, Tab> {
         }
 
         // Then, draw the bodies of each leaves.
+        let modal_open = ui.ctx().data(|d| {
+            d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false)
+        });
+        let tab_bar_h = fade_style
+            .map(|(s, _)| s.tab_bar.height)
+            .or_else(|| self.style.as_ref().map(|s| s.tab_bar.height))
+            .unwrap_or(28.0);
         for node_index in self.dock_state[surf_index].breadth_first_index_iter() {
             let path = NodePath {
                 surface: surf_index,
                 node: node_index,
             };
             if self.dock_state[path].is_leaf() {
+                if (cfg!(target_os = "android") || !surf_index.is_main()) && !modal_open {
+                    if let Ok(leaf) = self.dock_state.leaf(path) {
+                        let no_bar = tab_viewer.no_tab_bar(&leaf.tabs);
+                        let tab_bar_hidden = self.hidable_tab_bars && leaf.tab_bar_hidden;
+                        if !no_bar && !tab_bar_hidden && leaf.rect.is_finite() && leaf.rect.width() > 0.0 && leaf.rect.height() > 0.0 {
+                            let bar_rect = Rect::from_min_size(
+                                leaf.rect.min,
+                                Vec2::new(leaf.rect.width(), tab_bar_h.min(leaf.rect.height())),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new(
+                                    "egui_dock_separator_rects",
+                                ))
+                                .push(bar_rect);
+                            });
+                        }
+                    }
+                }
                 self.show_leaf(ui, state, path, tab_viewer, fade_style);
             }
         }

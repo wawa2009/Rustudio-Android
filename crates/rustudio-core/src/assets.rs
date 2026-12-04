@@ -205,36 +205,121 @@ fn path_map(
 const GENERATED_MAX_BYTES: usize = 128 << 20;
 #[cfg(not(target_os = "android"))]
 const GENERATED_MAX_BYTES: usize = 192 << 20;
-static GENERATED: Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
+const IMPORT_GENERATED_PREFIX: &str = "rbxtemp://rustudio/import/";
 
-pub fn register_generated(id: &str, bytes: Vec<u8>) {
-    let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
-    let map = g.get_or_insert_with(HashMap::new);
-    // Evict only unreferenced entries (strong_count == 1) when above the soft budget,
-    // protecting `rbxtemp://rustudio/import/` entries from mid-import eviction so live
-    // imported scene meshes/textures/sounds are never wiped out from under the user.
-    let mut total: usize = map.values().map(|v| v.len()).sum();
-    if total.saturating_add(bytes.len()) > GENERATED_MAX_BYTES {
-        let mut evictable: Vec<(String, usize)> = map
-            .iter()
-            .filter(|(k, v)| {
-                k.as_str() != id
-                    && !k.starts_with("rbxtemp://rustudio/import/")
-                    && Arc::strong_count(v) == 1
-            })
-            .map(|(k, v)| (k.clone(), v.len()))
-            .collect();
-        evictable.sort_by(|a, b| b.1.cmp(&a.1));
-        for (k, sz) in evictable {
-            if total.saturating_add(bytes.len()) <= GENERATED_MAX_BYTES {
-                break;
-            }
-            if map.remove(&k).is_some() {
-                total = total.saturating_sub(sz);
-            }
+static GENERATED: Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
+static WARNED_MISSING_IMPORT_ASSETS: Mutex<Option<std::collections::HashSet<String>>> =
+    Mutex::new(None);
+
+fn import_generated_cache_dir() -> PathBuf {
+    crate::paths::cache().join("import_generated")
+}
+
+/// Deterministic, filesystem-safe disk cache path for imported 3D/media assets
+/// (`rbxtemp://rustudio/import/...`) so saved places reload imported textures
+/// and meshes seamlessly across cache resets and app restarts.
+fn import_generated_disk_path(id: &str) -> Option<PathBuf> {
+    let rest = id.strip_prefix(IMPORT_GENERATED_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in id.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= b as u64;
+    }
+    let mut safe = String::with_capacity(rest.len().min(48));
+    for ch in rest.chars().take(48) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
         }
     }
-    map.insert(id.to_string(), Arc::new(bytes));
+    let safe = safe.trim_matches('.');
+    let file_name = if safe.is_empty() {
+        format!("{h1:016x}{h2:016x}.bin")
+    } else {
+        format!("{safe}_{h1:016x}{h2:016x}.bin")
+    };
+    Some(import_generated_cache_dir().join(file_name))
+}
+
+fn persist_import_generated(id: &str, bytes: &[u8]) {
+    let Some(path) = import_generated_disk_path(id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+}
+
+/// Returns `true` if a missing-asset warning should be emitted for `id`.
+/// For `rbxtemp://rustudio/import/...` assets (e.g., places shared from another
+/// device), each unique ID warns at most once per process so cache resets or
+/// repeated lookups cannot flood the Output panel.
+fn should_warn_missing_import_asset(id: &str) -> bool {
+    if !id.starts_with(IMPORT_GENERATED_PREFIX) {
+        return true;
+    }
+    let mut g = WARNED_MISSING_IMPORT_ASSETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(std::collections::HashSet::new)
+        .insert(id.to_string())
+}
+
+pub fn register_generated(id: &str, bytes: Vec<u8>) {
+    let arc = Arc::new(bytes);
+    {
+        let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        // Evict only unreferenced entries (strong_count == 1) when above the soft budget,
+        // protecting `rbxtemp://rustudio/import/` entries from mid-import eviction so live
+        // imported scene meshes/textures/sounds are never wiped out from under the user.
+        let mut total: usize = map.values().map(|v| v.len()).sum();
+        if total.saturating_add(arc.len()) > GENERATED_MAX_BYTES {
+            let mut evictable: Vec<(String, usize)> = map
+                .iter()
+                .filter(|(k, v)| {
+                    k.as_str() != id
+                        && !k.starts_with(IMPORT_GENERATED_PREFIX)
+                        && Arc::strong_count(v) == 1
+                })
+                .map(|(k, v)| (k.clone(), v.len()))
+                .collect();
+            evictable.sort_by(|a, b| b.1.cmp(&a.1));
+            for (k, sz) in evictable {
+                if total.saturating_add(arc.len()) <= GENERATED_MAX_BYTES {
+                    break;
+                }
+                if map.remove(&k).is_some() {
+                    total = total.saturating_sub(sz);
+                }
+            }
+        }
+        map.insert(id.to_string(), arc.clone());
+    }
+    if id.starts_with(IMPORT_GENERATED_PREFIX) {
+        if let Ok(mut w) = WARNED_MISSING_IMPORT_ASSETS.lock() {
+            if let Some(set) = w.as_mut() {
+                set.remove(id);
+            }
+        }
+        persist_import_generated(id, &arc);
+    }
 }
 
 /// Release content whose owning Play DataModel has ended.
@@ -256,7 +341,24 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
     if !id.starts_with("rbxtemp://") {
         return None;
     }
-    GENERATED.lock().ok()?.as_ref()?.get(id).cloned()
+    if let Some(hit) = GENERATED
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(id).cloned()))
+    {
+        return Some(hit);
+    }
+    if let Some(path) = import_generated_disk_path(id) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let arc = Arc::new(bytes);
+            if let Ok(mut g) = GENERATED.lock() {
+                g.get_or_insert_with(HashMap::new)
+                    .insert(id.to_string(), arc.clone());
+            }
+            return Some(arc);
+        }
+    }
+    None
 }
 
 /// A cloud asset reference: id and optional version.
@@ -2134,7 +2236,7 @@ impl MeshCache {
         let loaded = match store.content(id, doc_dir) {
             Fetch::Pending => return None,
             Fetch::Unavailable(why) => {
-                if asset_ref(id).is_none() {
+                if asset_ref(id).is_none() && should_warn_missing_import_asset(id) {
                     self.messages.push(format!(
                         "Mesh {id} not loaded ({why}); showing a placeholder"
                     ));
@@ -2166,8 +2268,10 @@ impl MeshCache {
                     })
                 }
                 Err(e) => {
-                    self.messages
-                        .push(format!("Mesh {id} not loaded: {e}; showing a placeholder"));
+                    if should_warn_missing_import_asset(id) {
+                        self.messages
+                            .push(format!("Mesh {id} not loaded: {e}; showing a placeholder"));
+                    }
                     self.reasons.insert(id.to_string(), format!("not decoded: {e}"));
                     None
                 }
@@ -2446,7 +2550,10 @@ impl TextureCache {
             None => match store.content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() && !id.starts_with("rbxthumb://") {
+                    if asset_ref(id).is_none()
+                        && !id.starts_with("rbxthumb://")
+                        && should_warn_missing_import_asset(id)
+                    {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -2506,7 +2613,9 @@ impl TextureCache {
                     Some(t)
                 }
                 Err(e) => {
-                    self.messages.push(format!("Texture {id} not loaded: {e}"));
+                    if should_warn_missing_import_asset(id) {
+                        self.messages.push(format!("Texture {id} not loaded: {e}"));
+                    }
                     self.reasons.insert(id.to_string(), format!("not decoded: {e}"));
                     None
                 }
@@ -2634,7 +2743,7 @@ impl TextureCache {
             None => match store.content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() {
+                    if asset_ref(id).is_none() && should_warn_missing_import_asset(id) {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
@@ -2665,7 +2774,9 @@ impl TextureCache {
                 Some(px)
             }
             Err(e) => {
-                self.messages.push(format!("Texture {id} not loaded: {e}"));
+                if should_warn_missing_import_asset(id) {
+                    self.messages.push(format!("Texture {id} not loaded: {e}"));
+                }
                 self.reasons.insert(id.to_string(), format!("not decoded: {e}"));
                 self.entries.insert(id.to_string(), None);
                 None
@@ -3907,6 +4018,55 @@ mod tests {
             assert!(!is_local_path(id), "{id}");
             assert!(place_content_allowed(id, true), "{id}");
         }
+    }
+
+    #[test]
+    fn import_generated_persists_across_memory_clear() {
+        let id = format!(
+            "rbxtemp://rustudio/import/gltf/test_persist_{}/900.tex",
+            std::process::id()
+        );
+        let payload = b"persisted-import-texture-bytes".to_vec();
+        register_generated(&id, payload.clone());
+        // Simulate reopening a saved place / clearing in-memory generated cache.
+        unregister_generated(&id);
+        let reloaded = generated(&id).expect("import asset should reload from disk cache");
+        assert_eq!(reloaded.as_slice(), payload.as_slice());
+        unregister_generated(&id);
+        if let Some(p) = import_generated_disk_path(&id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn missing_import_texture_warns_at_most_once_across_cache_resets() {
+        let id = format!(
+            "rbxtemp://rustudio/import/gltf/test_missing_{}/900.tex",
+            std::process::id()
+        );
+        unregister_generated(&id);
+        if let Some(p) = import_generated_disk_path(&id) {
+            let _ = std::fs::remove_file(p);
+        }
+        let mut store = AssetStore::default();
+        let mut upload = |_img: &Rgba, _reuse: Option<u32>| -> u32 { 0 };
+
+        let mut tc1 = TextureCache::default();
+        assert!(tc1.image(&id, None, &mut store, &mut upload).is_none());
+        assert!(tc1.fetch_pixels(&id, None, &mut store).is_none());
+
+        // Second TextureCache (simulating cache reset / playtest / place reopen).
+        let mut tc2 = TextureCache::default();
+        assert!(tc2.image(&id, None, &mut store, &mut upload).is_none());
+        assert!(tc2.fetch_pixels(&id, None, &mut store).is_none());
+
+        let total_warnings = tc1
+            .messages
+            .iter()
+            .chain(tc2.messages.iter())
+            .filter(|m| m.contains(&id))
+            .count();
+        assert_eq!(total_warnings, 1, "expected exactly 1 warning, got {total_warnings}");
     }
 
     #[test]

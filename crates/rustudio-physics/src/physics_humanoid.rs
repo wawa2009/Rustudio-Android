@@ -805,14 +805,43 @@ impl Physics {
             sig.fidelity.hash(&mut h);
             sig.mesh.as_deref().hash(&mut h);
             // A mesh that hasn't loaded yet stands in as its box (or an
-            // interim hull): the shape's kind and "more to come" tell.
-            let (b, _, pending) = collider(&sig);
-            std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
+            // interim hull): check lightweight cache status without constructing
+            // a Rapier SharedShape / convex hull every frame.
+            let (shape_tag, hull_count, pending) = Self::humanoid_mesh_shape_sig(&sig);
+            shape_tag.hash(&mut h);
+            hull_count.hash(&mut h);
             pending.hash(&mut h);
+            sig.collide.hash(&mut h);
+            sig.pieces.hash(&mut h);
             part_mass(doc, *r).mass.to_bits().hash(&mut h);
             matches!(doc.prop(*r, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Lightweight mesh-collision signature for `humanoid_sig` that never allocates
+    /// a Rapier `SharedShape` or runs `touch_hull` on every frame.
+    fn humanoid_mesh_shape_sig(sig: &Sig) -> (u8, usize, bool) {
+        use crate::collision::{self as col, Lookup};
+        if sig.mesh.is_none() || sig.fidelity == col::FIDELITY_BOX {
+            return (0, 0, false);
+        }
+        if sig.pieces != 0 {
+            return (1, sig.pieces as usize, false);
+        }
+        let Some(id) = sig.mesh.as_deref() else {
+            return (0, 0, false);
+        };
+        let fid = if !sig.collide && !sig.anchored {
+            col::FIDELITY_HULL
+        } else {
+            sig.fidelity
+        };
+        match col::hulls(id, fid) {
+            Lookup::Pending => (2, 0, true),
+            Lookup::Ready(hulls) => (3, hulls.len(), false),
+            Lookup::Unavailable => (4, 0, false),
+        }
     }
 
     /// The character's body (a new one each time it is built).
@@ -858,9 +887,6 @@ impl Physics {
             // Stored pieces (PhysicalConfigData) and a Box fidelity don't wait.
             if sig.pieces != 0 || sig.fidelity == col::FIDELITY_BOX {
                 continue;
-            }
-            if inst.class != "MeshPart" {
-                return false;
             }
             let fid = if !sig.collide && !sig.anchored { col::FIDELITY_HULL } else { sig.fidelity };
             if !matches!(col::hulls(id, fid), Lookup::Ready(_)) {

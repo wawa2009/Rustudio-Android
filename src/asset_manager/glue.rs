@@ -34,6 +34,21 @@ impl Editor {
         }
 
         let polled = self.asset_manager.poll();
+        // Apply place renames immediately even if the Asset Manager panel is closed.
+        let mut remaining_actions = Vec::with_capacity(self.asset_manager.actions.len());
+        let mut renamed_places = Vec::new();
+        for action in std::mem::take(&mut self.asset_manager.actions) {
+            match action {
+                Action::PlaceRenamed { universe_id, place_id, name } => {
+                    renamed_places.push((universe_id, place_id, name));
+                }
+                other => remaining_actions.push(other),
+            }
+        }
+        self.asset_manager.actions = remaining_actions;
+        for (universe_id, place_id, name) in renamed_places {
+            self.sync_renamed_place(universe_id, place_id, &name);
+        }
         let thumbs_dirty = self.asset_manager.thumbs.tick(ctx);
 
         // Keep audio preview state synced with Toolbox's audio player.
@@ -199,8 +214,52 @@ impl Editor {
                 Action::ImportLocalModel(path) => {
                     self.insert_model_file(path);
                 }
+                Action::PlaceRenamed { universe_id, place_id, name } => {
+                    self.sync_renamed_place(universe_id, place_id, &name);
+                }
             }
         }
+    }
+
+    fn sync_renamed_place(&mut self, universe_id: u64, place_id: u64, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut effective_universe = universe_id;
+        let mut updated_open_doc = None;
+        if let Some(o) = self.game.doc.cloud.as_mut() {
+            if o.place_id == place_id {
+                o.name = trimmed.to_string();
+                updated_open_doc = Some(o.local_copy);
+                if effective_universe == 0 {
+                    effective_universe = o.universe_id;
+                }
+            }
+        }
+        if let Some(is_local_copy) = updated_open_doc {
+            self.game.doc.title = if is_local_copy {
+                format!("{trimmed} (local copy)")
+            } else {
+                trimmed.to_string()
+            };
+        }
+        for tab in &mut self.open_places {
+            if tab.place_id == place_id {
+                tab.title = trimmed.to_string();
+                if let Some(o) = tab.cloud_origin.as_mut() {
+                    o.name = trimmed.to_string();
+                    if effective_universe == 0 {
+                        effective_universe = o.universe_id;
+                    }
+                }
+            }
+        }
+        self.cloud.rename_place(effective_universe, place_id, trimmed);
+        let _ = self
+            .cloud
+            .cache
+            .update_name(place_id, effective_universe, Some(trimmed), None);
     }
 
     /// Opens the multi-file native dialog for Asset Manager Bulk Import.

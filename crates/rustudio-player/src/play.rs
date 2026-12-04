@@ -105,6 +105,9 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
+    /// Hold the character anchored right after spawn/respawn until solid,
+    /// non-pending ground is ready beneath the spawn column (or `s.time >= until`).
+    pub(super) spawn_hold_until: Option<f64>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -1388,6 +1391,10 @@ impl Game {
         self.stop_play_worker();
         self.quiet_stop = false;
         self.play_here = None;
+        // Immediately clear play touch state so no held thumbstick/jump or
+        // queued game touches linger after Stop Play.
+        self.touch.zones.playing = false;
+        let _ = self.touch.take_game_events();
         crate::emote_wheel::close();
         drag_input::reset();
         // A TextBox focused in Play (the chat bar) doesn't keep the
@@ -2348,6 +2355,7 @@ impl Game {
             .map(|i| i.referent())
             .collect();
         if let Some(p) = self.play.as_mut() {
+            ch.spawn_hold_until = Some(p.time + 5.0);
             p.physics.skip.extend(parts.iter().copied());
             p.physics.refresh(parts);
             p.character = Some(ch);
@@ -2628,6 +2636,7 @@ impl Game {
             ladder_wait: 0,
             dynamic: Default::default(),
             carried: HashSet::new(),
+            spawn_hold_until: None,
         }
     }
 
@@ -3936,14 +3945,30 @@ impl Game {
         // 2. Character (owned by the client: written to both DataModels).
         let sc = rustudio_core::bench::scope("p2_character");
         let mut hum_out: Option<hum_glue::HumFrameOut> = None;
-        if mode == RunMode::Play && self.play_has_character()
-            && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
-        {
-            let _s = rustudio_core::bench::scope("p2_player_humanoid");
-            hum_out = Some(self.hum_pre(dt));
-            // (the roots the Animator's markers / Stepped / PreSimulation
-            // write against: `hum_stepped_root`)
-            self.hum_roots_seen();
+        if mode == RunMode::Play && self.play_has_character() {
+            if self.play.as_ref().is_some_and(|s| s.map.gameplay_paused()) {
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(ch) = s.character.as_mut() {
+                        let model = ch.model;
+                        let root_xf = s
+                            .physics
+                            .humanoid_root(model)
+                            .map(|(xf, _, _)| xf)
+                            .or(ch.last_root)
+                            .or_else(|| rustudio_render::scene::xform_of(&self.doc, ch.rig.root));
+                        if let Some(xf) = root_xf {
+                            ch.last_root = Some(xf);
+                        }
+                        s.physics.anchor_humanoid(model, root_xf);
+                    }
+                }
+            } else {
+                let _s = rustudio_core::bench::scope("p2_player_humanoid");
+                hum_out = Some(self.hum_pre(dt));
+                // (the roots the Animator's markers / Stepped / PreSimulation
+                // write against: `hum_stepped_root`)
+                self.hum_roots_seen();
+            }
         }
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
@@ -4575,6 +4600,11 @@ impl Game {
                 };
                 mouse_buttons(true);
                 game::fire_gui_events(rt, gui_events, gui_service);
+                // Coalesce consecutive TouchState::Change events per finger id so a
+                // 90Hz/120Hz Android touch-move storm during a slow frame fires at most
+                // one Luau InputChanged/TouchMoved callback per finger while preserving
+                // total accumulated camera/thumbstick delta (dx, dy).
+                let touches = coalesce_game_touches(touches);
                 // Fingers, after the GUI's events for them: the input action
                 // system and the bound actions, then UserInputService's
                 // InputBegan / TouchStarted … (src/library.luau
@@ -5011,9 +5041,13 @@ impl Game {
             self.respawn();
         }
         let initial_due = self.play.as_mut().is_some_and(|s| {
-            let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
-            *frames -= 1;
-            if *frames != 0 {
+            let Some(frames) = s.initial_spawn_frames else { return false };
+            if frames > 1 {
+                s.initial_spawn_frames = Some(frames - 1);
+                return false;
+            }
+            if s.map.streaming() && !s.map.initial_stream_ready() && s.time < 10.0 {
+                s.initial_spawn_frames = Some(1);
                 return false;
             }
             s.initial_spawn_frames = None;
@@ -5296,6 +5330,47 @@ fn client_scripts(cd: &Document, under: &[Option<Ref>]) -> Vec<Ref> {
 
 /// The character's pose: capsule → HumanoidRootPart → Motor6D chain, each
 /// joint turned by its Motor6D.Transform.
+/// Coalesces consecutive `TouchState::Change` events for the same finger id
+/// (with matching `sunk` state), summing their `(dx, dy)` deltas and keeping
+/// the latest `(x, y)` position. Prevents 90Hz/120Hz Android touch-move storms
+/// from spawning dozens of redundant Luau `InputChanged`/`TouchMoved` callbacks
+/// in a single frame while preserving exact camera drag & thumbstick deltas.
+pub(crate) fn coalesce_game_touches(
+    touches: Vec<rustudio_engine::gui::TouchOut>,
+) -> Vec<rustudio_engine::gui::TouchOut> {
+    use rustudio_engine::gui::{TouchOut, TouchState};
+    if touches.len() <= 1 {
+        return touches;
+    }
+    let mut out: Vec<TouchOut> = Vec::with_capacity(touches.len());
+    // Track index in `out` of the latest open `Change` event per finger id.
+    let mut last_change: HashMap<u64, usize> = HashMap::new();
+    for t in touches {
+        match t.state {
+            TouchState::Change => {
+                if let Some(&idx) = last_change.get(&t.id) {
+                    if out[idx].sunk == t.sunk {
+                        out[idx].x = t.x;
+                        out[idx].y = t.y;
+                        out[idx].dx += t.dx;
+                        out[idx].dy += t.dy;
+                        continue;
+                    }
+                }
+                let idx = out.len();
+                last_change.insert(t.id, idx);
+                out.push(t);
+            }
+            TouchState::Begin | TouchState::End | TouchState::Cancel => {
+                // Never merge a Change across a Begin/End/Cancel boundary for this finger.
+                last_change.remove(&t.id);
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 fn character_pose(ch: &Character, transforms: &HashMap<Ref, Xform>) -> Vec<(Ref, Xform)> {
     let rot = Mat3::from_rotation_y(ch.yaw) * Mat3::from_rotation_x(ch.pitch);
     let root = Xform {
@@ -6572,5 +6647,42 @@ mod character_set_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn coalesce_game_touches_preserves_total_camera_delta_and_boundaries() {
+        use rustudio_engine::gui::{TouchOut, TouchState};
+        let mk = |id, state, x, y, dx, dy, sunk| TouchOut {
+            id,
+            state,
+            x,
+            y,
+            dx,
+            dy,
+            sunk,
+            began_on: Vec::new(),
+        };
+        let input = vec![
+            mk(1, TouchState::Begin, 100.0, 300.0, 0.0, 0.0, true),
+            mk(2, TouchState::Begin, 500.0, 200.0, 0.0, 0.0, false),
+            // 90Hz storm: 4 camera moves on finger 2, 3 thumbstick moves on finger 1
+            mk(2, TouchState::Change, 510.0, 202.0, 10.0, 2.0, false),
+            mk(1, TouchState::Change, 105.0, 290.0, 5.0, -10.0, true),
+            mk(2, TouchState::Change, 525.0, 205.0, 15.0, 3.0, false),
+            mk(1, TouchState::Change, 110.0, 280.0, 5.0, -10.0, true),
+            mk(2, TouchState::Change, 540.0, 210.0, 15.0, 5.0, false),
+            mk(1, TouchState::Change, 112.0, 275.0, 2.0, -5.0, true),
+            mk(2, TouchState::End, 540.0, 210.0, 0.0, 0.0, false),
+        ];
+        let out = super::coalesce_game_touches(input);
+        assert_eq!(out.len(), 5, "expected Begin(1), Begin(2), Change(2), Change(1), End(2); got {out:?}");
+        assert_eq!(out[2].id, 2);
+        assert_eq!(out[2].state, TouchState::Change);
+        assert!((out[2].x - 540.0).abs() < 1e-3 && (out[2].y - 210.0).abs() < 1e-3);
+        assert!((out[2].dx - 40.0).abs() < 1e-3 && (out[2].dy - 10.0).abs() < 1e-3);
+        assert_eq!(out[3].id, 1);
+        assert_eq!(out[3].state, TouchState::Change);
+        assert!((out[3].x - 112.0).abs() < 1e-3 && (out[3].y - 275.0).abs() < 1e-3);
+        assert!((out[3].dx - 12.0).abs() < 1e-3 && (out[3].dy - (-25.0)).abs() < 1e-3);
     }
 }

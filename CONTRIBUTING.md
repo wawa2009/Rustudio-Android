@@ -28,7 +28,7 @@ Thank you for contributing to **rustudio**! Please read this guide carefully bef
   cargo build -p rustudio-player
   ```
 
-### Android (`arm64-v8a`)
+### Android (`arm64-v8a`, `x86_64`, `armeabi-v7a`, `x86`)
 
 - **Package ID**: `com.logosforgestudios.rustudio` (`crates/rustudio-android/manifest.yaml`)
 - **Targets & tools**:
@@ -39,6 +39,7 @@ Thank you for contributing to **rustudio**! Please read this guide carefully bef
   ```bash
   CARGO_PROFILE_RELEASE_LTO=thin x build -p rustudio-android --platform android --arch arm64 --format apk --release
   ```
+  xbuild only builds `arm64` and `x64`. The 32-bit ABIs (`armeabi-v7a`, `x86`) come from `tools/android/build-32bit.sh` (NDK r25+ in `ANDROID_NDK_HOME`), which `rustup target add`s `armv7-linux-androideabi` and `i686-linux-android` itself.
 - See [docs/ANDROID.md](docs/ANDROID.md) for Android NDK/SDK setup, touch input architecture, and device debugging.
 
 ---
@@ -97,7 +98,8 @@ cargo test -p rustudio-render --lib -- render::gpu_tests::renderer_pipelines_bui
 
 If your PR touches Android:
 - Confirm `crates/rustudio-android/manifest.yaml` keeps `package: com.logosforgestudios.rustudio`.
-- Confirm the built APK contains only `lib/arm64-v8a/librustudio_android.so` (no Turnip/PanVK/adrenotools `.so` files).
+- Confirm the built APK contains only `librustudio_android.so` per ABI (`lib/arm64-v8a`, `lib/x86_64`, `lib/armeabi-v7a`, `lib/x86`) and no Turnip/PanVK/adrenotools `.so` files.
+- Keep new code buildable for 32-bit targets (`usize` is 32 bits; no `u64`/`usize` mixing, no pointer-size layout assumptions) and keep anything arm64/x86_64-only behind a runtime or `cfg(target_arch)` fallback.
 
 ---
 

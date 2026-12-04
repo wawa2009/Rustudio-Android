@@ -221,11 +221,10 @@ fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Optio
     if !has_humanoid {
         return None;
     }
-    let id = match d.prop(r, "MeshId") {
-        Some(Variant::ContentId(c)) => c.as_str().to_string(),
-        Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-        _ => return None,
-    };
+    let id = mesh_id_prop(d, r);
+    if id.is_empty() {
+        return None;
+    }
     let fid = enum_u32(d.prop(r, "CollisionFidelity")).unwrap_or(crate::collision::FIDELITY_DEFAULT);
     thread_local! {
         static CACHE: std::cell::RefCell<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>> = Default::default();
@@ -323,12 +322,28 @@ struct Sig {
     massless: bool,
 }
 
+/// Resolves a MeshPart's mesh asset URI from `MeshContent` or its legacy `MeshId` twin.
+fn mesh_id_prop(doc: &Document, r: Ref) -> String {
+    for key in ["MeshContent", "MeshId"] {
+        let s = match doc.prop(r, key) {
+            Some(Variant::ContentId(c)) => c.as_str().trim().to_string(),
+            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").trim().to_string(),
+            Some(Variant::String(s)) => s.trim().to_string(),
+            _ => String::new(),
+        };
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
 fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let class = doc.class_of(r)?;
     let xf = xform_of(doc, r)?;
-    let size = vec3_of(doc.prop(r, "Size"))
-        .unwrap_or(Vec3::new(4.0, 1.2, 2.0))
-        .max(Vec3::splat(0.05));
+    let raw_size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.2, 2.0));
+    let fix_axis = |v: f32| if v.is_finite() { v.max(0.05) } else { 0.05 };
+    let size = Vec3::new(fix_axis(raw_size.x), fix_axis(raw_size.y), fix_axis(raw_size.z));
     let kind = match class.as_str() {
         "WedgePart" => 3,
         "CornerWedgePart" => 4,
@@ -346,27 +361,19 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let mut pieces = 0;
     let mut piece_scale = Vec3::ONE;
     let (mesh, fidelity) = if class == "MeshPart" {
-        let id = match doc.prop(r, "MeshId") {
-            Some(Variant::ContentId(c)) => c.as_str().to_string(),
-            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-            Some(Variant::String(s)) => s,
-            _ => String::new(),
-        };
+        let id = mesh_id_prop(doc, r);
         let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
             .unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        // A moving MeshPart collides as Studio's physics does: with the
-        // convex pieces stored in its PhysicalConfigData, at the fidelity
-        // they were made for (a place file doesn't save CollisionFidelity
-        // for MeshParts: Studio takes it from the blob, so a Box blob is a
-        // box). Anchored ones keep the decomposition of the mesh for now.
-        if !anchored {
-            fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
-            if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-                if p.fidelity == fid && pid != 0 {
-                    pieces = pid;
-                    let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
-                    piece_scale = crate::physics_mesh::scale(initial, size);
-                }
+        // A MeshPart (anchored or moving) collides with the convex pieces
+        // stored in its inline PhysicalConfigData (CSGPHS), at the fidelity
+        // they were made for, so map meshes get exact convex collision on
+        // frame 0 without waiting for HTTP mesh downloads.
+        fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
+        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
+            if p.fidelity == fid && pid != 0 {
+                pieces = pid;
+                let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
+                piece_scale = crate::physics_mesh::scale(initial, size);
             }
         }
         (
@@ -428,7 +435,8 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
 /// with the hull; `pending` asks for a rebuild once it is ready.
 fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
-    let id = sig.mesh.as_deref()?;
+    let mesh_arc = sig.mesh.as_ref()?;
+    let id = mesh_arc.as_ref();
     if sig.fidelity == col::FIDELITY_BOX {
         return None;
     }
@@ -436,13 +444,13 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // of one asset share their collider shape (SharedShape is an Arc).
     // Building each one (convex hulls / a trimesh BVH) was ~2.7 s when the live place's
     // Giant map (48k parts) was cloned in.
-    type Key = (String, u32, [u32; 3], bool);
+    type Key = (std::sync::Arc<str>, u32, [u32; 3], bool);
     // An interim shape (decomposition still running) is reused until the
     // decomposition is ready.
     thread_local! {
         static SHAPES: std::cell::RefCell<HashMap<Key, (rp::SharedShape, bool)>> = Default::default();
     }
-    let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
+    let key: Key = (std::sync::Arc::clone(mesh_arc), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
     if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
         if !pending || matches!(col::hulls(id, sig.fidelity), Lookup::Pending) {
             return Some((s, pending));
@@ -463,6 +471,39 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
 
 fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
+
+    if sig.fidelity == col::FIDELITY_HULL {
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+                .or_else(|| col::hull_shape(id, sig.size))
+                .map(|s| (s, false)),
+            Lookup::Pending => col::hull_shape(id, sig.size).map(|s| (s, true)),
+            Lookup::Unavailable => {
+                if col::is_missing(id, col::FIDELITY_HULL) {
+                    None
+                } else {
+                    col::hull_shape(id, sig.size).map(|s| (s, false))
+                }
+            }
+        };
+    }
+
+    // Anchored PreciseConvexDecomposition uses the exact sanitized triangle mesh
+    // so hollow rooms, arches, tunnels, caves, and imported high-poly static meshes
+    // are walkable with zero invisible walls and no background VHACD stall.
+    if sig.fidelity == col::FIDELITY_PRECISE && sig.anchored {
+        if let Some(tri) = col::trimesh(id, sig.size) {
+            return Some((tri, false));
+        }
+        // Trigger a missing-state check if mesh bytes haven't arrived yet; otherwise
+        // fall back to convex hull when all triangles were degenerate.
+        let _ = col::hulls(id, col::FIDELITY_HULL);
+        if col::is_missing(id, col::FIDELITY_HULL) {
+            return None;
+        }
+        return col::hull_shape(id, sig.size).map(|s| (s, false));
+    }
+
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
     let found = if rbx_dom_weak::deterministic() {
@@ -470,16 +511,32 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     } else {
         col::hulls(id, sig.fidelity)
     };
+    let fallback_shape = || {
+        if sig.anchored {
+            col::trimesh(id, sig.size).or_else(|| col::hull_shape(id, sig.size))
+        } else {
+            col::hull_shape(id, sig.size)
+        }
+    };
     match found {
-        Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
-        Lookup::Unavailable => None,
+        Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+            .or_else(fallback_shape)
+            .map(|s| (s, false)),
+        Lookup::Unavailable => {
+            if col::is_missing(id, sig.fidelity) {
+                None
+            } else {
+                fallback_shape().map(|s| (s, false))
+            }
+        }
         Lookup::Pending => {
             let interim = if sig.anchored {
-                col::trimesh(id, sig.size)
+                col::trimesh(id, sig.size).or_else(|| col::hull_shape(id, sig.size))
             } else {
                 match col::hulls(id, col::FIDELITY_HULL) {
-                    Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size),
-                    _ => None,
+                    Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+                        .or_else(|| col::hull_shape(id, sig.size)),
+                    _ => col::hull_shape(id, sig.size),
                 }
             };
             interim.map(|s| (s, true))
@@ -493,6 +550,18 @@ fn rounded_cylinders() -> bool {
         crate::solver::kind() != crate::solver::SolverKind::Rapier
             && std::env::var("RUSTUDIO_SOLVER_ROUND_CYLINDERS").as_deref() != Ok("0")
     })
+}
+
+/// Fidelity key to poll in `collision::hulls` when a mesh collider is still
+/// pending or awaiting asset bytes.
+fn effective_poll_fidelity(sig: &Sig) -> u32 {
+    if (sig.fidelity == crate::collision::FIDELITY_PRECISE && sig.anchored)
+        || (!sig.collide && !sig.anchored)
+    {
+        crate::collision::FIDELITY_HULL
+    } else {
+        sig.fidelity
+    }
 }
 
 /// The collider shape for a part, the shape's own offset inside the part,
@@ -574,7 +643,20 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
             [1.0, 1.0, -1.0],
         ]))
         .unwrap_or_else(|| rp::ColliderBuilder::cuboid(h.x, h.y, h.z)),
-        _ => rp::ColliderBuilder::cuboid(h.x, h.y, h.z),
+        _ => {
+            if let Some(id) = sig.mesh.as_deref() {
+                if sig.fidelity != crate::collision::FIDELITY_BOX {
+                    let check_fid = effective_poll_fidelity(sig);
+                    let lk = crate::collision::hulls(id, check_fid);
+                    if matches!(lk, crate::collision::Lookup::Pending)
+                        || crate::collision::is_missing(id, check_fid)
+                    {
+                        pending = true;
+                    }
+                }
+            }
+            rp::ColliderBuilder::cuboid(h.x, h.y, h.z)
+        }
     };
     // An off-centre union (GeometryService keeps the main part's CFrame):
     // its shape (mesh or Box fidelity) sits where its geometry is.
@@ -1283,6 +1365,7 @@ pub struct Physics {
     /// teleports.
     union_offsets: HashMap<rp::ColliderHandle, rp::Pose>,
     mesh_checked: Option<std::time::Instant>,
+    mesh_gen_seen: u64,
     controller: KinematicCharacterController,
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
@@ -1527,6 +1610,7 @@ impl Physics {
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
             mesh_checked: None,
+            mesh_gen_seen: 0,
             controller,
             gravity,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
@@ -1598,6 +1682,8 @@ impl Physics {
         self.link.new_world();
         self.client_owned.clear();
         self.touch_pending.clear();
+        self.mesh_pending.clear();
+        self.mesh_checked = None;
         self.union_offsets.clear();
         self.pushed_last.clear();
         self.lv_track.clear();
@@ -1731,6 +1817,7 @@ impl Physics {
 
     /// Removes a part's collider (and its assembly's body once empty).
     fn drop_part(&mut self, r: Ref) {
+        self.mesh_pending.remove(&r);
         let Some(pb) = self.parts.remove(&r) else {
             return;
         };
@@ -1865,7 +1952,7 @@ impl Physics {
                 let (xf, sig) = &info[r];
                 let (b, offset, pending) = collider(sig);
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
-                    self.mesh_pending.insert(*r, (m, sig.fidelity));
+                    self.mesh_pending.insert(*r, (m, effective_poll_fidelity(sig)));
                 }
                 let b = b.collision_groups(self.part_groups(doc, *r));
                 // Where the client has it (follow_client): only the
@@ -1976,7 +2063,7 @@ impl Physics {
             let local = inv * pose(xf);
             let (b, offset, pending) = collider(sig);
             if let (true, Some(m)) = (pending, sig.mesh.clone()) {
-                self.mesh_pending.insert(*r, (m, sig.fidelity));
+                self.mesh_pending.insert(*r, (m, effective_poll_fidelity(sig)));
             }
             // The part's mass, centre and inertia as Lua reads them
             // (part_mass: shape, size and density), whatever it collides as;
@@ -2228,6 +2315,92 @@ impl Physics {
         }
     }
 
+    /// Whether any solid `mesh_pending` collider intersects the vertical spawn column
+    /// around `pos` down to `pos.y - max_drop`.
+    pub fn has_pending_mesh_in_column(&self, pos: Vec3, max_drop: f32) -> bool {
+        if self.mesh_pending.is_empty() {
+            return false;
+        }
+        let lo = Vec3::new(pos.x - 1.5, pos.y - max_drop, pos.z - 1.5);
+        let hi = Vec3::new(pos.x + 1.5, pos.y + 2.0, pos.z + 1.5);
+        let col = rp::Aabb::new(rv(lo), rv(hi));
+        let qp = self
+            .world
+            .query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors());
+        for (h, co) in qp.intersect_aabb_conservative(col) {
+            if let Some(r) = self.by_collider.get(&h) {
+                if self.mesh_pending.contains_key(r) {
+                    let b = co.compute_aabb();
+                    if b.mins.x < hi.x
+                        && b.maxs.x > lo.x
+                        && b.mins.y < hi.y
+                        && b.maxs.y > lo.y
+                        && b.mins.z < hi.z
+                        && b.maxs.z > lo.z
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether any solid part currently marked unstreamed intersects the vertical
+    /// spawn column beneath `pos` down to `pos.y - max_drop`.
+    pub fn has_unstreamed_floor_below(&self, pos: Vec3, max_drop: f32) -> bool {
+        if !self.link.has_unstreamed() {
+            return false;
+        }
+        let lo = Vec3::new(pos.x - 1.5, pos.y - max_drop, pos.z - 1.5);
+        let hi = Vec3::new(pos.x + 1.5, pos.y + 2.0, pos.z + 1.5);
+        let col = rp::Aabb::new(rv(lo), rv(hi));
+        let qp = self
+            .world
+            .query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors());
+        for (h, co) in qp.intersect_aabb_conservative(col) {
+            if let Some(r) = self.by_collider.get(&h) {
+                if self.link.is_unstreamed(r) {
+                    let b = co.compute_aabb();
+                    if b.mins.x < hi.x
+                        && b.maxs.x > lo.x
+                        && b.mins.y < hi.y
+                        && b.maxs.y > lo.y
+                        && b.mins.z < hi.z
+                        && b.maxs.z > lo.z
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a solid collider exists within `max_drop` studs beneath `pos`,
+    /// ignoring `own` parts and parts hidden from the player.
+    pub fn has_solid_floor_below<S: std::hash::BuildHasher>(
+        &self,
+        pos: Vec3,
+        max_drop: f32,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> bool {
+        let not_own = |h: rp::ColliderHandle, _: &rp::Collider| {
+            !self
+                .by_collider
+                .get(&h)
+                .is_some_and(|r| own.contains(r) || self.link.hides_part(r))
+        };
+        let qp = self.world.query_pipeline_with_filter(
+            rp::QueryFilter::default()
+                .exclude_sensors()
+                .groups(self.interaction(&self.char_group))
+                .predicate(&not_own),
+        );
+        qp.cast_ray(&rp::Ray::new(rv(pos), rv(-Vec3::Y)), max_drop, true)
+            .is_some()
+    }
+
     /// Applies what changed in the document since the last sync: moved
     /// parts are teleported, anything else rebuilds just their assemblies.
     pub fn sync(&mut self, doc: &mut Document) {
@@ -2247,28 +2420,36 @@ impl Physics {
             }
             doc::Marks::Some(m) => m,
         };
-        // Decompositions that finished since: rebuild those parts with them.
-        if !self.mesh_pending.is_empty()
-            && self
-                .mesh_checked
-                .is_none_or(|t| t.elapsed().as_secs_f32() > 0.25)
-        {
-            self.mesh_checked = Some(std::time::Instant::now());
-            let done: Vec<Ref> = self
-                .mesh_pending
-                .iter()
-                .filter(|(_, (id, fid))| {
-                    !matches!(
-                        crate::collision::hulls(id, *fid),
-                        crate::collision::Lookup::Pending
-                    )
-                })
-                .map(|(r, _)| *r)
-                .collect();
-            for r in done {
-                self.mesh_pending.remove(&r);
-                self.queued.insert(r);
+        // Decompositions that finished since (or new mesh assets arrived): rebuild those parts.
+        if !self.mesh_pending.is_empty() {
+            let mesh_gen = rustudio_core::assets::mesh_generation();
+            let gen_advanced = mesh_gen != self.mesh_gen_seen;
+            if gen_advanced
+                || self
+                    .mesh_checked
+                    .is_none_or(|t| t.elapsed().as_secs_f32() > 0.25)
+            {
+                self.mesh_gen_seen = mesh_gen;
+                self.mesh_checked = Some(std::time::Instant::now());
+                let done: Vec<Ref> = self
+                    .mesh_pending
+                    .iter()
+                    .filter(|(_, (id, fid))| {
+                        let lk = crate::collision::hulls(id, *fid);
+                        !matches!(lk, crate::collision::Lookup::Pending)
+                            && !crate::collision::is_missing(id, *fid)
+                    })
+                    .map(|(r, _)| *r)
+                    .collect();
+                for r in done {
+                    self.mesh_pending.remove(&r);
+                    self.queued.insert(r);
+                }
             }
+        }
+        if marks.is_empty() && self.queued.is_empty() {
+            self.sync_fluid_forces(doc);
+            return;
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
         let mut moved: Vec<Ref> = Vec::new();
@@ -2281,7 +2462,10 @@ impl Physics {
                     | "Size"
                     | "Shape"
                     | "MeshId"
+                    | "MeshContent"
                     | "CollisionFidelity"
+                    | "PhysicalConfigData"
+                    | "InitialSize"
                     | "SolidMeshHolder"
                     | "MeshData2"
                     | "MeshData"
@@ -2389,18 +2573,26 @@ impl Physics {
             self.parts.contains_key(r)
                 || doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
         });
-        if !seeds.is_empty() {
-            let _p = rustudio_core::bench::scope("ps_build");
-            rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
-            self.build(doc, ws, seeds.clone());
-        }
-        for r in moved {
-            self.server_moved.insert(r);
-            if seeds.contains(&r) {
-                continue;
+        if moved.is_empty() {
+            if !seeds.is_empty() {
+                let _p = rustudio_core::bench::scope("ps_build");
+                rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
+                self.build(doc, ws, seeds);
             }
-            let Some(xf) = xform_of(doc, r) else { continue };
-            self.teleport(r, &xf);
+        } else {
+            if !seeds.is_empty() {
+                let _p = rustudio_core::bench::scope("ps_build");
+                rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
+                self.build(doc, ws, seeds.clone());
+            }
+            for r in moved {
+                self.server_moved.insert(r);
+                if seeds.contains(&r) {
+                    continue;
+                }
+                let Some(xf) = xform_of(doc, r) else { continue };
+                self.teleport(r, &xf);
+            }
         }
         self.sync_fluid_forces(doc);
     }
@@ -3501,6 +3693,9 @@ impl Physics {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
+            if b.is_sleeping() {
+                continue;
+            }
             let v = gv(b.linvel());
             for r in &a.parts {
                 out.insert(*r, v);
@@ -3510,6 +3705,9 @@ impl Physics {
             let Some(b) = self.world.bodies.get(h.body) else {
                 continue;
             };
+            if b.is_sleeping() {
+                continue;
+            }
             let v = gv(b.linvel());
             for p in &h.parts {
                 out.insert(p.part, v);
@@ -3960,7 +4158,12 @@ impl Physics {
         // than four steps for the next. The worker and inline paths use
         // the same frame budget, including the opening fractional tick.
         let max_steps = self.throttle.max_world_steps();
-        let wanted = self.accum + dt.max(0.0);
+        let clamped_dt = if self.realtime {
+            dt.clamp(0.0, mech::MAX_FRAME_DT)
+        } else {
+            dt.max(0.0)
+        };
+        let wanted = self.accum + clamped_dt;
         self.accum = wanted.min(h * (max_steps as f32 + mech::PHYSICS_CARRY_MAX_STEPS));
         let owed = ((wanted - self.accum) * 60.0) as u32;
         let jsc = rustudio_core::bench::scope("ph_joints");
@@ -4107,10 +4310,10 @@ impl Physics {
                 };
                 if changed {
                     doc.mark_prop(*r, cframe);
+                    out.moved.push((*r, xf));
                 } else {
                     same += 1;
                 }
-                out.moved.push((*r, xf));
             }
         }
         rustudio_core::bench::add("ph_publish_unchanged", 0.0, same);
@@ -4160,11 +4363,21 @@ impl Physics {
             sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
         }
         let mut hurried_frames = 0u64;
+        // Wall-clock budget for real-time adaptive frames: always execute at least
+        // one 240 Hz tick so simulation never stalls, then yield and drop excess
+        // accumulator backlog if a low-end CPU exceeds the per-frame physics budget.
+        let batch_start = std::time::Instant::now();
+        let wall_budget = std::time::Duration::from_millis(if cfg!(target_os = "android") { 28 } else { 40 });
         // The environmental throttle decides per 60 Hz frame (a group of
         // maxLevel ticks); an unthrottled frame's wall time feeds its level
         // (its ticks may span two batches).
-        for _ in 0..max_steps {
+        for step_idx in 0..max_steps {
             if self.accum <= due {
+                break;
+            }
+            if frame.adaptive && step_idx >= 1 && batch_start.elapsed() >= wall_budget {
+                self.accum = self.accum.min(h * mech::PHYSICS_CARRY_MAX_STEPS);
+                rustudio_core::bench::add("physics_wall_budget_cut", 0.0, 1);
                 break;
             }
             let tick_start = std::time::Instant::now();
@@ -4256,7 +4469,7 @@ impl Physics {
             if hurried_frames > 0 {
                 rustudio_core::bench::add("physics_hurried_frames", 0.0, hurried_frames);
             }
-            self.catch_up_environment(doc, doc_id, h);
+            self.catch_up_environment(doc, doc_id, h, frame.adaptive, batch_start, wall_budget);
         }
     }
 
@@ -4264,7 +4477,15 @@ impl Physics {
     /// a frame wants the world (`PhysicsJob::hurry`). Each runs at the phase the
     /// environment left off at, with the Humanoid assemblies and the client's stand-ins
     /// held still: they are already at the newer time.
-    fn catch_up_environment(&mut self, doc: Option<&Document>, doc_id: u64, h: f32) {
+    fn catch_up_environment(
+        &mut self,
+        doc: Option<&Document>,
+        doc_id: u64,
+        h: f32,
+        adaptive: bool,
+        batch_start: std::time::Instant,
+        wall_budget: std::time::Duration,
+    ) {
         if self.env_owed == 0 {
             return;
         }
@@ -4273,16 +4494,28 @@ impl Physics {
             self.env_owed = 0;
             return;
         }
+        if adaptive && batch_start.elapsed() >= wall_budget {
+            return;
+        }
         let Some(sv) = self.studio.as_mut() else { return };
         let saved = std::mem::take(&mut sv.throttle_exempt);
         let was_throttled = std::mem::replace(&mut sv.throttled, false);
         sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
+        // Cap per-frame environment catch-up so a slow frame cannot cascade into
+        // 16 extra world steps on top of the main physics batch.
+        const MAX_CATCHUP_TICKS_PER_FRAME: u64 = 4;
         // The floor: after ENV_STARVE_MAX frames without a tick the environment takes one
         // frame's worth even when hurried.
         let floor = if self.env_starved >= ENV_STARVE_MAX { 4 } else { 0 };
-        while self.env_owed > 0 && (ticks < floor || !self.hurry.load(std::sync::atomic::Ordering::Relaxed)) {
+        while self.env_owed > 0
+            && ticks < MAX_CATCHUP_TICKS_PER_FRAME
+            && (ticks < floor || !self.hurry.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            if adaptive && ticks > 0 && batch_start.elapsed() >= wall_budget {
+                break;
+            }
             let phase = ((4 - self.env_owed % 4) % 4) as u8;
             if let Some(sv) = self.studio.as_mut() {
                 sv.env_phase = Some(phase);
@@ -6357,6 +6590,301 @@ mod tests {
         assert!((boxed_y - 9.01).abs() < 0.2, "changed fidelity must rebuild: {boxed_y}");
     }
 
+    /// Builds a hollow rectangular arch OBJ: two pillars (x in [0,1] and [3,4], y in [0,3])
+    /// topped by a lintel (x in [0,4], y in [2,3]), z in [0,1]. The opening x in (1,3), y in (0,2)
+    /// is completely hollow.
+    fn hollow_arch_obj() -> String {
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        let mut add_box = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let v = [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ];
+            for p in v {
+                obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
+            }
+            let faces = [
+                [0, 2, 1], [0, 3, 2], // -z
+                [4, 5, 6], [4, 6, 7], // +z
+                [0, 1, 5], [0, 5, 4], // -y
+                [3, 7, 6], [3, 6, 2], // +y
+                [0, 4, 7], [0, 7, 3], // -x
+                [1, 2, 6], [1, 6, 5], // +x
+            ];
+            for f in faces {
+                obj += &format!("f {} {} {}\n", vi + f[0], vi + f[1], vi + f[2]);
+            }
+            vi += 8;
+        };
+        add_box(0.0, 0.0, 0.0, 1.0, 2.0, 1.0); // left pillar
+        add_box(3.0, 0.0, 0.0, 4.0, 2.0, 1.0); // right pillar
+        add_box(0.0, 2.0, 0.0, 4.0, 3.0, 1.0); // lintel
+        obj
+    }
+
+    #[test]
+    fn imported_meshpart_all_four_fidelities_and_hollow_arch() {
+        use rapier3d::prelude as rp;
+        use rbx_dom_weak::types::{Content, ContentId, Enum};
+
+        let id = "rbxtemp://rustudio/import/gltf/test_arch_01.obj";
+        rustudio_core::assets::register_generated(id, hollow_arch_obj().into_bytes());
+        std::env::set_var(
+            "RUSTUDIO_CACHE_DIR",
+            std::env::temp_dir().join("rustudio-physics-arch-test"),
+        );
+
+        let size = Vec3::new(12.0, 9.0, 3.0);
+        let pose = rp::Pose::IDENTITY;
+        // Ray straight through the center of the hollow archway (local x=0, y=-1.5) along +Z.
+        let ray_opening = rp::Ray::new(rp::Vector::new(0.0, -1.5, -5.0), rp::Vector::Z);
+        // Ray straight into the solid left pillar (local x=-4.5, y=-1.5) along +Z.
+        let ray_pillar = rp::Ray::new(rp::Vector::new(-4.5, -1.5, -5.0), rp::Vector::Z);
+        // Ray straight into the solid top lintel (local x=0, y=3.0) along +Z.
+        let ray_lintel = rp::Ray::new(rp::Vector::new(0.0, 3.0, -5.0), rp::Vector::Z);
+
+        // 1. Box (2): mesh_shape returns None so collider() builds an exact oriented cuboid.
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mp_box = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_BOX)),
+        );
+        let (_, sig_box) = part_sig(&doc, mp_box).unwrap();
+        assert_eq!(sig_box.fidelity, crate::collision::FIDELITY_BOX);
+        assert!(mesh_shape(&sig_box).is_none());
+        let (cb_box, _, _) = collider(&sig_box);
+        let sh_box = cb_box.build();
+        assert!(sh_box.shape().cast_ray(&pose, &ray_opening, 20.0, true).is_some(), "Box covers opening");
+
+        // 2. Hull (1): convex hull spans across the arch opening and hits both opening and pillar.
+        let mp_hull = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshContent", Variant::Content(Content::from_uri(id)))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_HULL)),
+        );
+        let (_, sig_hull) = part_sig(&doc, mp_hull).unwrap();
+        assert_eq!(sig_hull.mesh.as_deref(), Some(id), "MeshContent must resolve MeshPart mesh id");
+        let (sh_hull, pending_hull) = mesh_shape(&sig_hull).expect("Hull must build shape");
+        assert!(!pending_hull);
+        assert!(sh_hull.cast_ray(&pose, &ray_opening, 20.0, true).is_some(), "Hull bridges opening");
+        assert!(sh_hull.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(), "Hull hits pillar");
+
+        // 3. PreciseConvexDecomposition (3) anchored: exact trimesh leaves opening 100% passable.
+        let mp_precise = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let (_, sig_precise) = part_sig(&doc, mp_precise).unwrap();
+        let (sh_precise, pending_precise) = mesh_shape(&sig_precise).expect("Precise anchored must build shape");
+        assert!(!pending_precise, "Anchored PreciseConvexDecomposition should not stall pending");
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_opening, 20.0, true).is_none(),
+            "Precise anchored arch opening must NOT have an invisible wall"
+        );
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(),
+            "Precise anchored arch pillar must collide"
+        );
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_lintel, 20.0, true).is_some(),
+            "Precise anchored arch lintel must collide"
+        );
+
+        // 4. Default (0) dynamic: convex decomposition preserves opening without panicking.
+        let _ = crate::collision::wait_ready(
+            id,
+            crate::collision::FIDELITY_DEFAULT,
+            std::time::Duration::from_secs(60),
+        );
+        let mp_default = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_DEFAULT)),
+        );
+        let (_, sig_default) = part_sig(&doc, mp_default).unwrap();
+        let (sh_default, _) = mesh_shape(&sig_default).expect("Default dynamic must build shape");
+        assert!(
+            sh_default.cast_ray(&pose, &ray_opening, 20.0, true).is_none(),
+            "Default decomposition arch opening must NOT be blocked"
+        );
+        assert!(
+            sh_default.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(),
+            "Default decomposition arch pillar must collide"
+        );
+    }
+
+    #[test]
+    fn dynamic_thin_and_degenerate_imported_mesh_does_not_panic() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+
+        // Flat thin quad in XY plane (z = 0) with a degenerate zero-area triangle mixed in.
+        let flat_obj = "v -1.0 -1.0 0.0
+v 1.0 -1.0 0.0
+v 1.0 1.0 0.0
+v -1.0 1.0 0.0
+f 1 2 3
+f 1 3 4
+f 1 1 2
+";
+        let id = "rbxtemp://rustudio/import/obj/thin_panel_test.obj";
+        rustudio_core::assets::register_generated(id, flat_obj.as_bytes().to_vec());
+        let _ = crate::collision::wait_ready(
+            id,
+            crate::collision::FIDELITY_PRECISE,
+            std::time::Duration::from_secs(60),
+        );
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(6.0, 4.0, 0.05))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let (_, sig) = part_sig(&doc, mp).unwrap();
+        let (shape, _) = mesh_shape(&sig).expect("Dynamic thin flat mesh must still build a valid collider");
+        assert!(shape.contains_local_point(rapier3d::prelude::Vector::ZERO));
+    }
+
+    #[test]
+    fn imported_meshpart_anchored_vs_dynamic_precise_no_cache_collision() {
+        use rapier3d::prelude as rp;
+        use rbx_dom_weak::types::{ContentId, Enum};
+
+        let id = "rbxtemp://rustudio/import/fbx/arch_cache_split_test.obj";
+        rustudio_core::assets::register_generated(id, hollow_arch_obj().into_bytes());
+        let _ = crate::collision::wait_ready(
+            id,
+            crate::collision::FIDELITY_PRECISE,
+            std::time::Duration::from_secs(60),
+        );
+        let size = Vec3::new(12.0, 9.0, 3.0);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mp_anch = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let mp_dyn = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let (_, sig_anch) = part_sig(&doc, mp_anch).unwrap();
+        let (_, sig_dyn) = part_sig(&doc, mp_dyn).unwrap();
+        let (sh_anch, p_anch) = mesh_shape(&sig_anch).expect("anchored precise");
+        let (sh_dyn, p_dyn) = mesh_shape(&sig_dyn).expect("dynamic precise");
+        assert!(!p_anch && !p_dyn);
+        assert!(sh_anch.as_trimesh().is_some(), "anchored Precise must use exact TriMesh");
+        assert!(sh_dyn.as_trimesh().is_none(), "dynamic Precise must use VHACD hulls, not TriMesh");
+        let pose = rp::Pose::IDENTITY;
+        let ray_opening = rp::Ray::new(rp::Vector::new(0.0, -1.5, -5.0), rp::Vector::Z);
+        assert!(sh_anch.cast_ray(&pose, &ray_opening, 20.0, true).is_none());
+        assert!(sh_dyn.cast_ray(&pose, &ray_opening, 20.0, true).is_none());
+    }
+
+    #[test]
+    fn imported_meshpart_live_property_changes_and_late_mesh_arrival() {
+        use rbx_dom_weak::types::{Content, Enum};
+
+        let late_id = "rbxtemp://rustudio/import/ply/late_arrival_arch.obj";
+        let ready_id = "rbxtemp://rustudio/import/stl/ready_arch.obj";
+        rustudio_core::assets::register_generated(ready_id, hollow_arch_obj().into_bytes());
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Dynamic CanCollide=false sensor referencing a not-yet-registered mesh.
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("CanCollide", false)
+                .with_property("Size", Vector3::new(12.0, 9.0, 3.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 10.0, 0.0), CFrame::identity().orientation))
+                .with_property("MeshContent", Variant::Content(Content::from_uri(late_id)))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let mut p = Physics::new(&mut doc);
+        assert!(
+            p.mesh_pending.contains_key(&mp),
+            "dynamic non-colliding MeshPart with missing mesh must be tracked in mesh_pending"
+        );
+        assert_eq!(
+            p.mesh_pending.get(&mp).map(|(_, f)| *f),
+            Some(crate::collision::FIDELITY_HULL),
+            "dynamic sensor should poll FIDELITY_HULL rather than kicking off VHACD"
+        );
+
+        // Live MeshContent update to an already-loaded mesh must rebuild immediately and clear mesh_pending.
+        doc.set_prop_live(mp, ustr("Anchored"), Variant::Bool(true));
+        doc.set_prop_live(mp, ustr("CanCollide"), Variant::Bool(true));
+        doc.set_prop_live(mp, ustr("MeshContent"), Variant::Content(Content::from_uri(ready_id)));
+        p.sync(&mut doc);
+        assert!(
+            !p.mesh_pending.contains_key(&mp),
+            "live MeshContent update to loaded mesh must clear stale mesh_pending entry"
+        );
+        let col_handle = p.parts.get(&mp).expect("rebuilt part").collider;
+        let co = p.world.colliders.get(col_handle).expect("collider");
+        assert!(
+            co.shape().as_trimesh().is_some(),
+            "anchored Precise MeshPart after live MeshContent update must use TriMesh"
+        );
+
+        // Live Size and CollisionFidelity -> Box change must rebuild to a Cuboid.
+        doc.set_prop_live(mp, ustr("Size"), Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)));
+        doc.set_prop_live(mp, ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(crate::collision::FIDELITY_BOX)));
+        p.sync(&mut doc);
+        let col_handle = p.parts.get(&mp).expect("rebuilt box part").collider;
+        let co = p.world.colliders.get(col_handle).expect("collider");
+        assert!(co.shape().as_cuboid().is_some(), "live Box fidelity must rebuild to Cuboid");
+    }
+
+    #[test]
+    fn imported_meshpart_special_mesh_and_file_mesh_keep_part_collider() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(4.0, 2.0, 6.0)),
+        );
+        doc.dom.insert(part, InstanceBuilder::new("SpecialMesh"));
+        doc.dom.insert(part, InstanceBuilder::new("FileMesh"));
+        let (_, sig) = part_sig(&doc, part).unwrap();
+        assert!(sig.mesh.is_none(), "SpecialMesh/FileMesh are visual-only in Roblox physics");
+        let (cb, _, pending) = collider(&sig);
+        assert!(!pending);
+        let co = cb.build();
+        assert!(co.shape().as_cuboid().is_some(), "Part with SpecialMesh/FileMesh keeps its Part shape");
+    }
+
     /// A free 2×2×2 part (mass 0.7 × 8 = 5.6) high above the baseplate.
     fn floating(doc: &mut Document, at: Vec3) -> Ref {
         let ws = doc.workspace().unwrap();
@@ -7182,4 +7710,34 @@ fn same_bits(a: &rbx_dom_weak::types::CFrame, b: &rbx_dom_weak::types::CFrame) -
         [p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z].map(f32::to_bits)
     };
     f(a) == f(b)
+}
+
+
+#[cfg(test)]
+mod spiral_of_death_tests {
+    use super::*;
+
+    #[test]
+    fn realtime_step_clamps_huge_frame_spike_to_prevent_spiral_of_death() {
+        let mut doc = Document::new_place();
+        let mut physics = Physics::new(&mut doc);
+        physics.set_realtime(true);
+        // Simulate a 3-second stall frame on a low-end phone.
+        let _ = physics.step(&mut doc, 3.0);
+        // At 240 Hz, MAX_PHYSICS_STEPS is 12; a 3.0 s spike must never run
+        // 720 steps or leave seconds of backlog in `accum`.
+        assert!(
+            physics.steps <= mech::MAX_PHYSICS_STEPS as u64,
+            "ran {} steps on a single 3s spike (max {})",
+            physics.steps,
+            mech::MAX_PHYSICS_STEPS
+        );
+        let max_carry_s = (mech::PHYSICS_CARRY_MAX_STEPS + 1.0) / mech::PHYSICS_HZ;
+        assert!(
+            physics.accum <= max_carry_s,
+            "excess backlog left in accumulator: {} s > {} s",
+            physics.accum,
+            max_carry_s
+        );
+    }
 }

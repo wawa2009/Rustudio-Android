@@ -35,6 +35,7 @@ pub enum Why {
     Install,
     Update,
     Fetch,
+    Repair,
 }
 
 pub enum Msg {
@@ -60,6 +61,7 @@ pub struct PluginManager {
     pub tx: Sender<Msg>,
     rx: Receiver<Msg>,
     started: bool,
+    check_repairs_on_tick: bool,
     startup: VecDeque<PluginSource>,
     pub synced: Option<Result<(), String>>,
     sync_requested_for: Option<u64>,
@@ -105,6 +107,7 @@ impl PluginManager {
             tx,
             rx,
             started: false,
+            check_repairs_on_tick: true,
             startup: VecDeque::new(),
             synced: None,
             sync_requested_for: None,
@@ -146,10 +149,61 @@ impl PluginManager {
         self.startup = self.store.enabled().into_iter().collect();
     }
 
+    /// Queues any enabled, present plugin that is neither loaded in the runtime
+    /// nor already queued in `self.startup`.
+    pub fn queue_unloaded_enabled(&mut self) {
+        if !self.loading_on() {
+            return;
+        }
+        let loaded: HashSet<String> = self.runtime.loaded().into_iter().collect();
+        let queued: HashSet<String> = self.startup.iter().map(|p| p.id.clone()).collect();
+        for p in self.store.enabled() {
+            if !loaded.contains(&p.id) && !queued.contains(&p.id) {
+                self.startup.push_back(p);
+            }
+        }
+    }
+
+    /// Asset ids of enabled installed plugins whose local `.rbxm` payload is
+    /// missing or damaged and not already being downloaded or failed.
+    pub fn missing_enabled_asset_ids(&self) -> Vec<u64> {
+        self.store
+            .list()
+            .into_iter()
+            .filter(|p| {
+                p.kind == PluginKind::Installed
+                    && p.enabled
+                    && !p.present
+                    && !self.busy.contains(&p.id)
+                    && !self.errors.contains_key(&p.id)
+            })
+            .filter_map(|p| p.asset_id)
+            .collect()
+    }
+
+    /// Queues background re-downloads for any enabled installed plugins whose
+    /// local `.rbxm` payload is missing or corrupted. Returns how many were
+    /// queued.
+    pub fn queue_missing_repairs(&mut self, client: Option<SharedClient>) -> usize {
+        if client.is_none() || !self.loading_on() {
+            return 0;
+        }
+        let ids = self.missing_enabled_asset_ids();
+        if ids.is_empty() {
+            return 0;
+        }
+        let count = ids.len();
+        self.info(format!("Plugins: repairing/downloading {count} missing installed plugin(s)"));
+        self.fetch_all(client, ids);
+        count
+    }
+
     /// A place was opened: plugins run again in the new place (Studio
     /// unloads them with the old DataModel and loads them for the new one).
     pub fn on_place_opened(&mut self) {
+        self.check_repairs_on_tick = true;
         if self.runtime.follows_documents() {
+            self.queue_unloaded_enabled();
             return;
         }
         for id in self.runtime.loaded() {
@@ -173,9 +227,11 @@ impl PluginManager {
                 self.runtime.unload(&p.id);
             }
         }
+        self.startup.retain(|p| p.kind != PluginKind::Installed);
         self.store = Store::open(self.store.root.clone(), self.store.plugins_dir.clone(), user_id);
         permissions::init(self.store.installed_dir().join("PluginPermissions.json"));
         self.synced = None;
+        self.check_repairs_on_tick = true;
         if self.loading_on() {
             for p in self.store.enabled().into_iter().filter(|p| p.kind == PluginKind::Installed) {
                 self.startup.push_back(p);
@@ -183,8 +239,14 @@ impl PluginManager {
             if user_id != 0 {
                 let loaded = self.runtime.loaded();
                 for p in self.store.enabled().into_iter().filter(|p| p.kind == PluginKind::Local && loaded.contains(&p.id)) {
-                    if let Err(e) = self.runtime.reload(&p) {
-                        self.error(format!("Plugin {} failed to reload: {e}", p.id));
+                    match self.runtime.reload(&p) {
+                        Ok(()) => {
+                            self.errors.remove(&p.id);
+                        }
+                        Err(e) => {
+                            self.errors.insert(p.id.clone(), e.clone());
+                            self.error(format!("Plugin {} failed to reload: {e}", p.id));
+                        }
                     }
                 }
             }
@@ -193,19 +255,35 @@ impl PluginManager {
 
     /// Once a frame.
     pub fn tick(&mut self, client: Option<SharedClient>, frame_no: u64) {
-        if !self.started {
+        if !self.started && self.loading_on() {
             self.started = true;
             self.queue_startup();
-            if self.loading_on() {
-                self.watcher = Some(Watcher::new(&self.store.plugins_dir));
-            }
+            self.watcher = Some(Watcher::new(&self.store.plugins_dir));
         }
         // One plugin a frame, from the second frame.
         if frame_no >= 2 {
             if let Some(p) = self.startup.pop_front() {
                 if !self.runtime.loaded().contains(&p.id) {
-                    if let Err(e) = self.runtime.load(&p) {
-                        self.error(format!("Plugin {} failed to load: {e}", p.id));
+                    if p.kind == PluginKind::Installed && super::verify_model_file(&p.path).is_err() {
+                        let _ = std::fs::remove_file(&p.path);
+                        self.info(format!("Plugin {} payload was damaged; queuing repair", p.name));
+                        if let Some(aid) = p.asset_id {
+                            if client.is_some() {
+                                self.repair(client.clone(), aid);
+                            } else {
+                                self.errors.insert(p.id.clone(), "Plugin file damaged — sign in and click Repair.".into());
+                            }
+                        }
+                    } else {
+                        match self.runtime.load(&p) {
+                            Ok(()) => {
+                                self.errors.remove(&p.id);
+                            }
+                            Err(e) => {
+                                self.errors.insert(p.id.clone(), e.clone());
+                                self.error(format!("Plugin {} failed to load: {e}", p.id));
+                            }
+                        }
                     }
                 }
             }
@@ -243,6 +321,10 @@ impl PluginManager {
                     }
                 }
             }
+        }
+        if self.signed_in && self.check_repairs_on_tick && self.loading_on() {
+            self.check_repairs_on_tick = false;
+            self.queue_missing_repairs(client.clone());
         }
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m, client.clone());
@@ -301,6 +383,17 @@ impl PluginManager {
         self.download_current(client, asset_id, Why::Update);
     }
 
+    /// Re-downloads and repairs an installed plugin (Reinstall / Repair button
+    /// or automatic recovery after a damaged/missing `.rbxm` payload).
+    pub fn repair(&mut self, client: Option<SharedClient>, asset_id: u64) {
+        let id = super::cloud_id(asset_id);
+        if self.runtime.loaded().contains(&id) {
+            self.runtime.unload(&id);
+        }
+        self.errors.remove(&id);
+        self.download_current(client, asset_id, Why::Repair);
+    }
+
     fn download_current(&mut self, client: Option<SharedClient>, asset_id: u64, why: Why) {
         let id = super::cloud_id(asset_id);
         let Some(client) = client else {
@@ -310,12 +403,13 @@ impl PluginManager {
         if !self.busy.insert(id.clone()) {
             return;
         }
+        self.errors.remove(&id);
         let known = self.store.meta.plugin_metadata.iter().find(|m| m.plugin_asset_id == asset_id).cloned();
         self.spawn(move |tx| {
             let r = (|| {
                 let (s, _) = session_of(&client).ok_or(Failure::SignedOut)?;
                 let mut meta = known.unwrap_or(InstalledMeta { plugin_asset_id: asset_id, enabled: true, ..Default::default() });
-                // Fetch: the version the account installed; Update: the newest.
+                // Fetch: the version the account installed; Update / Repair: the newest.
                 let want = if why == Why::Fetch && meta.asset_version_id != 0 {
                     meta.asset_version_id
                 } else {
@@ -323,17 +417,40 @@ impl PluginManager {
                     let i = info.get(&asset_id).ok_or(Failure::NotFound)?;
                     meta.latest_version = i.version_id;
                     meta.updated = i.updated.clone();
+                    if meta.plugin_name.is_empty() && !i.name.is_empty() {
+                        meta.plugin_name = i.name.clone();
+                    }
                     i.version_id
                 };
                 // The newest version comes by asset id (asset delivery's
                 // assetVersionId route refuses some current versions with 429).
-                let bytes = rp::download(&s, asset_id, if why == Why::Fetch { Some(want) } else { None })?;
-                meta.asset_version_id = want;
+                let bytes = match rp::download(&s, asset_id, if why == Why::Fetch { Some(want) } else { None }) {
+                    Ok(b) => b,
+                    Err(_) if why == Why::Fetch => {
+                        if let Ok(info) = rp::plugin_info(&s, &[asset_id]) {
+                            if let Some(i) = info.get(&asset_id) {
+                                meta.latest_version = i.version_id;
+                                meta.asset_version_id = i.version_id;
+                                meta.updated = i.updated.clone();
+                            }
+                        }
+                        rp::download(&s, asset_id, None)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                if meta.asset_version_id == 0 || why != Why::Fetch {
+                    meta.asset_version_id = if want != 0 { want } else if meta.latest_version != 0 { meta.latest_version } else { 1 };
+                }
                 Ok((meta, bytes))
             })();
+            let what = match why {
+                Why::Update => "update",
+                Why::Repair => "repair",
+                _ => "download",
+            };
             let _ = tx.send(match r {
                 Ok((meta, bytes)) => Msg::Downloaded { meta, bytes, why },
-                Err(failure) => Msg::Failed { id, what: if why == Why::Update { "update" } else { "download" }, failure },
+                Err(failure) => Msg::Failed { id, what, failure },
             });
         });
     }
@@ -348,16 +465,45 @@ impl PluginManager {
             .filter(|a| self.busy.insert(super::cloud_id(**a)))
             .map(|a| self.store.meta.plugin_metadata.iter().find(|m| m.plugin_asset_id == *a).cloned().unwrap_or(InstalledMeta { plugin_asset_id: *a, enabled: true, ..Default::default() }))
             .collect();
+        if metas.is_empty() {
+            return;
+        }
         self.spawn(move |tx| {
             for mut meta in metas {
                 let id = super::cloud_id(meta.plugin_asset_id);
                 let r = session_of(&client).ok_or(Failure::SignedOut).and_then(|(s, _)| {
+                    if meta.asset_version_id == 0 && meta.latest_version == 0 {
+                        if let Ok(info) = rp::plugin_info(&s, &[meta.plugin_asset_id]) {
+                            if let Some(i) = info.get(&meta.plugin_asset_id) {
+                                meta.latest_version = i.version_id;
+                                if meta.updated.is_empty() {
+                                    meta.updated = i.updated.clone();
+                                }
+                                if meta.plugin_name.is_empty() && !i.name.is_empty() {
+                                    meta.plugin_name = i.name.clone();
+                                }
+                            }
+                        }
+                    }
                     let want = meta.asset_version_id;
                     // The account's version; by asset id when that is the newest.
                     let by_id = want == 0 || meta.latest_version == want;
-                    let bytes = rp::download(&s, meta.plugin_asset_id, if by_id { None } else { Some(want) })?;
-                    if want == 0 {
-                        meta.asset_version_id = meta.latest_version;
+                    let bytes = match rp::download(&s, meta.plugin_asset_id, if by_id { None } else { Some(want) }) {
+                        Ok(b) => b,
+                        Err(_) if !by_id => {
+                            if let Ok(info) = rp::plugin_info(&s, &[meta.plugin_asset_id]) {
+                                if let Some(i) = info.get(&meta.plugin_asset_id) {
+                                    meta.latest_version = i.version_id;
+                                    meta.asset_version_id = i.version_id;
+                                    meta.updated = i.updated.clone();
+                                }
+                            }
+                            rp::download(&s, meta.plugin_asset_id, None)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if meta.asset_version_id == 0 {
+                        meta.asset_version_id = if meta.latest_version != 0 { meta.latest_version } else { 1 };
                     }
                     Ok(bytes)
                 });
@@ -384,14 +530,21 @@ impl PluginManager {
                 let loaded = self.runtime.loaded().contains(&p.id);
                 if on && !loaded && self.loading_on() {
                     if p.present {
-                        if let Err(e) = self.runtime.load(&p) {
-                            self.error(format!("Plugin {} failed to load: {e}", p.id));
+                        match self.runtime.load(&p) {
+                            Ok(()) => {
+                                self.errors.remove(&p.id);
+                            }
+                            Err(e) => {
+                                self.errors.insert(p.id.clone(), e.clone());
+                                self.error(format!("Plugin {} failed to load: {e}", p.id));
+                            }
                         }
                     } else if let Some(a) = p.asset_id {
                         self.download_current(client, a, Why::Fetch);
                     }
                 } else if !on && loaded {
                     self.runtime.unload(&p.id);
+                    self.errors.remove(&p.id);
                 }
             }
             Err(e) => self.error(e),
@@ -425,7 +578,16 @@ impl PluginManager {
             return;
         }
         if !p.present {
-            self.error(format!("Plugin {} is not downloaded yet", p.name));
+            let msg = format!("Plugin {} file is missing or damaged — click Repair to re-download.", p.name);
+            self.errors.insert(p.id.clone(), msg.clone());
+            self.error(msg);
+            return;
+        }
+        if p.kind == PluginKind::Installed && super::verify_model_file(&p.path).is_err() {
+            let _ = std::fs::remove_file(&p.path);
+            let msg = format!("Plugin {} payload is corrupted — click Repair to re-download.", p.name);
+            self.errors.insert(p.id.clone(), msg.clone());
+            self.error(msg);
             return;
         }
         let r = if self.runtime.loaded().contains(&p.id) {
@@ -434,8 +596,14 @@ impl PluginManager {
             self.runtime.load(&p)
         };
         match r {
-            Ok(()) => self.info(format!("Reloaded plugin {}", p.name)),
-            Err(e) => self.error(format!("Plugin {} failed to reload: {e}", p.id)),
+            Ok(()) => {
+                self.errors.remove(&p.id);
+                self.info(format!("Reloaded plugin {}", p.name));
+            }
+            Err(e) => {
+                self.errors.insert(p.id.clone(), e.clone());
+                self.error(format!("Plugin {} failed to reload: {e}", p.id));
+            }
         }
     }
 
@@ -528,12 +696,15 @@ impl PluginManager {
                 }
                 self.store.merge_cloud(&s.rows);
                 self.store.merge_details(&s.info, &s.details);
+                self.store.repair_disk_state();
                 let _ = self.store.save();
                 if let Ok(mut g) = permissions::global().lock() {
                     g.merge_cloud(&s.perms);
                 }
                 self.synced = Some(Ok(()));
-                // Missing enabled plugins download; auto-update ones update.
+                // Ensure any enabled plugins already present on disk load dynamically.
+                self.queue_unloaded_enabled();
+                // Missing/damaged enabled plugins download; auto-update ones update.
                 let list = self.store.list();
                 let fetch: Vec<u64> = list.iter().filter(|p| p.kind == PluginKind::Installed && p.enabled && !p.present).filter_map(|p| p.asset_id).collect();
                 let auto: Vec<u64> = list.iter().filter(|p| p.auto_update && p.present && p.has_update()).filter_map(|p| p.asset_id).collect();
@@ -558,16 +729,24 @@ impl PluginManager {
                 self.busy.remove(&id);
                 let was_loaded = self.runtime.loaded().contains(&id);
                 match self.store.install_bytes(meta, &bytes) {
-                    Ok(p) => {
+                    Ok(mut p) => {
                         self.errors.remove(&id);
+                        self.startup.retain(|q| q.id != id);
+                        if matches!(why, Why::Install) && !p.enabled && !p.moderated {
+                            if let Ok(enabled_p) = self.store.set_enabled(&id, true) {
+                                p = enabled_p;
+                            }
+                        }
                         match why {
                             Why::Install => self.info(format!("Installed plugin {} ({id})", p.name)),
                             Why::Update => self.info(format!("Updated plugin {} ({id})", p.name)),
+                            Why::Repair => self.info(format!("Repaired plugin {} ({id})", p.name)),
                             Why::Fetch => {}
                         }
                         if p.enabled && self.loading_on() {
                             let r = if was_loaded { self.runtime.reload(&p) } else { self.runtime.load(&p) };
                             if let Err(e) = r {
+                                self.errors.insert(id.clone(), e.clone());
                                 self.error(format!("Plugin {id} failed to load: {e}"));
                             }
                         }
@@ -607,10 +786,7 @@ impl PluginManager {
     /// Writes a model as a local plugin file and loads it now (Save as
     /// Local Plugin).
     pub fn save_local(&mut self, path: &std::path::Path, bytes: &[u8]) -> Result<PluginSource, String> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        super::atomic_write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let id = super::local_id(&self.store.plugins_dir, path);
         let p = self.store.get(&id).ok_or_else(|| format!("{} is not in the Plugins folder", path.display()))?;
         // The watcher would see it as new: tell it it's known.
@@ -656,12 +832,7 @@ impl PluginManager {
             .unwrap_or_else(|| "Plugin".to_string());
         let dest = self.store.local_save_path(&stem, target_ext);
         let updated = dest.exists();
-        let tmp = dest.with_extension(format!("{target_ext}.tmp"));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", dest.display()));
-        }
+        super::atomic_write(&dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
         let id = super::local_id(&self.store.plugins_dir, &dest);
         if self.store.meta.local.remove(&id).is_some() {
             let _ = self.store.save();
@@ -823,5 +994,166 @@ mod tests {
         m.remove_by_id("cloud_12");
         assert!(!m.runtime.loaded().contains(&"cloud_12".to_string()));
         assert!(m.store.get("cloud_12").is_none());
+    }
+
+    #[test]
+    fn missing_enabled_payload_detected_and_repaired_dynamically() {
+        let root = tmp("mgr-repair");
+        let dir = root.join("Plugins");
+        let mut store = Store::open(root.clone(), dir.clone(), 5);
+        let p = store
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 404,
+                    asset_version_id: 4040,
+                    plugin_name: "Emitter2D".into(),
+                    enabled: true,
+                    local_only: true,
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+        // Simulate missing/0-byte payload on disk after sudden shutdown.
+        std::fs::write(&p.path, b"").unwrap();
+        let reopened = Store::open(root, dir, 5);
+        assert!(!reopened.is_installed(404));
+        let mut m = PluginManager::new(reopened, Box::new(NoRuntime::default()));
+        assert_eq!(m.missing_enabled_asset_ids(), vec![404]);
+
+        // Simulate repair download arriving via channel.
+        m.tx.send(Msg::Downloaded {
+            meta: InstalledMeta {
+                plugin_asset_id: 404,
+                asset_version_id: 4041,
+                latest_version: 4041,
+                plugin_name: "Emitter2D".into(),
+                enabled: true,
+                local_only: true,
+                ..Default::default()
+            },
+            bytes: tiny_rbxm(),
+            why: Why::Repair,
+        })
+        .unwrap();
+        m.tick(None, 2);
+        assert!(m.store.is_installed(404));
+        assert!(m.runtime.loaded().contains(&"cloud_404".to_string()));
+        assert!(m.missing_enabled_asset_ids().is_empty());
+        assert!(!m.errors.contains_key("cloud_404"));
+    }
+
+    #[test]
+    fn synced_and_on_place_opened_load_unloaded_plugins_dynamically() {
+        #[derive(Default)]
+        struct DocFollowingRuntime {
+            enabled: bool,
+            loaded: Vec<String>,
+        }
+        impl PluginRuntime for DocFollowingRuntime {
+            fn load(&mut self, src: &PluginSource) -> Result<(), String> {
+                if !self.loaded.contains(&src.id) {
+                    self.loaded.push(src.id.clone());
+                }
+                Ok(())
+            }
+            fn unload(&mut self, id: &str) {
+                self.loaded.retain(|x| x != id);
+            }
+            fn loaded(&self) -> Vec<String> {
+                self.loaded.clone()
+            }
+            fn enabled(&self) -> bool {
+                self.enabled
+            }
+            fn follows_documents(&self) -> bool {
+                true
+            }
+        }
+
+        let root = tmp("mgr-dynamic-open");
+        let dir = root.join("Plugins");
+        let mut store = Store::open(root.clone(), dir.clone(), 10);
+        store
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 808,
+                    asset_version_id: 8080,
+                    plugin_name: "Emitter2D".into(),
+                    enabled: true,
+                    local_only: true,
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+
+        // Start with runtime disabled on frame 1 (like HostBridge before host_enabled flips).
+        let mut m = PluginManager::new(store, Box::new(DocFollowingRuntime { enabled: false, loaded: Vec::new() }));
+        m.tick(None, 1);
+        assert!(m.runtime.loaded().is_empty());
+
+        // Enable runtime and open place: on_place_opened must still queue unloaded enabled plugins.
+        m.runtime = Box::new(DocFollowingRuntime { enabled: true, loaded: Vec::new() });
+        m.on_place_opened();
+        m.tick(None, 2);
+        assert!(m.runtime.loaded().contains(&"cloud_808".to_string()));
+
+        // Reload works dynamically and clears any prior error.
+        m.errors.insert("cloud_808".into(), "stale error".into());
+        m.reload("cloud_808");
+        assert!(!m.errors.contains_key("cloud_808"));
+        assert!(m.runtime.loaded().contains(&"cloud_808".to_string()));
+
+        // Disable then re-enable loads immediately.
+        m.set_enabled(None, "cloud_808", false);
+        assert!(!m.runtime.loaded().contains(&"cloud_808".to_string()));
+        m.set_enabled(None, "cloud_808", true);
+        assert!(m.runtime.loaded().contains(&"cloud_808".to_string()));
+    }
+
+    #[test]
+    fn synced_message_queues_already_present_plugin() {
+        let root = tmp("mgr-synced-loads");
+        let dir = root.join("Plugins");
+        let mut store = Store::open(root.clone(), dir.clone(), 22);
+        // Install plugin disabled initially, then cloud sync enables it.
+        store
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 909,
+                    asset_version_id: 9090,
+                    plugin_name: "SyncedPlug".into(),
+                    enabled: false,
+                    local_only: true,
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        m.tick(None, 1);
+        m.tick(None, 2);
+        assert!(m.runtime.loaded().is_empty());
+
+        m.tx.send(Msg::Synced(Ok(Box::new(Synced {
+            user_id: 22,
+            rows: vec![rp::CloudPlugin {
+                plugin_asset_id: 909,
+                asset_version_id: 9090,
+                latest_version: 9090,
+                enabled: true,
+                moderated: false,
+                plugin_name: "SyncedPlug".into(),
+                auto_update_enabled: false,
+            }],
+            info: HashMap::new(),
+            details: HashMap::new(),
+            perms: Vec::new(),
+        }))))
+        .unwrap();
+        m.tick(None, 3);
+        m.tick(None, 4);
+        assert!(m.runtime.loaded().contains(&"cloud_909".to_string()));
     }
 }

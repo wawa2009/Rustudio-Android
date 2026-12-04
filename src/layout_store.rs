@@ -22,9 +22,11 @@ use crate::app::{Editor, Harness, Tab};
 use crate::panels::{Home, Panels, Popped};
 use crate::studio_ui::{RibbonTab, RunType};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// How often a changed layout is written while running (and on exit).
 const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// Minimum interval between full JSON change checks in `Saver::tick`.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavedTab {
@@ -112,6 +114,9 @@ pub struct Layout {
     pub homes: HashMap<String, Home>,
     pub zoom: Option<f32>,
     pub ribbon_tab: Option<String>,
+    /// Whether the horizontal ribbon is collapsed into the floating viewport palette.
+    #[serde(default)]
+    pub ribbon_collapsed: Option<bool>,
     pub run_type: Option<String>,
     pub show_grid: Option<bool>,
     pub grid_size: Option<f32>,
@@ -135,9 +140,12 @@ pub struct Layout {
     /// Editor virtual joystick & touch camera rotation settings.
     #[serde(default)]
     pub joystick: Option<crate::editor_joystick::JoystickConfig>,
-    /// Minimized and closed panels kept in the bottom recovery tray across sessions.
+    /// Minimized and closed panels kept in the side-edge collapse rails across sessions.
     #[serde(default)]
     pub minimized: Vec<SavedTab>,
+    /// Remembered edge rail side (`Left`, `Right`, or `Bottom`) for minimized panels.
+    #[serde(default)]
+    pub minimized_sides: HashMap<String, crate::panels::RailSide>,
     /// Saved top-left position of the on-screen virtual mouse touchpad.
     #[serde(default)]
     pub virtual_mouse_pos: Option<[f32; 2]>,
@@ -207,11 +215,33 @@ pub fn enabled(h: &Harness) -> bool {
     h.plain() && !window_arg && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
 }
 
+/// Migrates an older saved layout to the current schema version.
+///
+/// v2 -> v3 resets the dock tree, saved homes, popped windows, and minimized tray so
+/// upgraded users automatically receive the organized default dock layout (Explorer/Toolbox
+/// top-left, Output bottom-left, Properties/Asset Manager right, RuANIMATOR bottom), while
+/// preserving all user preferences (zoom, grid, snapping, dragger, joystick, virtual mouse,
+/// window geometry) and future user rearrangements.
+pub fn migrate_layout(mut layout: Layout) -> Option<Layout> {
+    match layout.version {
+        VERSION => Some(layout),
+        2 => {
+            layout.version = VERSION;
+            layout.dock = None;
+            layout.homes.clear();
+            layout.popped.clear();
+            layout.minimized.clear();
+            layout.minimized_sides.clear();
+            Some(layout)
+        }
+        _ => None,
+    }
+}
+
 pub fn load() -> Option<Layout> {
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<Layout>(&text) {
-        Ok(l) if l.version == VERSION => Some(l),
-        Ok(_) => None,
+        Ok(l) => migrate_layout(l),
         Err(e) => {
             eprintln!("rustudio: ignoring {}: {e}", path().display());
             None
@@ -268,7 +298,11 @@ impl Layout {
     /// The saved panel windows and homes. Tabs also in `main` (or in an
     /// earlier window) are dropped, and windows left empty.
     pub fn panels(&self, main: &DockState<Tab>) -> Panels {
-        let mut out = Panels { popped: Vec::new(), homes: self.homes.clone() };
+        let mut out = Panels {
+            popped: Vec::new(),
+            homes: self.homes.clone(),
+            minimized_sides: self.minimized_sides.clone(),
+        };
         for w in &self.popped {
             let mut dock = w.dock.map_tabs(|t| t.tab());
             dock.retain_tabs(|t| *t != Tab::Viewport && main.find_tab(t).is_none() && out.locate(main, t).is_none());
@@ -293,6 +327,9 @@ impl Layout {
             if let Some(t) = RibbonTab::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
                 ed.ui.tab = if t == RibbonTab::Script { RibbonTab::Home } else { t };
             }
+        }
+        if let Some(v) = self.ribbon_collapsed {
+            ed.ui.ribbon_collapsed = v;
         }
         if let Some(t) = &self.run_type {
             if let Some(t) = RunType::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
@@ -412,15 +449,19 @@ pub struct Saver {
     last: Option<String>,
     /// When the file was last written.
     written: Instant,
+    /// When `tick()` last serialized the layout to check for changes.
+    last_check: Instant,
     /// The last un-maximized, windowed geometry (what to restore to).
     normal: Option<WindowGeom>,
 }
 
 impl Saver {
     pub fn new(loaded: Option<&Layout>) -> Self {
+        let now = Instant::now();
         Saver {
             last: loaded.and_then(|l| serde_json::to_string_pretty(l).ok()),
-            written: Instant::now() - SAVE_EVERY,
+            written: now - SAVE_EVERY,
+            last_check: now - CHECK_EVERY,
             normal: loaded.and_then(|l| l.window),
         }
     }
@@ -436,6 +477,10 @@ impl Saver {
         ed: &Editor,
     ) {
         self.track_window(ctx);
+        if self.last_check.elapsed() < CHECK_EVERY {
+            return;
+        }
+        self.last_check = Instant::now();
         let text = self.text(dock, panels, mobile_windows, ed);
         if self.last.as_deref() == Some(text.as_str()) {
             return;
@@ -506,6 +551,7 @@ impl Saver {
             homes: panels.homes.clone(),
             zoom: Some(ed.ui.zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
+            ribbon_collapsed: Some(ed.ui.ribbon_collapsed),
             run_type: Some(format!("{:?}", ed.ui.run_type)),
             show_grid: Some(ed.show_grid),
             grid_size: Some(ed.ui.grid_size),
@@ -530,6 +576,7 @@ impl Saver {
             floating_windows: mobile_windows.to_saved(),
             joystick: Some(ed.joystick_config),
             minimized: ed.ui.minimized_tabs.iter().filter_map(SavedTab::from_tab).collect(),
+            minimized_sides: panels.minimized_sides.clone(),
             virtual_mouse_pos: ed.virtual_mouse.pos.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| [p.x.round(), p.y.round()]),
             virtual_mouse_size: ed.virtual_mouse.size.filter(|s| s.x.is_finite() && s.y.is_finite()).map(|s| [s.x.round(), s.y.round()]),
         };
@@ -641,5 +688,76 @@ mod tests {
         assert!(layout.panels(&main).popped.is_empty());
         let old: Layout = serde_json::from_str(r#"{"version":1,"zoom":1.25}"#).unwrap();
         assert!(old.popped.is_empty() && old.homes.is_empty());
+        assert!(migrate_layout(old).is_none());
+    }
+
+    #[test]
+    fn v2_layout_migrates_to_v3_preserving_preferences() {
+        let mut homes = HashMap::new();
+        homes.insert("output".into(), Home::With(vec!["explorer".into()]));
+        let v2 = Layout {
+            version: 2,
+            dock: Some(saved_dock(&default_dock())),
+            homes,
+            zoom: Some(1.35),
+            show_grid: Some(false),
+            minimized: vec![SavedTab::Output],
+            ..Default::default()
+        };
+        let migrated = migrate_layout(v2).expect("v2 should migrate to v3");
+        assert_eq!(migrated.version, VERSION);
+        assert!(migrated.dock.is_none(), "v2 dock should reset to organized default");
+        assert!(migrated.homes.is_empty());
+        assert!(migrated.minimized.is_empty());
+        assert_eq!(migrated.zoom, Some(1.35));
+        assert_eq!(migrated.show_grid, Some(false));
+    }
+
+    #[test]
+    fn minimized_sides_round_trip_in_layout() {
+        let main = default_dock();
+        let mut sides = HashMap::new();
+        sides.insert("explorer".into(), crate::panels::RailSide::Left);
+        sides.insert("properties".into(), crate::panels::RailSide::Right);
+        sides.insert("output".into(), crate::panels::RailSide::Bottom);
+
+        let layout = Layout {
+            version: VERSION,
+            minimized: vec![SavedTab::Explorer, SavedTab::Properties, SavedTab::Output],
+            minimized_sides: sides.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&layout).unwrap();
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        let panels = back.panels(&main);
+        assert_eq!(panels.minimized_sides, sides);
+        assert_eq!(panels.rail_side_for(&Tab::Explorer), crate::panels::RailSide::Left);
+        assert_eq!(panels.rail_side_for(&Tab::Properties), crate::panels::RailSide::Right);
+        assert_eq!(panels.rail_side_for(&Tab::Output), crate::panels::RailSide::Bottom);
+    }
+
+    #[test]
+    fn ribbon_collapsed_round_trips_in_layout() {
+        for state in [true, false] {
+            let layout = Layout {
+                version: VERSION,
+                ribbon_collapsed: Some(state),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&layout).unwrap();
+            let back: Layout = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.ribbon_collapsed, Some(state));
+        }
+
+        let legacy: Layout = serde_json::from_str(r#"{"version":3}"#).unwrap();
+        assert_eq!(legacy.ribbon_collapsed, None);
+
+        let v2 = Layout {
+            version: 2,
+            ribbon_collapsed: Some(true),
+            ..Default::default()
+        };
+        let migrated = migrate_layout(v2).expect("v2 layout should migrate to v3");
+        assert_eq!(migrated.ribbon_collapsed, Some(true));
     }
 }

@@ -189,6 +189,20 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnL
     state: i32,
 ) {
     rustudio::android::lifecycle::on_java_lifecycle(state);
+    // On Android onResume (3), immediately wake the Discord RPC background worker
+    // to verify socket liveness and re-assert Rich Presence. Never clear on pause/stop (1|2).
+    if state == 3 {
+        rustudio::discord_rpc::notify_app_resumed_global();
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnNetworkChanged(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    rustudio::discord_rpc::notify_network_changed_global();
 }
 
 #[cfg(target_os = "android")]

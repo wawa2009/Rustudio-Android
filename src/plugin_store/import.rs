@@ -150,11 +150,11 @@ pub fn plan(src: &StudioInstall, user_id: u64) -> Vec<Item> {
 pub fn run(store: &mut Store, items: &[Item]) -> Report {
     let mut r = Report::default();
     let copy = |from: &Path, to: &Path| -> Result<bool, String> {
-        if to.exists() {
+        if std::fs::metadata(to).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
             return Ok(false);
         }
-        std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::copy(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        let bytes = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        super::atomic_write(to, &bytes).map_err(|e| format!("{}: {e}", to.display()))?;
         Ok(true)
     };
     for it in items {
@@ -174,7 +174,7 @@ pub fn run(store: &mut Store, items: &[Item]) -> Report {
             },
             Item::Installed { asset_id, version_id, from, settings } => {
                 if store.meta.plugin_metadata.iter().any(|m| m.plugin_asset_id == *asset_id && m.asset_version_id == *version_id)
-                    && store.version_file(*asset_id, *version_id).is_file()
+                    && super::is_valid_model_file(&store.version_file(*asset_id, *version_id))
                 {
                     r.skipped.push(format!("cloud_{asset_id} (already installed)"));
                     continue;

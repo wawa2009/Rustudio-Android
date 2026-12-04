@@ -226,6 +226,16 @@ impl Build {
             }
 
             let mut codegen = config.clone();
+            let native_codegen = target.starts_with("x86_64") || target.starts_with("aarch64");
+            if !native_codegen {
+                codegen
+                    .include(&codegen_include_dir)
+                    .include(&vm_include_dir)
+                    .define("LUACODEGEN_API", "extern \"C\"")
+                    .file(luau_source_dir.join("CodeGen").join("stub").join("lcodegen_unsupported.cpp"))
+                    .out_dir(&build_dir)
+                    .compile(codegen_lib_name);
+            } else {
             if target.contains("android") {
                 // rustudio: CodeBlockUnwind.cpp declares __register_frame /
                 // __deregister_frame weak, so that a platform without them
@@ -245,6 +255,7 @@ impl Build {
                 .add_files_by_ext_sorted(&codegen_source_dir, "cpp")
                 .out_dir(&build_dir)
                 .compile(codegen_lib_name);
+            }
         }
 
         // Build `Common` library

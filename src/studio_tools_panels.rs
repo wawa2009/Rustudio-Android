@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-use egui::{Color32, FontId, RichText, Sense, Vec2};
+use egui::{FontId, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Tags, Variant};
 use rbx_dom_weak::ustr;
 use rustudio_core::collision_groups::{
@@ -27,7 +27,9 @@ use rustudio_core::collision_groups::{
 };
 use rustudio_core::math::{v3, Xform};
 use rustudio_engine::runtime::Side;
-use rustudio_engine::theme;
+fn pal() -> crate::studio_ui::theme::ThemePalette {
+    crate::studio_ui::theme::current()
+}
 
 use crate::app::Editor;
 use crate::cloud_ui::DraftState;
@@ -723,7 +725,7 @@ impl Editor {
             *target = EvalTarget::Edit;
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Target:").color(theme::TEXT_DIM).small());
+            ui.label(RichText::new("Target:").color(pal().text_muted).small());
             if ui.add_enabled(!playing, egui::Button::selectable(*target == EvalTarget::Edit, "Edit")).clicked() {
                 *target = EvalTarget::Edit;
             }
@@ -755,7 +757,7 @@ impl Editor {
                 ui.label(
                     RichText::new(format!("({} in history, ↑/↓)", self.ui.tools.cmd_history.len()))
                         .small()
-                        .color(theme::TEXT_DIM),
+                        .color(pal().text_muted),
                 );
             }
         });
@@ -849,7 +851,7 @@ impl Editor {
 
         if let Some((ok, msg)) = &self.ui.tools.cmd_last_result {
             ui.add_space(4.0);
-            let col = if *ok { Color32::from_rgb(130, 210, 130) } else { theme::ERROR };
+            let col = if *ok { pal().success } else { pal().danger };
             ui.label(RichText::new(msg).small().color(col));
         }
     }
@@ -864,14 +866,14 @@ impl Editor {
         let parent_path = crate::mcp::tree::path(&self.game.doc, parent);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Insert into:").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Insert into:").small().color(pal().text_muted));
             ui.label(RichText::new(&parent_path).small().strong());
         });
         if playing {
             ui.label(
                 RichText::new("Stop Play to insert instances into the Edit DataModel.")
                     .small()
-                    .color(theme::WARN),
+                    .color(pal().warning),
             );
         }
 
@@ -948,7 +950,7 @@ impl Editor {
                                 .unwrap_or("Other");
                             if cat != last_cat {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(cat).small().strong().color(theme::TEXT_DIM));
+                                ui.label(RichText::new(cat).small().strong().color(pal().text_muted));
                                 last_cat = cat.to_string();
                             }
                         }
@@ -963,7 +965,7 @@ impl Editor {
                             continue;
                         }
                         ui.add_space(4.0);
-                        ui.label(RichText::new(cat_name).small().strong().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(cat_name).small().strong().color(pal().text_muted));
                         for &c in items {
                             if !rustudio_core::doc::is_creatable(c) {
                                 continue;
@@ -988,16 +990,14 @@ impl Editor {
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
         if enabled && resp.hovered() {
-            ui.painter().rect_filled(r, 2.0, theme::HOVER_BG);
+            ui.painter().rect_filled(r, 4.0, pal().hover);
         }
         let icon = egui::Rect::from_min_size(r.min + Vec2::new(4.0, 3.0), Vec2::splat(16.0));
         crate::icons::paint_class_icon(ui.painter(), icon, class);
         let col = if !enabled {
-            theme::TEXT_DIM
-        } else if resp.hovered() {
-            Color32::WHITE
+            pal().text_dim
         } else {
-            theme::TEXT
+            pal().text
         };
         ui.painter().text(
             egui::pos2(r.min.x + 26.0, r.center().y),
@@ -1111,20 +1111,20 @@ impl Editor {
             ui.label(
                 RichText::new(format!("{} undo · {} redo", undo_count, self.ui.tools.hist_redo_stack.len()))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
             if recording {
-                ui.label(RichText::new("● Recording").small().color(theme::WARN));
+                ui.label(RichText::new("● Recording").small().color(pal().warning));
             }
             if !chs_enabled {
-                ui.label(RichText::new("(History disabled)").small().color(theme::WARN));
+                ui.label(RichText::new("(History disabled)").small().color(pal().warning));
             }
         });
         if playing {
             ui.label(
                 RichText::new("Undo/Redo is paused while Play is active.")
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
         }
         ui.separator();
@@ -1138,7 +1138,7 @@ impl Editor {
             .show(ui, |ui| {
                 if self.ui.tools.hist_undo_stack.is_empty() && self.ui.tools.hist_redo_stack.is_empty() {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("No recorded actions yet.").color(theme::TEXT_DIM));
+                    ui.label(RichText::new("No recorded actions yet.").color(pal().text_muted));
                     return;
                 }
 
@@ -1149,7 +1149,7 @@ impl Editor {
                         !playing,
                         egui::Button::selectable(
                             false,
-                            RichText::new(format!("↷ {}", rec.label)).color(theme::TEXT_DIM),
+                            RichText::new(format!("↷ {}", rec.label)).color(pal().text_muted),
                         ),
                     );
                     if resp.clicked() {
@@ -1159,7 +1159,7 @@ impl Editor {
 
                 // Current state marker
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("▸ Current State").strong().color(Color32::from_rgb(120, 195, 255)));
+                    ui.label(RichText::new("▸ Current State").strong().color(pal().accent));
                 });
 
                 // Undo stack (most recent first)
@@ -1220,7 +1220,7 @@ impl Editor {
             } else {
                 format!("Open script buffers: {} ({} modified)", local_entries.len(), local_entries.iter().filter(|e| e.3).count())
             };
-            ui.label(RichText::new(mode_text).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(mode_text).small().color(pal().text_muted));
         });
         ui.separator();
 
@@ -1237,18 +1237,18 @@ impl Editor {
                 if is_live {
                     ui.label(RichText::new("Team Create Drafts").strong());
                     if live_refs.is_empty() {
-                        ui.label(RichText::new("No uncommitted Team Create script drafts.").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("No uncommitted Team Create script drafts.").small().color(pal().text_muted));
                     }
                     for r in &live_refs {
                         let state = self.live_draft_state(*r);
                         let path = crate::mcp::tree::path(&self.game.doc, *r);
                         let class = self.game.doc.class_of(*r).map(|c| c.to_string()).unwrap_or_else(|| "Script".into());
                         let (badge, col) = match state {
-                            DraftState::Conflict => ("Conflict", theme::ERROR),
-                            DraftState::Rejected => ("Rejected", theme::ERROR),
-                            DraftState::Committing => ("Committing…", theme::WARN),
-                            DraftState::Submitted => ("Submitted", Color32::from_rgb(130, 200, 120)),
-                            _ => ("Draft", Color32::from_rgb(120, 185, 255)),
+                            DraftState::Conflict => ("Conflict", pal().danger),
+                            DraftState::Rejected => ("Rejected", pal().danger),
+                            DraftState::Committing => ("Committing…", pal().warning),
+                            DraftState::Submitted => ("Submitted", pal().success),
+                            _ => ("Draft", pal().info),
                         };
                         ui.horizontal(|ui| {
                             crate::icons::class_icon(ui, &class, 16.0);
@@ -1276,18 +1276,18 @@ impl Editor {
                     ui.label(
                         RichText::new("No scripts are open in the Script Editor yet.")
                             .small()
-                            .color(theme::TEXT_DIM),
+                            .color(pal().text_muted),
                     );
                 }
                 for (r, class, path, modified, lines) in &local_entries {
                     ui.horizontal(|ui| {
                         crate::icons::class_icon(ui, class, 16.0);
                         ui.label(path);
-                        ui.label(RichText::new(format!("{lines}L")).small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("{lines}L")).small().color(pal().text_muted));
                         if *modified {
-                            ui.label(RichText::new("Modified").small().color(theme::WARN));
+                            ui.label(RichText::new("Modified").small().color(pal().warning));
                         } else {
-                            ui.label(RichText::new("Synced").small().color(Color32::from_rgb(130, 200, 120)));
+                            ui.label(RichText::new("Synced").small().color(pal().success));
                         }
                         if ui.small_button("Open").clicked() {
                             open_ref = Some(*r);
@@ -1368,7 +1368,7 @@ impl Editor {
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Scope:").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Scope:").small().color(pal().text_muted));
             for (idx, label) in [(0u8, "All Scripts"), (1, "Script"), (2, "LocalScript"), (3, "ModuleScript")] {
                 if ui.selectable_label(self.ui.tools.find_class_filter == idx, label).clicked() {
                     self.ui.tools.find_class_filter = idx;
@@ -1397,10 +1397,10 @@ impl Editor {
                     format!("{count} match{}", if count == 1 { "" } else { "es" })
                 })
                 .small()
-                .color(theme::TEXT_DIM),
+                .color(pal().text_muted),
             );
             if let Some(status) = &self.ui.tools.find_status {
-                ui.label(RichText::new(format!("· {status}")).small().color(Color32::from_rgb(130, 200, 120)));
+                ui.label(RichText::new(format!("· {status}")).small().color(pal().success));
             }
         });
         ui.separator();
@@ -1425,12 +1425,12 @@ impl Editor {
                             .horizontal(|ui| {
                                 crate::icons::class_icon(ui, &hit.class, 14.0);
                                 ui.label(RichText::new(format!("{}:{}", hit.path, hit.line)).strong().small());
-                                ui.label(RichText::new(&hit.preview).font(FontId::monospace(12.0)).color(theme::TEXT_DIM));
+                                ui.label(RichText::new(&hit.preview).font(FontId::monospace(12.0)).color(pal().text_muted));
                             })
                             .response
                             .interact(Sense::click());
                         if resp.hovered() {
-                            ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, theme::HOVER_BG));
+                            ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
                         }
                         if resp.clicked() {
                             jump = Some((hit.script, hit.line));
@@ -1705,7 +1705,7 @@ impl Editor {
             // Left pane: Class list
             ui.vertical(|ui| {
                 ui.set_width((avail.x * 0.34).clamp(150.0, 240.0));
-                ui.label(RichText::new(format!("{} classes", class_names.len())).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("{} classes", class_names.len())).small().color(pal().text_muted));
                 egui::ScrollArea::vertical()
                     .id_salt("obj_browser_classes")
                     .max_height((avail.y - 24.0).max(160.0))
@@ -1731,10 +1731,10 @@ impl Editor {
                     crate::icons::class_icon(ui, &sel, 18.0);
                     ui.label(RichText::new(&sel).strong().size(15.0));
                     if rustudio_core::doc::is_creatable(&sel) {
-                        ui.label(RichText::new("Creatable").small().color(Color32::from_rgb(130, 200, 120)));
+                        ui.label(RichText::new("Creatable").small().color(pal().success));
                     }
                     if api.and_then(|a| a.classes.get(&sel)).is_some_and(|c| c.service) {
-                        ui.label(RichText::new("Service").small().color(Color32::from_rgb(120, 185, 255)));
+                        ui.label(RichText::new("Service").small().color(pal().info));
                     }
                 });
 
@@ -1751,10 +1751,10 @@ impl Editor {
                 }
                 if chain.len() > 1 {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Hierarchy:").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Hierarchy:").small().color(pal().text_muted));
                         for (i, ancestor) in chain.iter().enumerate() {
                             if i > 0 {
-                                ui.label(RichText::new("→").small().color(theme::TEXT_DIM));
+                                ui.label(RichText::new("→").small().color(pal().text_muted));
                             }
                             if ui.small_button(ancestor).clicked() {
                                 self.ui.tools.browser_selected = ancestor.clone();
@@ -1814,10 +1814,10 @@ impl Editor {
                                 }
                             }
                             for (section, list, badge_col) in [
-                                ("Properties", props, Color32::from_rgb(130, 195, 255)),
-                                ("Methods / Functions", funcs, Color32::from_rgb(200, 160, 255)),
-                                ("Events", events, Color32::from_rgb(255, 200, 110)),
-                                ("Callbacks", callbacks, Color32::from_rgb(150, 220, 160)),
+                                ("Properties", props, pal().info),
+                                ("Methods / Functions", funcs, pal().accent_secondary),
+                                ("Events", events, pal().warning),
+                                ("Callbacks", callbacks, pal().success),
                             ] {
                                 if list.is_empty() {
                                     continue;
@@ -1829,16 +1829,16 @@ impl Editor {
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new(&name).color(badge_col));
                                                 if owner != sel {
-                                                    ui.label(RichText::new(format!("({owner})")).small().color(theme::TEXT_DIM));
+                                                    ui.label(RichText::new(format!("({owner})")).small().color(pal().text_muted));
                                                 }
                                                 if ro {
-                                                    ui.label(RichText::new("RO").small().color(theme::TEXT_DIM));
+                                                    ui.label(RichText::new("RO").small().color(pal().text_muted));
                                                 }
                                                 if dep {
-                                                    ui.label(RichText::new("Deprecated").small().color(theme::WARN));
+                                                    ui.label(RichText::new("Deprecated").small().color(pal().warning));
                                                 }
                                                 if sec != "None" {
-                                                    ui.label(RichText::new(sec).small().color(theme::TEXT_DIM));
+                                                    ui.label(RichText::new(sec).small().color(pal().text_muted));
                                                 }
                                             });
                                         }
@@ -1870,9 +1870,9 @@ impl Editor {
                             ui.label(RichText::new(format!("Properties ({})", props.len())).strong());
                             for (p, owner) in props {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&p).color(Color32::from_rgb(130, 195, 255)));
+                                    ui.label(RichText::new(&p).color(pal().info));
                                     if owner != sel {
-                                        ui.label(RichText::new(format!("({owner})")).small().color(theme::TEXT_DIM));
+                                        ui.label(RichText::new(format!("({owner})")).small().color(pal().text_muted));
                                     }
                                 });
                             }
@@ -1898,7 +1898,7 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width((avail.x * 0.34).clamp(150.0, 240.0));
-                ui.label(RichText::new(format!("{} enums", enum_names.len())).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("{} enums", enum_names.len())).small().color(pal().text_muted));
                 egui::ScrollArea::vertical()
                     .id_salt("obj_browser_enums")
                     .max_height((avail.y - 24.0).max(160.0))
@@ -1924,7 +1924,7 @@ impl Editor {
                             for (item, val) in items {
                                 ui.horizontal(|ui| {
                                     ui.label(item);
-                                    ui.label(RichText::new(format!("= {val}")).small().color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(format!("= {val}")).small().color(pal().text_muted));
                                 });
                             }
                         } else if let Some(edef) = db.enums.get(sel.as_str()) {
@@ -1933,7 +1933,7 @@ impl Editor {
                             for (item, val) in items {
                                 ui.horizontal(|ui| {
                                     ui.label(item);
-                                    ui.label(RichText::new(format!("= {val}")).small().color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(format!("= {val}")).small().color(pal().text_muted));
                                 });
                             }
                         }
@@ -1972,7 +1972,7 @@ impl Editor {
                     if warns == 1 { "" } else { "s" },
                 ))
                 .small()
-                .color(theme::TEXT_DIM),
+                .color(pal().text_muted),
             );
         });
         if refresh {
@@ -1989,14 +1989,14 @@ impl Editor {
                     ui.add_space(12.0);
                     ui.label(
                         RichText::new("No syntax errors or warnings found.")
-                            .color(Color32::from_rgb(130, 200, 120)),
+                            .color(pal().success),
                     );
                     return;
                 }
                 for diag in &self.ui.tools.analysis_diags {
                     let (badge, col) = match diag.severity {
-                        DiagSeverity::Error => ("ERR", theme::ERROR),
-                        DiagSeverity::Warning => ("WARN", theme::WARN),
+                        DiagSeverity::Error => ("ERR", pal().danger),
+                        DiagSeverity::Warning => ("WARN", pal().warning),
                     };
                     let bg_idx = ui.painter().add(egui::Shape::Noop);
                     let resp = ui
@@ -2008,7 +2008,7 @@ impl Editor {
                         .response
                         .interact(Sense::click());
                     if resp.hovered() {
-                        ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, theme::HOVER_BG));
+                        ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
                     }
                     if resp.clicked() {
                         jump = Some((diag.script, diag.line));
@@ -2083,7 +2083,7 @@ impl Editor {
             } else {
                 "Edit Mode".to_string()
             };
-            ui.label(RichText::new(status).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(status).small().color(pal().text_muted));
         });
         ui.separator();
 
@@ -2118,26 +2118,26 @@ impl Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.label(RichText::new("No scripts found.").color(theme::TEXT_DIM));
+                    ui.label(RichText::new("No scripts found.").color(pal().text_muted));
                     return;
                 }
                 for (r, cls, path, disabled, lines) in rows {
                     ui.horizontal(|ui| {
                         crate::icons::class_icon(ui, &cls, 16.0);
                         let active_badge = if cls == "ModuleScript" {
-                            ("Module", theme::TEXT_DIM)
+                            ("Module", pal().text_muted)
                         } else if disabled {
-                            ("Disabled", theme::TEXT_DIM)
+                            ("Disabled", pal().text_muted)
                         } else if playing {
-                            ("Running", Color32::from_rgb(120, 215, 130))
+                            ("Running", pal().success)
                         } else {
-                            ("Ready", Color32::from_rgb(130, 185, 240))
+                            ("Ready", pal().info)
                         };
                         ui.label(RichText::new(active_badge.0).small().color(active_badge.1));
                         if ui.link(&path).clicked() {
                             open_ref = Some(r);
                         }
-                        ui.label(RichText::new(format!("{lines}L")).small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("{lines}L")).small().color(pal().text_muted));
                         if cls != "ModuleScript" {
                             let mut dis = disabled;
                             if ui.add_enabled(!playing, egui::Checkbox::new(&mut dis, "Disabled")).changed() {
@@ -2302,7 +2302,7 @@ impl Editor {
                 }
             }
             if let Some((ok, msg)) = &self.ui.tools.run_script_status {
-                let col = if *ok { Color32::from_rgb(130, 210, 130) } else { theme::ERROR };
+                let col = if *ok { pal().success } else { pal().danger };
                 ui.label(RichText::new(msg).small().color(col));
             }
         });
@@ -2359,7 +2359,7 @@ impl Editor {
             ui.label(
                 RichText::new(format!("{} selected", sel.len()))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
         });
         ui.separator();
@@ -2377,7 +2377,7 @@ impl Editor {
                     ui.label(
                         RichText::new("No CollectionService tags in this place yet. Add one above.")
                             .small()
-                            .color(theme::TEXT_DIM),
+                            .color(pal().text_muted),
                     );
                     return;
                 }
@@ -2401,7 +2401,7 @@ impl Editor {
                         {
                             toggle_action = Some((tag.clone(), checked));
                         }
-                        ui.label(RichText::new(format!("({})", refs.len())).small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("({})", refs.len())).small().color(pal().text_muted));
                         if !refs.is_empty() && ui.small_button("Select").clicked() {
                             select_refs = Some(refs.clone());
                         }
@@ -2673,7 +2673,7 @@ impl Editor {
                     MAX_GROUPS
                 ))
                 .small()
-                .color(theme::TEXT_DIM),
+                .color(pal().text_muted),
             );
         });
 
@@ -2681,7 +2681,7 @@ impl Editor {
             ui.label(
                 RichText::new("Stop Play to edit collision groups on the Edit DataModel.")
                     .small()
-                    .color(theme::WARN),
+                    .color(pal().warning),
             );
         }
 
@@ -2689,7 +2689,7 @@ impl Editor {
 
         // Selected group assignment bar
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Active Group:").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Active Group:").small().color(pal().text_muted));
             ui.label(RichText::new(&self.ui.tools.cg_selected).small().strong());
             ui.separator();
             let assign_label = format!("Assign Selected Parts ({})", selected_parts.len());
@@ -2893,9 +2893,9 @@ impl Editor {
         if let Some((ok, msg)) = &self.ui.tools.cg_status {
             ui.add_space(4.0);
             let col = if *ok {
-                Color32::from_rgb(130, 210, 130)
+                pal().success
             } else {
-                theme::ERROR
+                pal().danger
             };
             ui.label(RichText::new(msg).small().color(col));
         }
@@ -2979,25 +2979,25 @@ impl Editor {
             ui.label(
                 RichText::new("Stop Play to align objects.")
                     .small()
-                    .color(theme::WARN),
+                    .color(pal().warning),
             );
         } else if alignable_count < 2 {
             ui.label(
                 RichText::new("Select 2 or more Parts or Models to align.")
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
         } else if !any_axis {
             ui.label(
                 RichText::new("Enable at least one axis (X, Y, or Z).")
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
         } else {
             ui.label(
                 RichText::new(format!("{alignable_count} alignable objects selected"))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal().text_muted),
             );
         }
 
@@ -3014,7 +3014,7 @@ impl Editor {
 
         if let Some(msg) = &self.ui.tools.align_status {
             ui.add_space(4.0);
-            ui.label(RichText::new(msg).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(msg).small().color(pal().text_muted));
         }
     }
 
@@ -3240,7 +3240,7 @@ impl Editor {
         }
 
         if sheets.is_empty() {
-            ui.label(egui::RichText::new("No StyleSheets in this place yet. Click + StyleSheet to create one in ReplicatedStorage.").color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("No StyleSheets in this place yet. Click + StyleSheet to create one in ReplicatedStorage.").color(pal().text_muted));
             return;
         }
 
@@ -3248,7 +3248,7 @@ impl Editor {
         let gui_target = self.gui_target();
         if let Some(target) = gui_target {
             let tname = self.game.doc.dom.get_by_ref(target).map(|i| i.name.clone()).unwrap_or_default();
-            ui.label(egui::RichText::new(format!("Target GUI: {tname}")).small().color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new(format!("Target GUI: {tname}")).small().color(pal().text_muted));
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {

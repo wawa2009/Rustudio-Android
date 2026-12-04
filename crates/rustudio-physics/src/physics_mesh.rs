@@ -85,7 +85,8 @@ impl Geometry {
 }
 
 fn u32_at(b: &[u8], o: usize) -> Result<u32, String> {
-    b.get(o..o + 4)
+    o.checked_add(4)
+        .and_then(|end| b.get(o..end))
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| "truncated".to_string())
 }
@@ -103,6 +104,9 @@ fn hull_sizes(words: &[u8], nbits: usize, hulls: usize) -> Result<Vec<usize>, St
         let k = if w + 1 < nwords || nbits % 32 == 0 { 32 } else { nbits % 32 };
         Ok(((word >> (k - 1 - i % 32)) & 1) as u8)
     };
+    if hulls > nbits / 3 {
+        return Err("CSGPHS hull count exceeds CLERS bit budget".into());
+    }
     let mut i = 0usize;
     let mut out = Vec::with_capacity(hulls);
     while out.len() < hulls {
@@ -135,13 +139,22 @@ fn hull_sizes(words: &[u8], nbits: usize, hulls: usize) -> Result<Vec<usize>, St
     Ok(out)
 }
 
-/// The outward face planes of a convex point set (parry's hull).
+/// The outward face planes of a convex point set (parry's hull), safely sanitized.
 fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
+    let points: Vec<Vec3> = points
+        .into_iter()
+        .filter(|p| p.is_finite())
+        .map(|p| Vec3::new(if p.x == 0.0 { 0.0 } else { p.x }, if p.y == 0.0 { 0.0 } else { p.y }, if p.z == 0.0 { 0.0 } else { p.z }))
+        .collect();
     if points.len() < 4 {
         return None;
     }
     let pts: Vec<_> = points.iter().map(|p| rapier3d::prelude::Vector::new(p.x, p.y, p.z)).collect();
-    let (verts, faces) = rapier3d::parry::transformation::convex_hull(&pts);
+    let Ok(Ok((verts, faces))) = rustudio_core::crash::recoverable(|| {
+        rapier3d::parry::transformation::try_convex_hull(&pts)
+    }) else {
+        return None;
+    };
     if faces.is_empty() {
         return None;
     }
@@ -151,7 +164,7 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
     for f in &faces {
         let [a, b, c] = f.map(|i| v[i as usize]);
         let mut n = (b - a).cross(c - a);
-        if n.length_squared() < 1e-14 {
+        if !n.is_finite() || n.length_squared() <= 1e-24 {
             continue;
         }
         n = n.normalize();
@@ -163,6 +176,9 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
         if !planes.iter().any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < 1e-5) {
             planes.push((n, d));
         }
+    }
+    if planes.is_empty() {
+        return None;
     }
     let lo = points.iter().copied().fold(Vec3::splat(f32::MAX), Vec3::min);
     let hi = points.iter().copied().fold(Vec3::splat(f32::MIN), Vec3::max);
@@ -190,33 +206,57 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
         3 => FIDELITY_PRECISE,
         t => return Err(format!("geometry type {t}")),
     };
-    let raw = zstd::stream::decode_all(&blob[12..]).map_err(|e| e.to_string())?;
+    const MAX_CSGPHS_RAW: usize = 64 * 1024 * 1024;
+    let mut raw = Vec::new();
+    {
+        use std::io::Read;
+        let dec = zstd::stream::Decoder::new(&blob[12..]).map_err(|e| e.to_string())?;
+        dec.take((MAX_CSGPHS_RAW + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
+        if raw.len() > MAX_CSGPHS_RAW {
+            return Err("CSGPHS blob exceeds size limit".into());
+        }
+    }
     let h: Vec<usize> = (0..9).map(|i| u32_at(&raw, i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
     let (nhull, nvert, ntri, extra, nbits, clers_bytes, vert_bytes) = (h[0], h[1], h[2], h[5], h[6], h[7], h[8]);
-    let extra_at = 36 + 24;
-    let clers_at = extra_at + extra;
-    let vert_at = clers_at + clers_bytes;
-    if vert_at + vert_bytes != raw.len() || vert_bytes != nvert * 12 {
+    let extra_at: usize = 36 + 24;
+    let clers_at = extra_at.checked_add(extra).ok_or("CSGPHS sections overflow")?;
+    let vert_at = clers_at.checked_add(clers_bytes).ok_or("CSGPHS sections overflow")?;
+    let end = vert_at.checked_add(vert_bytes).ok_or("CSGPHS sections overflow")?;
+    let expected_vert_bytes = nvert.checked_mul(12).ok_or("CSGPHS sections overflow")?;
+    if end != raw.len() || vert_bytes != expected_vert_bytes {
         return Err("CSGPHS sections don't add up".into());
     }
-    let sizes = hull_sizes(&raw[clers_at..vert_at], nbits, nhull)?;
+    let clers_slice = raw.get(clers_at..vert_at).ok_or("CSGPHS CLERS slice out of range")?;
+    let sizes = hull_sizes(clers_slice, nbits, nhull)?;
     if sizes.iter().sum::<usize>() != nvert || sizes.iter().map(|v| 2 * v - 4).sum::<usize>() != ntri {
         return Err("CSGPHS hull sizes don't match the header".into());
     }
     let vert = |i: usize| -> Result<Vec3, String> {
-        let o = vert_at + i * 12;
-        Ok(Vec3::new(f32_at(&raw, o)?, f32_at(&raw, o + 4)?, f32_at(&raw, o + 8)?))
+        let o = i.checked_mul(12).and_then(|off| vert_at.checked_add(off)).ok_or("CSGPHS vert overflow")?;
+        Ok(Vec3::new(
+            f32_at(&raw, o)?,
+            f32_at(&raw, o.checked_add(4).ok_or("truncated")?)?,
+            f32_at(&raw, o.checked_add(8).ok_or("truncated")?)?,
+        ))
     };
     let mut hulls = Vec::with_capacity(nhull);
     let mut at = 0usize;
     for n in sizes {
-        let pts: Vec<Vec3> = (at..at + n).map(vert).collect::<Result<_, _>>()?;
-        at += n;
+        let next = at.checked_add(n).ok_or("CSGPHS hull range overflow")?;
+        let pts: Vec<Vec3> = (at..next).map(vert).collect::<Result<_, _>>()?;
+        at = next;
         if let Some(hull) = hull_of(pts) {
             hulls.push(hull);
         }
     }
-    let tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
+    let tris = if extra > 0 {
+        let extra_slice = raw.get(extra_at..clers_at).ok_or("CSGPHS extra slice out of range")?;
+        extra_tris(extra_slice)?
+    } else {
+        Vec::new()
+    };
     Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, hulls, tris })))
 }
 
@@ -225,26 +265,59 @@ fn extra_tris(b: &[u8]) -> Result<Vec<[Vec3; 3]>, String> {
     let mut o = 0usize;
     let ranges = |o: &mut usize| -> Result<Vec<usize>, String> {
         let n = u32_at(b, *o)? as usize;
-        *o += 4;
-        let offs: Vec<usize> = (0..n).map(|i| u32_at(b, *o + i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
-        *o += n * 4;
+        *o = o.checked_add(4).ok_or("extra block overflow")?;
+        if n > b.len().saturating_sub(*o) / 4 {
+            return Err("extra block range count out of bounds".into());
+        }
+        let offs: Vec<usize> = (0..n)
+            .map(|i| {
+                let pos = i.checked_mul(4).and_then(|off| o.checked_add(off)).ok_or("extra block overflow")?;
+                u32_at(b, pos).map(|v| v as usize)
+            })
+            .collect::<Result<_, _>>()?;
+        let bytes = n.checked_mul(4).ok_or("extra block overflow")?;
+        *o = o.checked_add(bytes).ok_or("extra block overflow")?;
         Ok(offs)
     };
     let idx_offs = ranges(&mut o)?;
     let idx_at = o;
-    o += idx_offs.last().copied().unwrap_or(0) * 4;
+    let idx_bytes = idx_offs
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .checked_mul(4)
+        .ok_or("extra block overflow")?;
+    o = o.checked_add(idx_bytes).ok_or("extra block overflow")?;
     let flt_offs = ranges(&mut o)?;
     let flt_at = o;
     let mut out = Vec::new();
     for k in 0..idx_offs.len().saturating_sub(1) {
         let (i0, i1) = (idx_offs[k], idx_offs[k + 1]);
+        if i1 < i0 || (i1 - i0) % 3 != 0 {
+            return Err("invalid extra block index range".into());
+        }
         let f0 = *flt_offs.get(k).ok_or("extra block ranges differ")?;
         let v = |i: usize| -> Result<Vec3, String> {
-            let p = flt_at + (f0 + i * 3) * 4;
-            Ok(Vec3::new(f32_at(b, p)?, f32_at(b, p + 4)?, f32_at(b, p + 8)?))
+            let p = i
+                .checked_mul(3)
+                .and_then(|off| f0.checked_add(off))
+                .and_then(|off| off.checked_mul(4))
+                .and_then(|off| flt_at.checked_add(off))
+                .ok_or("extra block vertex overflow")?;
+            Ok(Vec3::new(
+                f32_at(b, p)?,
+                f32_at(b, p.checked_add(4).ok_or("truncated")?)?,
+                f32_at(b, p.checked_add(8).ok_or("truncated")?)?,
+            ))
         };
         for t in (i0..i1).step_by(3) {
-            let ix = [t, t + 1, t + 2].map(|j| u32_at(b, idx_at + j * 4).map(|v| v as usize));
+            let ix = [t, t + 1, t + 2].map(|j| {
+                let pos = j
+                    .checked_mul(4)
+                    .and_then(|off| idx_at.checked_add(off))
+                    .ok_or_else(|| "extra block index overflow".to_string())?;
+                u32_at(b, pos).map(|v| v as usize)
+            });
             let [a, bb, c] = ix;
             out.push([v(a?)?, v(bb?)?, v(c?)?]);
         }
@@ -306,6 +379,8 @@ pub fn pieces(id: u32) -> Option<Arc<Pieces>> {
 /// triangles) in the part's space, for sweeps; cached.
 pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
     use rapier3d::prelude::{SharedShape, Vector};
+    let scale = crate::collision::sanitize_size(scale);
+    let size = crate::collision::sanitize_size(size);
     let key = (id, scale.to_array().map(f32::to_bits), size.to_array().map(f32::to_bits));
     if let Some(s) = registry().lock().ok()?.shapes.get(&key) {
         return Some(s.clone());
@@ -323,9 +398,12 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     let mut out: Vec<SharedShape> = p
         .hulls
         .iter()
-        .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
+        .filter_map(|h| crate::collision::safe_convex_hull(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
         .collect();
-    out.extend(p.tris.iter().map(|t| SharedShape::triangle(v(t[0]), v(t[1]), v(t[2]))));
+    out.extend(p.tris.iter().filter_map(|t| {
+        let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
+        crate::collision::is_nondegenerate_tri(a, b, c).then(|| SharedShape::triangle(a, b, c))
+    }));
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
     if reg.shapes.len() > 4096 {
@@ -476,6 +554,7 @@ pub fn clear_shape_cache() {
 
 pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
     use rapier3d::prelude::{Pose, SharedShape, Vector};
+    let scale = crate::collision::sanitize_size(scale);
     let key = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
     let cache = SHAPES.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&key) {
@@ -484,17 +563,26 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
     let p = pieces(id)?;
     let v = |q: &Vec3| Vector::new(q.x * scale.x, q.y * scale.y, q.z * scale.z);
     let solid: Vec<&Hull> = p.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).collect();
-    let shape = if touch_only {
-        let all: Vec<Vector> = solid.iter().flat_map(|h| h.points.iter().map(v)).collect();
-        SharedShape::convex_hull(&all)
+    let hull_src: Vec<&Hull> = if !solid.is_empty() {
+        solid
     } else {
-        let mut parts: Vec<(Pose, SharedShape)> = solid
+        p.hulls.iter().filter(|h| h.points.len() >= 3).collect()
+    };
+    let shape = if touch_only {
+        let all: Vec<Vector> = hull_src.iter().flat_map(|h| h.points.iter().map(v)).collect();
+        crate::collision::safe_convex_hull(&all)
+    } else {
+        let mut parts: Vec<(Pose, SharedShape)> = hull_src
             .iter()
-            .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
+            .filter_map(|h| crate::collision::safe_convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
             .map(|s| (Pose::IDENTITY, s))
             .collect();
         if fixed {
-            parts.extend(p.tris.iter().map(|t| (Pose::IDENTITY, SharedShape::triangle(v(&t[0]), v(&t[1]), v(&t[2])))));
+            parts.extend(p.tris.iter().filter_map(|t| {
+                let (a, b, c) = (v(&t[0]), v(&t[1]), v(&t[2]));
+                crate::collision::is_nondegenerate_tri(a, b, c)
+                    .then(|| (Pose::IDENTITY, SharedShape::triangle(a, b, c)))
+            }));
         }
         match parts.len() {
             0 => None,
@@ -523,7 +611,13 @@ pub fn fidelity(d: &Document, r: Ref) -> Option<u32> {
 
 /// InitialSize → Size scale for the pieces (a flat axis keeps 1).
 pub fn scale(initial: Vec3, size: Vec3) -> Vec3 {
-    let s = |i: f32, z: f32| if i.abs() > 1e-5 { z / i } else { 1.0 };
+    let s = |i: f32, z: f32| {
+        if i.is_finite() && z.is_finite() && i.abs() > 1e-5 && z > 0.0 {
+            (z / i).abs()
+        } else {
+            1.0
+        }
+    };
     Vec3::new(s(initial.x, size.x), s(initial.y, size.y), s(initial.z, size.z))
 }
 
@@ -598,5 +692,27 @@ pub(crate) mod tests {
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(hull_sizes(&bytes, 46, 2).unwrap(), vec![8, 8]);
+    }
+
+    #[test]
+    fn scale_and_shapes_sanitize_non_finite_and_tiny_inputs() {
+        let s = scale(Vec3::new(0.0, f32::NAN, -2.0), Vec3::new(4.0, f32::INFINITY, 4.0));
+        assert!(s.is_finite() && s.x > 0.0 && s.y > 0.0 && s.z > 0.0);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_property("PhysicalConfigData", Variant::SharedString(rbx_dom_weak::types::SharedString::new(cube_blob()))),
+        );
+        let (_, id) = of_part_id(&doc, part).expect("decoded cube blob");
+        assert!(id != 0);
+        let sh = shapes(id, Vec3::new(f32::NAN, 0.02, f32::INFINITY), Vec3::new(0.02, f32::NAN, 0.02))
+            .expect("sanitized sweep shapes");
+        assert!(!sh.is_empty());
+        let col = collider_shape(id, Vec3::new(0.02, 0.02, 0.02), false, true)
+            .expect("tiny-scale collider_shape");
+        assert!(col.as_convex_polyhedron().is_some() || col.as_compound().is_some());
     }
 }

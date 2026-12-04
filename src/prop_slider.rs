@@ -20,8 +20,12 @@ use std::sync::OnceLock;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 pub const SPIN_W: f32 = 65.0;
+/// Legacy constants retained only for compatibility; live rendering uses `crate::studio_ui::theme::current()`.
+#[allow(dead_code)]
 pub const SPIN_BG: Color32 = Color32::from_rgb(40, 41, 49);
+#[allow(dead_code)]
 pub const HANDLE: Color32 = Color32::from_rgb(53, 55, 65);
+#[allow(dead_code)]
 pub const HANDLE_EDGE: Color32 = Color32::from_rgb(32, 34, 39);
 pub const HANDLE_W: f32 = 9.0;
 pub const HANDLE_H: f32 = 14.0;
@@ -212,16 +216,22 @@ pub fn track(slider: Rect) -> (f32, f32) {
     (slider.min.x + HANDLE_W * 0.5, slider.max.x - HANDLE_W * 0.5)
 }
 
-/// Draws the slider (groove and handle at fraction `t`).
+/// Draws the slider (groove, active fill, and handle at fraction `t`).
 pub fn paint_slider(painter: &egui::Painter, slider: Rect, t: f64) {
+    let pal = crate::studio_ui::theme::current();
     let (a, b) = track(slider);
     let cx = a + (b - a) * t as f32;
     let cy = slider.center().y;
-    let groove = Rect::from_min_max(Pos2::new(a, cy), Pos2::new(slider.max.x, cy + 2.0));
-    painter.rect_filled(groove, 0.0, HANDLE);
-    let h = Rect::from_center_size(Pos2::new(cx, cy + 0.5), Vec2::new(HANDLE_W, HANDLE_H));
-    painter.rect_filled(h, 0.0, HANDLE);
-    painter.rect_stroke(h, 0.0, Stroke::new(1.0, HANDLE_EDGE), egui::StrokeKind::Inside);
+    let groove = Rect::from_min_max(Pos2::new(a, cy - 1.5), Pos2::new(b, cy + 1.5));
+    painter.rect_filled(groove, 1.5, pal.slider_track);
+    if cx > a + 0.5 {
+        let filled = Rect::from_min_max(Pos2::new(a, cy - 1.5), Pos2::new(cx, cy + 1.5));
+        painter.rect_filled(filled, 1.5, pal.slider_fill);
+    }
+    let h = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(HANDLE_W, HANDLE_H));
+    let handle_fill = if pal.is_light { pal.panel } else { pal.card_hover };
+    painter.rect_filled(h, 3.0, handle_fill);
+    painter.rect_stroke(h, 3.0, Stroke::new(1.0, pal.border_strong), egui::StrokeKind::Inside);
 }
 
 /// The fraction under the pointer's x on the slider.

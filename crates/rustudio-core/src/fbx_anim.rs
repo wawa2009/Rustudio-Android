@@ -64,7 +64,7 @@
 
 use std::collections::HashMap;
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DMat4, DVec3};
 
 use crate::fbx::{self, Node, Prop};
 
@@ -263,6 +263,18 @@ impl Channel {
     /// else `fill`.
     fn at(&self, tick: i64, fill: f64) -> DVec3 {
         let mut v = DVec3::splat(fill);
+        for a in 0..3 {
+            if let Some(x) = self.axes[a].as_ref().map(|k| k.at(tick)).or(self.defaults[a]) {
+                v[a] = x;
+            }
+        }
+        v
+    }
+
+    /// Like `at`, but falls back per-axis to `static_fallback[a]` when neither
+    /// a curve nor `d|X/Y/Z` is present (preserves partial TRS rest components).
+    fn at_with_fallback(&self, tick: i64, static_fallback: DVec3) -> DVec3 {
+        let mut v = static_fallback;
         for a in 0..3 {
             if let Some(x) = self.axes[a].as_ref().map(|k| k.at(tick)).or(self.defaults[a]) {
                 v[a] = x;
@@ -708,6 +720,499 @@ pub fn read(bytes: &[u8], r15: bool) -> Result<Clip, String> {
     Ok(Clip { name: stack_name, times: frames.iter().map(|f| f.1).collect(), bones, lower_torso_height, file_root })
 }
 
+/// One bone in a skinned FBX animation (exact Roblox `Bone.Transform` deltas
+/// matching `fbx.rs`'s `Bone.CFrame` bind space: `UnitScaleFactor` applied,
+/// `PreRotation`/`PostRotation`/`RotationOrder` + static `Lcl Rotation`
+/// preserved, NO 180° Y conjugation on local deltas).
+#[derive(Debug, Clone)]
+pub struct SkinnedBone {
+    pub name: String,
+    pub parent: Option<usize>,
+    /// Local rest transform relative to `parent` (or mesh world if root), in studs.
+    pub rest_local: Xf,
+    /// Per-frame `Bone.Transform` delta: `rest_local.inverse() * anim_local`.
+    pub poses: Vec<Xf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkinnedClip {
+    pub name: String,
+    pub times: Vec<f64>,
+    pub bones: Vec<SkinnedBone>,
+}
+
+/// Extracts an orthonormal right-handed rigid transform (rotation + translation)
+/// from a 4×4 affine matrix (handling non-uniform / armature scale cleanly).
+fn mat4_to_rigid_xf(m: DMat4) -> Xf {
+    let raw_pos = m.w_axis.truncate();
+    let pos = if raw_pos.is_finite() { raw_pos } else { DVec3::ZERO };
+    let x = m.x_axis.truncate().normalize_or_zero();
+    let y_raw = m.y_axis.truncate();
+    let y = (y_raw - x * y_raw.dot(x)).normalize_or_zero();
+    let rot = if x.length_squared() > 1e-6 && y.length_squared() > 1e-6 {
+        let z = x.cross(y);
+        let r = DMat3::from_cols(x, y, z);
+        if r.is_finite() { r } else { DMat3::IDENTITY }
+    } else {
+        DMat3::IDENTITY
+    };
+    Xf { rot, pos }
+}
+
+impl Model {
+    fn blend_skinned(&self, kind: usize, tick: i64, layers: &[Layer], static_fallback: DVec3) -> Option<DVec3> {
+        let live = |c: &&Channel| c.kind == kind && !layers[c.layer].mute;
+        if !self.chans.iter().any(|c| live(&c)) {
+            return None;
+        }
+        let one = if kind == 2 { 1.0 } else { 0.0 };
+        let mut v = if layers[0].mute {
+            static_fallback
+        } else {
+            self.chans
+                .iter()
+                .find(|c| c.kind == kind && c.layer == 0)
+                .map(|c| c.at_with_fallback(tick, static_fallback))
+                .unwrap_or(static_fallback)
+        };
+        for c in self.chans.iter().filter(|c| live(c) && c.layer > 0) {
+            let ly = layers[c.layer];
+            let w = ly.weight;
+            let l = c.at(tick, one);
+            v = match (kind, ly.mode) {
+                (2, 1) => l.powf(w),
+                (2, 2) => v.powf(1.0 - w) * l.powf(w),
+                (2, _) if ly.scale_add => v + l * w,
+                (2, _) => v * l.powf(w),
+                (_, 1) => l * w,
+                (_, 2) => v * (1.0 - w) + l * w,
+                _ => v + l * w,
+            };
+        }
+        Some(v)
+    }
+
+    fn rotation_skinned(&self, tick: i64, layers: &[Layer], parity_order: i64, static_r: DVec3) -> DVec3 {
+        let live = |c: &&Channel| c.kind == 1 && !layers[c.layer].mute;
+        let mut e = if layers[0].mute {
+            static_r
+        } else {
+            self.chans
+                .iter()
+                .find(|c| c.kind == 1 && c.layer == 0)
+                .map(|c| c.at_with_fallback(tick, static_r))
+                .unwrap_or(static_r)
+        };
+        let sign = if matches!(parity_order, 1 | 3 | 5) { -1.0 } else { 1.0 };
+        for c in self.chans.iter().filter(|c| live(c) && c.layer > 0) {
+            let ly = layers[c.layer];
+            let l = c.at(tick, 0.0);
+            if ly.by_channel {
+                e = match ly.mode {
+                    1 => l * ly.weight,
+                    2 => e * (1.0 - ly.weight) + l * ly.weight,
+                    _ => e + l * ly.weight,
+                };
+                continue;
+            }
+            let (x, lm) = (rot_xyz(e * sign), rot_xyz(l * sign));
+            let m = match ly.mode {
+                1 => lm,
+                2 => slerp(x, lm, ly.weight),
+                _ => x * slerp(DMat3::IDENTITY, lm, ly.weight),
+            };
+            e = euler_xyz(m) * sign;
+        }
+        e
+    }
+
+    /// Full FBX local 4×4 transform matching `fbx::local_matrix`, with animated
+    /// channels evaluated at `tick` (or static rest pose when `tick` is `None`).
+    fn local_mat4_skinned(&self, tick: Option<i64>, layers: &[Layer]) -> DMat4 {
+        let static_t = self.vec("Lcl Translation", DVec3::ZERO);
+        let static_r = self.vec("Lcl Rotation", DVec3::ZERO);
+        let static_s = self.vec("Lcl Scaling", DVec3::ONE);
+        let order = if self.active() { self.order() } else { 0 };
+        let (t, r, s) = match tick {
+            None => (static_t, static_r, static_s),
+            Some(tk) => {
+                let has_r = self.chans.iter().any(|c| c.kind == 1 && !layers[c.layer].mute);
+                (
+                    self.blend_skinned(0, tk, layers, static_t).unwrap_or(static_t),
+                    if has_r {
+                        self.rotation_skinned(tk, layers, order, static_r)
+                    } else {
+                        static_r
+                    },
+                    self.blend_skinned(2, tk, layers, static_s).unwrap_or(static_s),
+                )
+            }
+        };
+        let pre = self.vec("PreRotation", DVec3::ZERO);
+        let post = self.vec("PostRotation", DVec3::ZERO);
+        let roff = self.vec("RotationOffset", DVec3::ZERO);
+        let rpiv = self.vec("RotationPivot", DVec3::ZERO);
+        let soff = self.vec("ScalingOffset", DVec3::ZERO);
+        let spiv = self.vec("ScalingPivot", DVec3::ZERO);
+        DMat4::from_translation(t)
+            * DMat4::from_translation(roff)
+            * DMat4::from_translation(rpiv)
+            * fbx::euler_ordered(pre, 0)
+            * fbx::euler_ordered(r, order)
+            * fbx::euler_ordered(post, 0).inverse()
+            * DMat4::from_translation(-rpiv)
+            * DMat4::from_translation(soff)
+            * DMat4::from_translation(spiv)
+            * DMat4::from_scale(s)
+            * DMat4::from_translation(-spiv)
+    }
+}
+
+/// Reads an FBX animation specifically for skinned `Bone` rigs (matching
+/// `fbx.rs`'s `Bone.CFrame` bind space: `UnitScaleFactor` cm→studs, `UpAxis`,
+/// `PreRotation`/`PostRotation`/`RotationOrder`, static `Lcl Rotation`,
+/// `Cluster.TransformLink` bind pose, full ancestor scale propagation, and
+/// exact right-multiplied `Bone.Transform = rest_local⁻¹ * anim_local` without
+/// legacy R15 180° Y conjugation).
+pub fn read_skinned_bones(bytes: &[u8]) -> Result<SkinnedClip, String> {
+    let fail = || IMPORT_FAILED.to_string();
+    let (_, top) = fbx::parse(bytes).map_err(|_| fail())?;
+    let find = |name: &str| top.iter().find(|n| n.name == name);
+    let objects = find("Objects").ok_or_else(fail)?;
+    if find("Definitions").is_none() {
+        return Err(fail());
+    }
+    let gs = find("GlobalSettings").map(|g| g.props70()).unwrap_or_default();
+    let fps = frame_rate(
+        gs.get("TimeMode").and_then(|v| v.first()?.as_i64()).unwrap_or(0),
+        gs.get("CustomFrameRate").and_then(|v| v.first()?.as_f64()).unwrap_or(0.0),
+    );
+    let unit = gs
+        .get("UnitScaleFactor")
+        .and_then(|v| v.first()?.as_f64())
+        .unwrap_or(1.0);
+    let up_axis = gs
+        .get("UpAxis")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let up_sign = gs
+        .get("UpAxisSign")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let up_fix = match (up_axis, up_sign) {
+        (2, s) if s >= 0 => DMat4::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+        (2, _) => DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2),
+        (0, s) if s >= 0 => DMat4::from_rotation_z(std::f64::consts::FRAC_PI_2),
+        (0, _) => DMat4::from_rotation_z(-std::f64::consts::FRAC_PI_2),
+        (1, s) if s < 0 => DMat4::from_rotation_z(std::f64::consts::PI),
+        _ => DMat4::IDENTITY,
+    };
+    let to_roblox = DMat4::from_rotation_y(std::f64::consts::PI)
+        * up_fix
+        * DMat4::from_scale(DVec3::splat(unit / 100.0));
+
+    let mut by_id: HashMap<i64, &Node> = HashMap::new();
+    for o in &objects.kids {
+        if let Some(id) = o.props.first().and_then(|p| p.as_i64()) {
+            by_id.insert(id, o);
+        }
+    }
+    let mut links: Vec<(i64, i64, Option<String>)> = Vec::new();
+    if let Some(c) = find("Connections") {
+        for l in c.children("C") {
+            let (Some(a), Some(b)) = (
+                l.props.get(1).and_then(|p| p.as_i64()),
+                l.props.get(2).and_then(|p| p.as_i64()),
+            ) else {
+                continue;
+            };
+            let prop = l
+                .props
+                .get(3)
+                .and_then(|p| p.as_str())
+                .map(|s| String::from_utf8_lossy(s).into_owned());
+            links.push((a, b, prop));
+        }
+    }
+    let class = |id: i64| by_id.get(&id).map(|n| n.name.as_str()).unwrap_or("");
+
+    let stack = objects.kids.iter().find(|n| n.name == "AnimationStack").ok_or_else(fail)?;
+    let stack_id = stack.props.first().and_then(|p| p.as_i64()).ok_or_else(fail)?;
+    let stack_name = obj_name(stack);
+    let layers: Vec<i64> = links
+        .iter()
+        .filter(|(a, b, p)| *b == stack_id && p.is_none() && class(*a) == "AnimationLayer")
+        .map(|l| l.0)
+        .collect();
+    let mut blend: Vec<Layer> = layers
+        .iter()
+        .map(|id| Layer::read(by_id.get(id).copied()))
+        .collect();
+    if blend.is_empty() {
+        blend.push(Layer::read(None));
+    }
+
+    let model_nodes: Vec<&Node> = objects.kids.iter().filter(|n| n.name == "Model").collect();
+    let model_ids: Vec<i64> = model_nodes
+        .iter()
+        .map(|n| n.props.first().and_then(|p| p.as_i64()).unwrap_or(0))
+        .collect();
+    let index: HashMap<i64, usize> = model_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+    let mut models: Vec<Model> = model_nodes
+        .iter()
+        .map(|n| Model {
+            name: obj_name(n),
+            props: n.props70(),
+            parent: None,
+            attr: false,
+            skeleton: false,
+            chans: Vec::new(),
+        })
+        .collect();
+    for (a, b, p) in &links {
+        let (Some(&ai), None) = (index.get(a), p) else {
+            continue;
+        };
+        if let Some(&bi) = index.get(b) {
+            models[ai].parent = Some(bi);
+        }
+    }
+
+    // Extract Cluster.TransformLink bind poses if the FBX file includes skinning clusters.
+    let mut bone_link_xform: HashMap<usize, DMat4> = HashMap::new();
+    for (a, b, p) in &links {
+        if p.is_some() || class(*b) != "Deformer" {
+            continue;
+        }
+        let Some(&mi) = index.get(a) else { continue };
+        let Some(cl_node) = by_id.get(b) else { continue };
+        let subtype = cl_node
+            .props
+            .get(2)
+            .and_then(|p| p.as_str())
+            .map(|s| String::from_utf8_lossy(s))
+            .unwrap_or_default();
+        if subtype != "Cluster" {
+            continue;
+        }
+        if let Some(tl_node) = cl_node.child("TransformLink") {
+            let vals: Vec<f64> = match tl_node.props.first() {
+                Some(Prop::Floats(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            if vals.len() == 16 {
+                let mut arr = [0.0f64; 16];
+                arr.copy_from_slice(&vals);
+                let m = DMat4::from_cols_array(&arr);
+                if m.is_finite() {
+                    bone_link_xform.entry(mi).or_insert(m);
+                }
+            }
+        }
+    }
+
+    for (li, layer) in layers.iter().enumerate() {
+        for (cn, l, _) in &links {
+            if l != layer || class(*cn) != "AnimationCurveNode" {
+                continue;
+            }
+            for (c2, m, prop) in &links {
+                let (true, Some(prop), Some(&mi)) = (c2 == cn, prop.as_deref(), index.get(m)) else {
+                    continue;
+                };
+                let kind = match prop {
+                    "Lcl Translation" => 0,
+                    "Lcl Rotation" => 1,
+                    "Lcl Scaling" => 2,
+                    _ => continue,
+                };
+                let cnp = by_id[cn].props70();
+                let d = |k: &str| cnp.get(k).and_then(|v| v.first()?.as_f64());
+                let mut ch = Channel {
+                    layer: li,
+                    kind,
+                    defaults: [d("d|X"), d("d|Y"), d("d|Z")],
+                    axes: [None, None, None],
+                };
+                for (c3, n3, pa) in &links {
+                    if n3 != cn || class(*c3) != "AnimationCurve" {
+                        continue;
+                    }
+                    let axis = match pa.as_deref() {
+                        Some("d|X") => 0,
+                        Some("d|Y") => 1,
+                        Some("d|Z") => 2,
+                        _ => continue,
+                    };
+                    ch.axes[axis] = Curve::read(by_id[c3]);
+                }
+                if ch.axes.iter().any(Option::is_some) {
+                    models[mi].chans.push(ch);
+                }
+            }
+        }
+    }
+
+    let take = find("Takes").and_then(|t| {
+        t.children("Take")
+            .find(|k| k.props.first().and_then(|p| p.as_str()).is_some_and(|s| s == stack_name.as_bytes()))
+    });
+    let take_range = take.and_then(|k| {
+        let lt = k.child("LocalTime")?;
+        Some((lt.props.first()?.as_i64()?, lt.props.get(1)?.as_i64()?))
+    });
+    let sp = stack.props70();
+    let (start, stop) = match take_range {
+        Some(r) => r,
+        None => {
+            let times = models
+                .iter()
+                .flat_map(|m| &m.chans)
+                .flat_map(|c| c.axes.iter().flatten())
+                .flat_map(|c| c.times.iter().copied());
+            let (lo, hi) = times.fold((i64::MAX, i64::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+            let start = ktime(&sp, "LocalStart").unwrap_or(if lo == i64::MAX { 0 } else { lo });
+            (start, ktime(&sp, "LocalStop").unwrap_or(hi.max(start)))
+        }
+    };
+
+    const MAX_FRAMES: i64 = 36_000;
+    let len = stop.saturating_sub(start).max(0);
+    let raw_n = ((len as f64 / KTIME as f64) / ((1.0 / fps) as f32 as f64)).round();
+    let n = if raw_n.is_finite() && raw_n > 0.0 {
+        (raw_n as i64).min(MAX_FRAMES)
+    } else {
+        0
+    };
+    let frames: Vec<(i64, f64)> = (0..=n)
+        .map(|k| {
+            let secs = (len as f64 / KTIME as f64) as f32;
+            let label = if n == 0 {
+                0.0
+            } else {
+                (k as f32 * secs / n as f32) as f64
+            };
+            (start.saturating_add((k as f64 * KTIME as f64 / fps).round() as i64), label)
+        })
+        .collect();
+
+    // Keep every animated Model node (including LimbNode, Null bones, Root, etc.).
+    let keep: Vec<bool> = models.iter().map(|m| !m.chans.is_empty()).collect();
+    let raw_kept: Vec<usize> = (0..models.len()).filter(|&i| keep[i]).collect();
+    if raw_kept.is_empty() {
+        return Err(fail());
+    }
+
+    // Topologically sort kept bones (parents before children) with cycle protection.
+    let mut visited = vec![0u8; models.len()];
+    let mut kept: Vec<usize> = Vec::with_capacity(raw_kept.len());
+    fn topo_fbx(i: usize, models: &[Model], keep: &[bool], visited: &mut [u8], out: &mut Vec<usize>) {
+        if visited[i] != 0 {
+            return;
+        }
+        visited[i] = 1;
+        if let Some(p) = models[i].parent {
+            if visited[p] == 0 {
+                topo_fbx(p, models, keep, visited, out);
+            }
+        }
+        visited[i] = 2;
+        if keep[i] {
+            out.push(i);
+        }
+    }
+    for &i in &raw_kept {
+        topo_fbx(i, &models, &keep, &mut visited, &mut kept);
+    }
+
+    let slot: HashMap<usize, usize> = kept.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let kept_parent = |mut i: usize| -> Option<usize> {
+        let mut guard = 0;
+        while let Some(p) = models[i].parent {
+            if let Some(&pk) = slot.get(&p) {
+                return Some(pk);
+            }
+            i = p;
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+        }
+        None
+    };
+
+    let world_fbx = |i: usize, tick: Option<i64>| -> DMat4 {
+        let mut chain = vec![i];
+        let mut c = i;
+        while let Some(p) = models[c].parent {
+            if chain.len() > 4096 {
+                break;
+            }
+            chain.push(p);
+            c = p;
+        }
+        let mut acc = DMat4::IDENTITY;
+        for &m in chain.iter().rev() {
+            acc *= models[m].local_mat4_skinned(tick, &blend);
+        }
+        acc
+    };
+
+    let rest_world: Vec<Xf> = kept
+        .iter()
+        .map(|&i| {
+            let bind_m = bone_link_xform
+                .get(&i)
+                .copied()
+                .unwrap_or_else(|| world_fbx(i, None));
+            mat4_to_rigid_xf(to_roblox * bind_m)
+        })
+        .collect();
+
+    let mut bones: Vec<SkinnedBone> = kept
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let parent = kept_parent(i).filter(|&pk| pk < k);
+            let rest_local = match parent {
+                Some(p) => rest_world[p].inverse().mul(rest_world[k]),
+                None => rest_world[k],
+            };
+            SkinnedBone {
+                name: models[i].name.clone(),
+                parent,
+                rest_local,
+                poses: Vec::with_capacity(frames.len()),
+            }
+        })
+        .collect();
+
+    for &(tick, _) in &frames {
+        let anim_world: Vec<Xf> = kept
+            .iter()
+            .map(|&i| mat4_to_rigid_xf(to_roblox * world_fbx(i, Some(tick))))
+            .collect();
+        for k in 0..kept.len() {
+            let anim_local = match bones[k].parent {
+                Some(p) => anim_world[p].inverse().mul(anim_world[k]),
+                None => anim_world[k],
+            };
+            let pose = bones[k].rest_local.inverse().mul(anim_local);
+            bones[k].poses.push(pose);
+        }
+    }
+
+    Ok(SkinnedClip {
+        name: stack_name,
+        times: frames.iter().map(|f| f.1).collect(),
+        bones,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +1327,102 @@ mod tests {
         let d = DVec3::new(10.0, 20.0, 30.0) * (std::f64::consts::PI / 180.0);
         let want = glam::DMat4::from_rotation_x(d.x) * glam::DMat4::from_rotation_y(d.y) * glam::DMat4::from_rotation_z(d.z);
         assert!(fbx::euler_ordered(DVec3::new(10.0, 20.0, 30.0), 5).abs_diff_eq(want, 1e-12));
+    }
+    /// Skinned bone import of wave.fbx applies UnitScaleFactor (0.01 cm→studs),
+    /// preserves static rest rotations, and computes exact right-multiplied
+    /// `Bone.Transform = rest_local⁻¹ * anim_local` without legacy R15 180° Y turn.
+    #[test]
+    fn skinned_bones_wave_scales_units_and_reconstructs_world_chain() {
+        let sc = read_skinned_bones(WAVE).unwrap();
+        assert_eq!(sc.name, "Wave");
+        assert_eq!(sc.times.len(), 31);
+        // wave.fbx has UnitScaleFactor = 1.0 (cm), so LowerTorso translation of
+        // (+5, +10, 0) cm becomes (-0.05, +0.10, 0) studs in Roblox space (after
+        // 180° Y to_roblox), and in LowerTorso's own local frame (which is already
+        // rotated 180° Y by to_roblox) its delta pos is (+0.05, +0.10, 0) studs!
+        let lt = sc.bones.iter().find(|b| b.name == "LowerTorso").unwrap();
+        let p15 = lt.poses[15];
+        assert!(
+            (p15.pos - DVec3::new(0.05, 0.10, 0.0)).length() < 2e-4,
+            "expected (+0.05, +0.10, 0) studs, got {:?}",
+            p15.pos
+        );
+        // Reconstructing world transforms via Bone.CFrame * Bone.Transform
+        // must produce finite orthonormal rotations for every bone at every frame.
+        for f in [0, 15, 30] {
+            let mut world: Vec<Xf> = Vec::with_capacity(sc.bones.len());
+            for (k, b) in sc.bones.iter().enumerate() {
+                let local = b.rest_local.mul(b.poses[f]);
+                let w = match b.parent {
+                    Some(p) => world[p].mul(local),
+                    None => local,
+                };
+                assert!(w.pos.is_finite() && w.rot.is_finite());
+                assert!((w.rot.determinant() - 1.0).abs() < 1e-6);
+                world.push(w);
+            }
+            // LowerTorso world pos at frame 15: rest is (0, 1.0, 0) studs (100 cm),
+            // animated is (-0.05, 1.10, 0) studs (after to_roblox 180° Y).
+            if f == 15 {
+                let lt_idx = sc.bones.iter().position(|b| b.name == "LowerTorso").unwrap();
+                assert!(
+                    (world[lt_idx].pos - DVec3::new(-0.05, 1.10, 0.0)).length() < 2e-4,
+                    "world LowerTorso pos mismatch: {:?}",
+                    world[lt_idx].pos
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skinned_bones_local_mat4_composes_prerotation_rotation_order_and_partial_curves() {
+        // Parent bone has PreRotation = (90, 0, 0), RotationActive = 1, RotationOrder = ZYX (5),
+        // static Lcl Rotation = (10, 20, 30), static Lcl Translation = (10, 20, 30),
+        // and an animation curve ONLY on Lcl Rotation d|Y (changing from 20° to 65°).
+        let mut props = HashMap::new();
+        props.insert("RotationActive".to_string(), vec![Prop::Int(1)]);
+        props.insert("RotationOrder".to_string(), vec![Prop::Int(5)]);
+        props.insert("PreRotation".to_string(), vec![Prop::Float(90.0), Prop::Float(0.0), Prop::Float(0.0)]);
+        props.insert("Lcl Rotation".to_string(), vec![Prop::Float(10.0), Prop::Float(20.0), Prop::Float(30.0)]);
+        props.insert("Lcl Translation".to_string(), vec![Prop::Float(10.0), Prop::Float(20.0), Prop::Float(30.0)]);
+        let y_curve = Curve {
+            times: vec![0, KTIME],
+            values: vec![20.0, 65.0],
+            attrs: vec![(INTERP_LINEAR, 0.0, 0.0); 2],
+        };
+        let rot_chan = Channel {
+            layer: 0,
+            kind: 1,
+            defaults: [None, Some(20.0), None], // X and Z absent -> must keep static (10, 30)!
+            axes: [None, Some(y_curve), None],
+        };
+        let model = Model {
+            name: "Spine".to_string(),
+            props,
+            parent: None,
+            attr: true,
+            skeleton: true,
+            chans: vec![rot_chan],
+        };
+        let layers = [Layer { weight: 1.0, mode: 0, by_channel: false, scale_add: false, mute: false }];
+        let rest_m = model.local_mat4_skinned(None, &layers);
+        let anim_m = model.local_mat4_skinned(Some(KTIME), &layers);
+        let rest_xf = mat4_to_rigid_xf(rest_m);
+        let anim_xf = mat4_to_rigid_xf(anim_m);
+        let delta = rest_xf.inverse().mul(anim_xf);
+
+        // Expected animated rotation: Pre(90,0,0) * EulerZYX(10, 65, 30).
+        let want_rot = DMat3::from_mat4(
+            fbx::euler_ordered(DVec3::new(90.0, 0.0, 0.0), 0)
+                * fbx::euler_ordered(DVec3::new(10.0, 65.0, 30.0), 5),
+        );
+        let reconstructed = rest_xf.mul(delta);
+        assert!(
+            reconstructed.rot.abs_diff_eq(want_rot, 1e-9),
+            "PreRotation + ZYX + partial curve mismatch"
+        );
+        // Translation was NOT animated, so delta pos must be zero and world pos preserved!
+        assert!(delta.pos.length() < 1e-9);
+        assert!((reconstructed.pos - DVec3::new(10.0, 20.0, 30.0)).length() < 1e-9);
     }
 }

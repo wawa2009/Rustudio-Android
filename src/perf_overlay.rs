@@ -308,19 +308,20 @@ impl PerfOverlay {
     /// `viewport_rect`. Uses `interactable(false)` so it never steals touch or
     /// mouse input from the viewport.
     pub fn draw(&self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let pal = crate::studio_ui::theme::current();
         let pos = viewport_rect.min + egui::vec2(8.0, 8.0);
         let mono = FontId::monospace(11.0);
-        let muted = Color32::from_rgb(175, 182, 194);
-        let bright = Color32::from_rgb(238, 242, 248);
+        let muted = pal.text_muted;
+        let bright = pal.text;
 
         let fps = self.metrics.smoothed_fps();
         let inst_fps = self.metrics.instant_fps();
         let fps_color = if fps >= 55.0 {
-            Color32::from_rgb(110, 224, 130)
+            pal.success
         } else if fps >= 30.0 {
-            Color32::from_rgb(245, 200, 85)
+            pal.output_warn
         } else {
-            Color32::from_rgb(245, 110, 100)
+            pal.danger
         };
 
         let low_str = match self.metrics.one_percent_low_fps() {
@@ -345,8 +346,8 @@ impl PerfOverlay {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(16, 18, 22, 195))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
+                    .fill(Color32::from_rgba_unmultiplied(pal.panel.r(), pal.panel.g(), pal.panel.b(), 215))
+                    .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(5.0)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {

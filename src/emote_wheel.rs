@@ -12,7 +12,6 @@ use std::sync::{Mutex, OnceLock};
 use egui::{Color32, Pos2, Rect, Vec2};
 
 use crate::app::Editor;
-use crate::theme;
 
 /// Animate's own emotes, for avatars with none equipped.
 const BUILT_IN: &[&str] = &["wave", "point", "cheer", "laugh", "dance", "dance2", "dance3"];
@@ -94,14 +93,17 @@ impl Editor {
             });
         }
 
+        let pal = crate::studio_ui::theme::current();
+        let with_a = |c: Color32, a: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
         let center = rect.center();
         let radius = (rect.height().min(rect.width()) * 0.32).clamp(120.0, 220.0);
         let cell = (radius * 0.52).min(110.0);
         let painter = ui.painter_at(rect).with_layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("emote_wheel")));
         // A ring (the character stays visible in the middle) with a slot
         // plate for every position, filled or not.
-        painter.circle_stroke(center, radius, egui::Stroke::new(cell * 1.3, Color32::from_black_alpha(120)));
-        painter.circle_filled(center, 74.0, Color32::from_black_alpha(140));
+        painter.circle_stroke(center, radius, egui::Stroke::new(cell * 1.3, with_a(pal.panel, 175)));
+        painter.circle_filled(center, 74.0, with_a(pal.panel, 215));
+        painter.circle_stroke(center, 74.0, egui::Stroke::new(1.0, pal.border));
         for k in 0..8usize {
             if items.iter().any(|i| (i.0 as usize).saturating_sub(1) % 8 == k) {
                 continue;
@@ -109,8 +111,8 @@ impl Editor {
             let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / 8.0;
             let c = center + Vec2::new(a.cos(), a.sin()) * radius;
             let r = Rect::from_center_size(c, Vec2::splat(cell * 0.8));
-            painter.rect_stroke(r, cell * 0.2, egui::Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
-            painter.text(r.center(), egui::Align2::CENTER_CENTER, (k + 1).to_string(), egui::FontId::proportional(13.0), Color32::from_white_alpha(70));
+            painter.rect_stroke(r, cell * 0.2, egui::Stroke::new(1.0, with_a(pal.border_strong, 140)), egui::StrokeKind::Inside);
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, (k + 1).to_string(), egui::FontId::proportional(13.0), pal.text_dim);
         }
         let mut picked: Option<String> = None;
         let mut hovered_label: Option<String> = None;
@@ -123,16 +125,17 @@ impl Editor {
             let r = Rect::from_center_size(c, Vec2::splat(cell));
             let resp = ui.interact(r, ui.id().with(("emote", *slot)), egui::Sense::click());
             let hot = resp.hovered();
-            painter.rect_filled(r, cell * 0.22, if hot { theme::ACCENT.gamma_multiply(0.85) } else { Color32::from_rgba_unmultiplied(40, 42, 50, 230) });
+            painter.rect_filled(r, cell * 0.22, if hot { with_a(pal.accent, 225) } else { with_a(pal.card, 230) });
+            painter.rect_stroke(r, cell * 0.22, egui::Stroke::new(1.0, if hot { pal.accent_hover } else { pal.border }), egui::StrokeKind::Inside);
             match id.and_then(|id| w.thumbs.get(&id)) {
                 Some(t) => {
                     painter.image(t.id(), r.shrink(cell * 0.1), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
                 None => {
-                    crate::ti::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(cell * 0.42)), "mood-happy", Color32::WHITE);
+                    crate::ti::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(cell * 0.42)), "mood-happy", if hot { pal.text_on_accent } else { pal.text });
                 }
             }
-            painter.text(r.min + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, slot.to_string(), egui::FontId::proportional(13.0), Color32::from_white_alpha(200));
+            painter.text(r.min + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, slot.to_string(), egui::FontId::proportional(13.0), if hot { pal.text_on_accent } else { pal.text_muted });
             if hot {
                 hovered_label = Some(label.clone());
             }
@@ -145,8 +148,8 @@ impl Editor {
             Some(l) => (l.clone(), "Click to play".to_string()),
             None => ("Emotes".to_string(), "1–8 or click · Esc closes".to_string()),
         };
-        painter.text(center - Vec2::new(0.0, 10.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(20.0), Color32::WHITE);
-        painter.text(center + Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(12.0), Color32::from_white_alpha(170));
+        painter.text(center - Vec2::new(0.0, 10.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(20.0), pal.text);
+        painter.text(center + Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(12.0), pal.text_muted);
         // Number keys pick from the wheel instead of the hotbar.
         for s in std::mem::take(slots) {
             if let Some(it) = items.iter().find(|i| i.0 as usize == s + 1) {

@@ -205,6 +205,7 @@ impl Occupancy {
     }
 
     /// `add_prim_boxes` into the chunks `only` marks (chunk order Y, Z, X).
+    #[allow(dead_code)]
     fn add_prim_boxes_in(&mut self, p: &Prim, boxes: Option<&[(Vec3, Vec3)]>, only: &[bool]) {
         self.add_prim_boxes_where(p, boxes, Some(only));
     }
@@ -1031,6 +1032,74 @@ fn prim_key((p, boxes): &GridPrim) -> Box<[u32]> {
 
 type PrimTable = std::collections::HashMap<Box<[u32]>, (u32, Option<([usize; 3], [usize; 3])>)>;
 
+/// Compact scratch occupancy covering only dirty chunks during an incremental
+/// lightgrid update (48 KB per dirty chunk instead of allocating a full 12.6 MB
+/// whole-grid `Occupancy::new`).
+struct DirtyChunkScratch {
+    origin: [i32; 3],
+    chunk_slot: Vec<u16>,
+    planes: [Vec<u8>; 3],
+}
+
+impl DirtyChunkScratch {
+    const CHUNK_VOXELS: usize = CHUNK[0] * CHUNK[1] * CHUNK[2];
+
+    fn new(origin: [i32; 3], dirty: &[bool]) -> Self {
+        let mut chunk_slot = vec![u16::MAX; dirty.len()];
+        let mut count = 0usize;
+        for (ci, &d) in dirty.iter().enumerate() {
+            if d {
+                chunk_slot[ci] = count as u16;
+                count += 1;
+            }
+        }
+        let n = count * Self::CHUNK_VOXELS;
+        Self {
+            origin,
+            chunk_slot,
+            planes: [vec![0; n], vec![0; n], vec![0; n]],
+        }
+    }
+
+    #[inline]
+    fn add_slot(&mut self, slot: usize, v: [usize; 3], val: [i32; 3]) {
+        let i = slot * Self::CHUNK_VOXELS + (v[1] * CHUNK[2] + v[2]) * CHUNK[0] + v[0];
+        for k in 0..3 {
+            let s = self.planes[k][i] as i32 + val[k];
+            self.planes[k][i] = s.clamp(0, 255) as u8;
+        }
+    }
+
+    fn add_prim_boxes(&mut self, p: &Prim, boxes: Option<&[(Vec3, Vec3)]>, lo: [usize; 3], hi: [usize; 3]) {
+        if p.transparency >= 1.0 {
+            return;
+        }
+        let c = mech::LIGHTGRID_CHUNKS;
+        for cy in lo[1]..=hi[1] {
+            for cz in lo[2]..=hi[2] {
+                for cx in lo[0]..=hi[0] {
+                    let slot = self.chunk_slot[(cy * c[2] + cz) * c[0] + cx];
+                    if slot == u16::MAX {
+                        continue;
+                    }
+                    let slot = slot as usize;
+                    let cmin = [
+                        (self.origin[0] as f32 + cx as f32 * 32.0) * 4.0,
+                        (self.origin[1] as f32 + cy as f32 * 16.0) * 4.0,
+                        (self.origin[2] as f32 + cz as f32 * 32.0) * 4.0,
+                    ];
+                    let mut out = |v, val| self.add_slot(slot, v, val);
+                    if let Some(boxes) = boxes {
+                        mesh_blob(p, boxes, cmin, (1.0 - p.transparency.clamp(0.0, 1.0)) * 255.5, &mut out);
+                    } else {
+                        voxelize(p, cmin, &mut out);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What a full light grid build keeps for the next one: its inputs, the
 /// occupancy and each sweep's leaving light. The next build after a few
 /// parts changed redoes only the chunks they touch and the light that
@@ -1045,6 +1114,9 @@ pub struct GridState {
     sky_leave: Vec<u8>,
     sun_leave: Vec<u8>,
     data: Vec<u8>,
+    /// Reusable all-false voxel mask for incremental updates (avoids a 4.2 MB
+    /// heap allocation + zero-fill every time a character or part moves).
+    changed_voxel: Vec<bool>,
 }
 
 /// A full light grid build's result: the grid (with the whole local channel
@@ -1148,34 +1220,45 @@ pub fn build_grid(
             }
         }
         let mut occ = std::sync::Arc::try_unwrap(occ).unwrap_or_else(|a| Occupancy { origin: a.origin, planes: a.planes.clone() });
-        let mut changed = Changed { voxel: vec![false; nx * ny * nz], layers: vec![None; ny] };
+        let mut changed_voxel = std::mem::take(&mut state.changed_voxel);
+        if changed_voxel.len() != nx * ny * nz {
+            changed_voxel = vec![false; nx * ny * nz];
+        }
+        let mut changed = Changed { voxel: changed_voxel, layers: vec![None; ny] };
         let mut changed_boxes: Vec<([usize; 3], [usize; 3])> = Vec::new();
         if dirty.iter().any(|d| *d) {
-            // Each dirty chunk again: every part that touches it added to an
-            // empty one (non-negative values, saturating: in any order the
-            // same bytes), then the terrain; compared with what it held.
-            let mut fresh = Occupancy::new(origin);
+            // Each dirty chunk again: every part that touches it added to a
+            // compact per-dirty-chunk scratch buffer (48 KB/chunk instead of
+            // 12.6 MB whole-grid allocation), then terrain; compared with occ.
+            let mut fresh = DirtyChunkScratch::new(origin, &dirty);
             for (p, boxes) in prims {
                 let Some((lo, hi)) = prim_chunks(origin, p) else { continue };
                 let touches = (lo[1]..=hi[1]).any(|cy| (lo[2]..=hi[2]).any(|cz| (lo[0]..=hi[0]).any(|cx| dirty[(cy * c[2] + cz) * c[0] + cx])));
                 if touches {
-                    fresh.add_prim_boxes_in(p, boxes.as_deref(), &dirty);
+                    fresh.add_prim_boxes(p, boxes.as_deref(), lo, hi);
                 }
             }
             for cy in 0..c[1] {
                 for cz in 0..c[2] {
                     for cx in 0..c[0] {
-                        if !dirty[(cy * c[2] + cz) * c[0] + cx] {
+                        let slot = fresh.chunk_slot[(cy * c[2] + cz) * c[0] + cx];
+                        if slot == u16::MAX {
                             continue;
                         }
+                        let slot_base = slot as usize * DirtyChunkScratch::CHUNK_VOXELS;
                         let mut vlo = [usize::MAX; 3];
                         let mut vhi = [0usize; 3];
-                        for y in cy * 16..cy * 16 + 16 {
-                            for z in cz * 32..cz * 32 + 32 {
+                        for ly in 0..16 {
+                            let y = cy * 16 + ly;
+                            for lz in 0..32 {
+                                let z = cz * 32 + lz;
                                 let row = (y * nz + z) * nx;
-                                for x in cx * 32..cx * 32 + 32 {
+                                let srow = slot_base + (ly * 32 + lz) * 32;
+                                for lx in 0..32 {
+                                    let x = cx * 32 + lx;
                                     let i = row + x;
-                                    let mut v = [fresh.planes[0][i], fresh.planes[1][i], fresh.planes[2][i]];
+                                    let si = srow + lx;
+                                    let mut v = [fresh.planes[0][si], fresh.planes[1][si], fresh.planes[2][si]];
                                     if let Some(t) = &terrain {
                                         v = v.map(|b| b.saturating_add(t[i]));
                                     }
@@ -1205,6 +1288,17 @@ pub fn build_grid(
         if shadows {
             sunlight_update(&occ, &changed, sun, &mut state.data, &mut state.sun_leave, &mut touched);
         }
+        // Reset only the voxels we marked true so `state.changed_voxel` stays
+        // all-false for the next incremental update without re-allocating 4.2 MB.
+        for &(vlo, vhi) in &changed_boxes {
+            for y in vlo[1]..=vhi[1] {
+                for z in vlo[2]..=vhi[2] {
+                    let row = (y * nz + z) * nx;
+                    changed.voxel[row + vlo[0]..=row + vhi[0]].fill(false);
+                }
+            }
+        }
+        state.changed_voxel = changed.voxel;
         let patches = locals.refresh_occupancy(&occ, &changed_boxes);
         let grid = LightGrid { origin, data: state.data.clone(), local: Vec::new() };
         return GridBuild { grid, patches, occ: std::sync::Arc::new(occ), locals, state, incremental: true, changed: touched };
@@ -1224,7 +1318,7 @@ pub fn build_grid(
         sunlight_leaving(&occ, &mut grid, sun, Some(&mut sun_leave));
     }
     let (locals, local) = LocalLights::build(&occ, lights);
-    let state = GridState { origin, shadows, sun: sun_bits, terrain, prims: table, sky_leave, sun_leave, data: grid.data.clone() };
+    let state = GridState { origin, shadows, sun: sun_bits, terrain, prims: table, sky_leave, sun_leave, data: grid.data.clone(), changed_voxel: vec![false; nx * ny * nz] };
     grid.local = local;
     GridBuild { grid, patches: Vec::new(), occ: std::sync::Arc::new(occ), locals, state, incremental: false, changed: None }
 }

@@ -8,6 +8,7 @@
 //! archive the crash report.
 
 use crate::crash::{self, CrashReport};
+use crate::studio_ui::theme;
 
 #[cfg(not(target_os = "android"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -85,6 +86,7 @@ impl CrashDialogState {
             return;
         };
 
+        let pal = theme::current();
         let screen = ctx.content_rect();
         let modal_w = (screen.width() - 32.0).clamp(320.0, 680.0);
         let modal_h = (screen.height() - 48.0).clamp(300.0, 560.0);
@@ -93,25 +95,55 @@ impl CrashDialogState {
         let mut export_clicked = false;
         let mut copy_clicked = false;
 
-        egui::Area::new(egui::Id::new("rustudio_crash_dialog_backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(120));
+        let win_frame = egui::Frame::new()
+            .fill(pal.popup_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
             });
 
-        egui::Window::new("Previous Session Crashed")
-            .id(egui::Id::new("rustudio_crash_dialog"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_size(egui::vec2(modal_w, modal_h))
-            .max_size(egui::vec2(screen.width() - 16.0, screen.height() - 24.0))
+        egui::Modal::new(egui::Id::new("rustudio_crash_dialog"))
+            .backdrop_color(pal.overlay_scrim)
+            .frame(win_frame)
             .show(ctx, |ui| {
+                ui.set_min_size(egui::vec2(modal_w, modal_h));
+                ui.set_max_size(egui::vec2(
+                    (screen.width() - 16.0).max(modal_w),
+                    (screen.height() - 24.0).max(modal_h),
+                ));
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                 ui.spacing_mut().button_padding = egui::vec2(14.0, 9.0);
+
+                // Title + dismiss header row
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Previous Session Crashed")
+                            .strong()
+                            .size(16.0)
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("×").size(16.0).color(pal.text_muted),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Dismiss")
+                            .clicked()
+                        {
+                            dismiss_clicked = true;
+                        }
+                    });
+                });
+                ui.separator();
 
                 // Crash type & timestamp header
                 ui.horizontal_wrapped(|ui| {
@@ -119,11 +151,11 @@ impl CrashDialogState {
                         egui::RichText::new(&report.title)
                             .strong()
                             .size(15.0)
-                            .color(egui::Color32::from_rgb(248, 113, 113)),
+                            .color(pal.danger),
                     );
                     ui.label(
                         egui::RichText::new(format!("•  {}", report.timestamp))
-                            .weak()
+                            .color(pal.text_muted)
                             .size(13.0),
                     );
                 });
@@ -132,32 +164,23 @@ impl CrashDialogState {
                     ui.label(
                         egui::RichText::new(&report.summary)
                             .size(13.0)
-                            .color(egui::Color32::from_rgb(226, 232, 240)),
+                            .color(pal.text),
                     );
                 }
 
                 // Status feedback banner (export success / clipboard / error)
                 if let Some(banner) = &self.status {
-                    let (bg, fg, text) = match banner {
-                        StatusBanner::Success(m) => (
-                            egui::Color32::from_rgb(20, 83, 45),
-                            egui::Color32::from_rgb(187, 247, 208),
-                            m.as_str(),
-                        ),
-                        StatusBanner::Info(m) => (
-                            egui::Color32::from_rgb(30, 58, 138),
-                            egui::Color32::from_rgb(191, 219, 254),
-                            m.as_str(),
-                        ),
-                        StatusBanner::Error(m) => (
-                            egui::Color32::from_rgb(127, 29, 29),
-                            egui::Color32::from_rgb(254, 202, 202),
-                            m.as_str(),
-                        ),
+                    let (accent_col, text) = match banner {
+                        StatusBanner::Success(m) => (pal.success, m.as_str()),
+                        StatusBanner::Info(m) => (pal.info, m.as_str()),
+                        StatusBanner::Error(m) => (pal.danger, m.as_str()),
                     };
+                    let bg = accent_col.gamma_multiply(if pal.is_light { 0.14 } else { 0.22 });
+                    let fg = if pal.is_light { pal.text } else { accent_col };
                     egui::Frame::NONE
                         .fill(bg)
-                        .corner_radius(egui::CornerRadius::same(6))
+                        .stroke(egui::Stroke::new(1.0, accent_col.gamma_multiply(0.55)))
+                        .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -170,9 +193,9 @@ impl CrashDialogState {
                 // Scrollable monospace preview of the crash report
                 let preview_height = (ui.available_height() - 56.0).max(140.0);
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(18, 20, 24))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 62, 74)))
-                    .corner_radius(egui::CornerRadius::same(6))
+                    .fill(pal.canvas)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::both()
@@ -185,7 +208,7 @@ impl CrashDialogState {
                                         egui::RichText::new(&report.full_text)
                                             .monospace()
                                             .size(11.5)
-                                            .color(egui::Color32::from_rgb(209, 213, 219)),
+                                            .color(pal.text),
                                     )
                                     .selectable(true)
                                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -200,23 +223,34 @@ impl CrashDialogState {
                     let primary = egui::Button::new(
                         egui::RichText::new("Export Crash Report (.txt)")
                             .strong()
-                            .color(egui::Color32::WHITE),
+                            .color(pal.text_on_accent),
                     )
-                    .fill(egui::Color32::from_rgb(37, 99, 235))
+                    .fill(pal.accent)
+                    .corner_radius(egui::CornerRadius::same(8))
                     .min_size(egui::vec2(190.0, 38.0));
 
                     if ui.add(primary).clicked() {
                         export_clicked = true;
                     }
 
-                    let copy_btn =
-                        egui::Button::new("Copy Report").min_size(egui::vec2(115.0, 38.0));
+                    let copy_btn = egui::Button::new(
+                        egui::RichText::new("Copy Report").color(pal.text),
+                    )
+                    .fill(pal.pill_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(115.0, 38.0));
                     if ui.add(copy_btn).clicked() {
                         copy_clicked = true;
                     }
 
-                    let dismiss_btn =
-                        egui::Button::new("Dismiss").min_size(egui::vec2(96.0, 38.0));
+                    let dismiss_btn = egui::Button::new(
+                        egui::RichText::new("Dismiss").color(pal.text),
+                    )
+                    .fill(pal.pill_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(96.0, 38.0));
                     if ui.add(dismiss_btn).clicked() {
                         dismiss_clicked = true;
                     }

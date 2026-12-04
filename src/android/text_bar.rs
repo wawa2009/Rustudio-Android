@@ -96,6 +96,7 @@ impl TextBar {
         let mut acted = false;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
         let nav_mods = if self.select_mode { Modifiers::SHIFT } else { Modifiers::NONE };
+        let pal = crate::studio_ui::theme::current();
 
         egui::Area::new(Id::new(ID))
             .order(Order::Foreground)
@@ -106,8 +107,8 @@ impl TextBar {
                 ui.set_min_size(rect.size());
                 ui.set_max_size(rect.size());
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 26, 32))
-                    .stroke(Stroke::new(1.0, rustudio_engine::theme::DIVIDER))
+                    .fill(pal.bar)
+                    .stroke(Stroke::new(1.0, pal.divider))
                     .inner_margin(egui::Margin::symmetric(6, 5))
                     .show(ui, |ui| {
                         egui::ScrollArea::horizontal()
@@ -174,15 +175,15 @@ impl TextBar {
                                     // Paint the spring-back slider track, center tick, and thumb
                                     let p = ui.painter();
                                     let track_bg = if self.select_mode {
-                                        Color32::from_rgb(36, 46, 68)
+                                        pal.selection
                                     } else {
-                                        Color32::from_rgb(34, 37, 46)
+                                        pal.slider_track
                                     };
                                     p.rect_filled(track_rect, 15.0, track_bg);
                                     p.rect_stroke(
                                         track_rect,
                                         15.0,
-                                        Stroke::new(1.0, if track_resp.dragged() { rustudio_engine::theme::ACCENT } else { rustudio_engine::theme::DIVIDER }),
+                                        Stroke::new(1.0, if track_resp.dragged() { pal.accent } else { pal.divider }),
                                         egui::StrokeKind::Inside,
                                     );
                                     // Center reference tick
@@ -190,7 +191,7 @@ impl TextBar {
                                     let cy = track_rect.center().y;
                                     p.line_segment(
                                         [Pos2::new(cx, track_rect.min.y + 6.0), Pos2::new(cx, track_rect.max.y - 6.0)],
-                                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 190, 210, 70)),
+                                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b(), 90)),
                                     );
                                     // Left / right hint chevrons
                                     p.text(
@@ -198,31 +199,31 @@ impl TextBar {
                                         egui::Align2::CENTER_CENTER,
                                         "‹",
                                         egui::FontId::proportional(13.0),
-                                        rustudio_engine::theme::TEXT_DIM,
+                                        pal.text_dim,
                                     );
                                     p.text(
                                         Pos2::new(track_rect.max.x - 10.0, cy),
                                         egui::Align2::CENTER_CENTER,
                                         "›",
                                         egui::FontId::proportional(13.0),
-                                        rustudio_engine::theme::TEXT_DIM,
+                                        pal.text_dim,
                                     );
                                     // Movable thumb (snaps to center when idle)
                                     let max_travel = (track_rect.width() * 0.5 - 14.0).max(1.0);
                                     let thumb_x = cx + self.slider_norm * max_travel;
                                     let thumb_color = if self.select_mode {
-                                        Color32::from_rgb(80, 165, 255)
+                                        pal.accent_secondary
                                     } else if track_resp.dragged() {
-                                        rustudio_engine::theme::ACCENT
+                                        pal.accent
                                     } else {
-                                        Color32::from_rgb(200, 210, 228)
+                                        pal.text
                                     };
                                     p.circle_filled(Pos2::new(thumb_x, cy), 10.5, thumb_color);
 
                                     // 3. Select toggle (holds Shift while sliding or tapping arrows)
                                     let sel_btn = if self.select_mode {
-                                        egui::Button::new(RichText::new("Select").size(12.5).strong().color(Color32::WHITE))
-                                            .fill(rustudio_engine::theme::ACCENT)
+                                        egui::Button::new(RichText::new("Select").size(12.5).strong().color(pal.text_on_accent))
+                                            .fill(pal.accent)
                                             .min_size(Vec2::new(58.0, btn_h))
                                     } else {
                                         egui::Button::new(RichText::new("Select").size(12.5))

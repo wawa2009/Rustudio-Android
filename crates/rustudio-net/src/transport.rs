@@ -48,7 +48,13 @@ impl DialPlan {
             relays: js
                 .udmux_endpoints
                 .iter()
-                .map(|e| (e.address.clone(), e.port))
+                .map(|e| {
+                    let relay_port = match choice {
+                        TransportChoice::RbxTransport => port,
+                        TransportChoice::RakNet => e.port,
+                    };
+                    (e.address.clone(), relay_port)
+                })
                 .collect(),
             direct_server_return: js.direct_server_return,
         }
@@ -67,24 +73,31 @@ pub struct QuicTarget {
     cert_hashes: Vec<[u8; 32]>,
 }
 
+/// Bounded timeout for establishing the QUIC/TLS handshake to a single relay.
+pub const QUIC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl QuicTarget {
     pub fn from_join(js: &JoinScript) -> Result<QuicTarget> {
+        Self::all_from_join(js)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NetError::JoinScript("no usable QUIC endpoint".into()))
+    }
+
+    /// Returns all candidate QUIC targets (each UDMUX relay in order, or direct
+    /// RCC if no UDMUX relays were provided) so the caller can fail over if one
+    /// relay is unreachable or stalls during handshake.
+    pub fn all_from_join(js: &JoinScript) -> Result<Vec<QuicTarget>> {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD;
         let port = js
             .net_stack_port
-            .ok_or_else(|| NetError::JoinScript("no NetStackPort".into()))?;
+            .filter(|&p| p != 0)
+            .ok_or_else(|| NetError::JoinScript("no valid NetStackPort".into()))?;
         let rcc_ip: std::net::Ipv4Addr = js
             .machine_address
             .parse()
             .map_err(|_| NetError::JoinScript("MachineAddress is not IPv4".into()))?;
-        let relay_ip: std::net::IpAddr = match js.udmux_endpoints.first() {
-            Some(e) => e
-                .address
-                .parse()
-                .map_err(|_| NetError::JoinScript("bad UDMUX address".into()))?,
-            None => std::net::IpAddr::V4(rcc_ip),
-        };
         let tok = b64
             .decode(js.net_stack_token_value.expose())
             .map_err(|_| NetError::JoinScript("NetStackTokenValue is not base64".into()))?;
@@ -92,7 +105,7 @@ impl QuicTarget {
             .as_slice()
             .try_into()
             .map_err(|_| NetError::JoinScript(format!("NetStackTokenValue is {} bytes, not 16", tok.len())))?;
-        let cert_hashes = js
+        let cert_hashes: Vec<[u8; 32]> = js
             .net_stack_config
             .as_ref()
             .map(|c| {
@@ -102,12 +115,46 @@ impl QuicTarget {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(QuicTarget {
-            relay: std::net::SocketAddr::new(relay_ip, port),
-            rcc: (rcc_ip, port),
-            token,
-            cert_hashes,
-        })
+        let mut v4_relays: Vec<std::net::SocketAddr> = Vec::new();
+        let mut v6_relays: Vec<std::net::SocketAddr> = Vec::new();
+        for e in &js.udmux_endpoints {
+            let trimmed = e.address.trim();
+            let Ok(parsed) = trimmed.parse::<std::net::IpAddr>() else {
+                log::warn!("Skipping unparseable UDMUX endpoint address");
+                continue;
+            };
+            // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 so RuppSocket
+            // (IPv4 UDP) can dial it and duplicate entries collapse cleanly.
+            let ip = match parsed {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(std::net::IpAddr::V4)
+                    .unwrap_or(std::net::IpAddr::V6(v6)),
+                v4 => v4,
+            };
+            let addr = std::net::SocketAddr::new(ip, port);
+            let bucket = if addr.is_ipv4() { &mut v4_relays } else { &mut v6_relays };
+            if !bucket.contains(&addr) {
+                bucket.push(addr);
+            }
+        }
+        let mut relays = v4_relays;
+        relays.extend(v6_relays);
+        if !js.udmux_endpoints.is_empty() && relays.is_empty() {
+            return Err(NetError::JoinScript("bad UDMUX address".into()));
+        }
+        if relays.is_empty() {
+            relays.push(std::net::SocketAddr::new(std::net::IpAddr::V4(rcc_ip), port));
+        }
+        Ok(relays
+            .into_iter()
+            .map(|relay| QuicTarget {
+                relay,
+                rcc: (rcc_ip, port),
+                token,
+                cert_hashes: cert_hashes.clone(),
+            })
+            .collect())
     }
 }
 
@@ -167,7 +214,36 @@ pub const ALPN: &[u8] = b"rbx-rtcio";
 pub async fn connect_quic(
     t: &QuicTarget,
 ) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+    connect_quic_with_timeout(t, QUIC_CONNECT_TIMEOUT).await
+}
+
+/// Like [`connect_quic`], with an explicit bounded handshake timeout.
+pub async fn connect_quic_with_timeout(
+    t: &QuicTarget,
+    timeout: std::time::Duration,
+) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+    connect_quic_with_timeout_log(t, timeout, None).await
+}
+
+/// Like [`connect_quic_with_timeout`], emitting sanitized diagnostic log entries
+/// for QUIC dial attempts, latency, and TLS/cert/timeout errors.
+pub async fn connect_quic_with_timeout_log(
+    t: &QuicTarget,
+    timeout: std::time::Duration,
+    diag: Option<&crate::live::DiagLog>,
+) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
     use std::sync::Arc;
+    let started = std::time::Instant::now();
+    if let Some(d) = diag {
+        d.log_line(format!(
+            "QUIC dial relay={} rcc={}:{} pinned_certs={} timeout={}s",
+            t.relay,
+            t.rcc.0,
+            t.rcc.1,
+            t.cert_hashes.len(),
+            timeout.as_secs()
+        ));
+    }
     let provider = rustls::crypto::ring::default_provider();
     let algs = provider.signature_verification_algorithms;
     let mut provider = provider;
@@ -205,22 +281,65 @@ pub async fn connect_quic(
     tc.receive_window((128u32 << 20).into());
     cfg.transport_config(Arc::new(tc));
 
-    let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token)
-        .map_err(|e| NetError::Other(format!("udp bind: {e}")))?;
+    let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token).map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC udp bind failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("udp bind: {e}"))
+    })?;
     let mut ep = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
         sock.clone(),
         Arc::new(quinn::TokioRuntime),
     )
-    .map_err(|e| NetError::Other(format!("endpoint: {e}")))?;
+    .map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC endpoint init failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("endpoint: {e}"))
+    })?;
     ep.set_default_client_config(cfg);
     let server_name = t.rcc.0.to_string();
-    let conn = ep
-        .connect(t.relay, &server_name)
-        .map_err(|e| NetError::Other(format!("connect: {e}")))?
+    let connecting = ep.connect(t.relay, &server_name).map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC connect init failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("connect: {e}"))
+    })?;
+    let conn = tokio::time::timeout(timeout, connecting)
         .await
-        .map_err(|e| NetError::Other(format!("QUIC handshake: {e}")))?;
+        .map_err(|_| {
+            if let Some(d) = diag {
+                d.log_line(format!(
+                    "QUIC handshake to {} timed out after {}ms",
+                    t.relay,
+                    started.elapsed().as_millis()
+                ));
+            }
+            NetError::Other(format!(
+                "QUIC handshake to {} timed out after {}s",
+                t.relay,
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            if let Some(d) = diag {
+                d.log_line(format!(
+                    "QUIC handshake to {} failed ({}ms): {e}",
+                    t.relay,
+                    started.elapsed().as_millis()
+                ));
+            }
+            NetError::Other(format!("QUIC handshake: {e}"))
+        })?;
+    if let Some(d) = diag {
+        d.log_line(format!(
+            "QUIC connected to {} in {}ms",
+            t.relay,
+            started.elapsed().as_millis()
+        ));
+    }
     Ok((ep, conn, sock))
 }
 
@@ -324,5 +443,112 @@ mod tests {
         let p = DialPlan::from_join(&js);
         assert_eq!(p.choice, TransportChoice::RbxTransport);
         assert_eq!(p.port, 2000);
+    }
+
+    #[test]
+    fn quic_target_all_from_join_collects_multiple_relays() {
+        let js = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"128.116.63.33","Port":53640},{"Address":"128.116.63.34","Port":53641}],
+                "NetStackConfig":"{\"pubKey\":\"\",\"port\":64852,\"caps\":\"\",\"certHashes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]}"}"#,
+        )
+        .unwrap();
+        let all = QuicTarget::all_from_join(&js).unwrap();
+        assert_eq!(all.len(), 2);
+        // QUIC relays MUST always use NetStackPort (64852), never the RakNet UdmuxEndpoints Port (53640/53641).
+        assert_eq!(all[0].relay.to_string(), "128.116.63.33:64852");
+        assert_eq!(all[1].relay.to_string(), "128.116.63.34:64852");
+    }
+
+    #[test]
+    fn connect_quic_with_timeout_bounds_unresponsive_peer() {
+        let js = JoinScript::parse(
+            r#"{"MachineAddress":"127.0.0.1","ServerPort":100,"NetStackPort":65432,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"127.0.0.1","Port":65432}],
+                "NetStackConfig":"{\"pubKey\":\"\",\"port\":65432,\"caps\":\"\",\"certHashes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]}"}"#,
+        )
+        .unwrap();
+        let target = QuicTarget::from_join(&js).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = rt
+            .block_on(connect_quic_with_timeout(
+                &target,
+                std::time::Duration::from_millis(80),
+            ))
+            .err()
+            .expect("must fail against silent port");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("QUIC handshake"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn quic_target_rejects_zero_port_and_normalizes_ipv4_ipv6_relays() {
+        let zero_port = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":0,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg=="}"#,
+        )
+        .unwrap();
+        assert!(QuicTarget::all_from_join(&zero_port).is_err());
+
+        // Mix of IPv6, IPv4-mapped IPv6, duplicate IPv4, and a malformed entry:
+        // must normalize IPv4-mapped IPv6, dedupe, keep IPv4 first, and always use NetStackPort.
+        let mixed = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[
+                    {"Address":"2606:4700::1","Port":53640},
+                    {"Address":"not-an-ip","Port":53641},
+                    {"Address":"::ffff:128.116.63.33","Port":53642},
+                    {"Address":" 128.116.63.33 ","Port":53643},
+                    {"Address":"2606:4700::1","Port":53644}
+                ]}"#,
+        )
+        .unwrap();
+        let all = QuicTarget::all_from_join(&mixed).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].relay.to_string(), "128.116.63.33:64852");
+        assert_eq!(all[1].relay.to_string(), "[2606:4700::1]:64852");
+
+        // All-malformed UDMUX endpoints fail explicitly.
+        let all_bad = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"bad-host","Port":53640}]}"#,
+        )
+        .unwrap();
+        assert!(QuicTarget::all_from_join(&all_bad).is_err());
+    }
+
+    #[test]
+    fn pinned_cert_verifier_accepts_pinned_and_rejects_unpinned_or_empty() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let cert_bytes = b"synthetic-rcc-der-certificate";
+        let digest = ring::digest::digest(&ring::digest::SHA256, cert_bytes);
+        let hash: [u8; 32] = digest.as_ref().try_into().unwrap();
+        let cert = CertificateDer::from(&cert_bytes[..]);
+        let name = ServerName::try_from("10.1.2.3").unwrap();
+        let now = UnixTime::now();
+
+        let pinned = PinnedCert { hashes: vec![hash], algs };
+        assert!(pinned.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
+
+        let wrong = PinnedCert { hashes: vec![[0xaa; 32]], algs };
+        assert!(wrong.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+
+        let empty = PinnedCert { hashes: vec![], algs };
+        assert!(empty.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+        assert_eq!(ALPN, b"rbx-rtcio");
     }
 }

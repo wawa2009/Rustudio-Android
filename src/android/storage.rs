@@ -18,22 +18,66 @@ use crate::file_dialog::{Kind, Request};
 
 // ------------------------------------------------------------------ Palette
 
-const BG_WINDOW: Color32 = Color32::from_rgb(29, 32, 38);
-const BG_PANEL: Color32 = Color32::from_rgb(23, 26, 31);
-const BG_BROWSER: Color32 = Color32::from_rgb(20, 23, 28);
-const BG_TILE: Color32 = Color32::from_rgb(28, 32, 39);
-const BG_HOVER: Color32 = Color32::from_rgb(39, 45, 56);
-const BG_SELECTED: Color32 = Color32::from_rgb(36, 59, 85);
-const BORDER: Color32 = Color32::from_rgb(45, 51, 63);
-const ACCENT: Color32 = Color32::from_rgb(56, 122, 235);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(39, 59, 84);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 236, 242);
-const TEXT_MUTED: Color32 = Color32::from_rgb(142, 151, 166);
-const FOLDER_BODY: Color32 = Color32::from_rgb(229, 181, 92);
-const FOLDER_TAB: Color32 = Color32::from_rgb(198, 148, 60);
-const WARN_BG: Color32 = Color32::from_rgb(54, 43, 24);
-const WARN_BORDER: Color32 = Color32::from_rgb(156, 118, 48);
-const WARN_TEXT: Color32 = Color32::from_rgb(245, 212, 138);
+#[derive(Clone, Copy)]
+struct StoragePalette {
+    bg_window: Color32,
+    bg_panel: Color32,
+    bg_browser: Color32,
+    bg_tile: Color32,
+    bg_hover: Color32,
+    bg_selected: Color32,
+    border: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    text_primary: Color32,
+    text_muted: Color32,
+    text_on_accent: Color32,
+    selection_text: Color32,
+    folder_body: Color32,
+    folder_tab: Color32,
+    warn_bg: Color32,
+    warn_border: Color32,
+    warn_text: Color32,
+    warn_btn_bg: Color32,
+    warn_btn_fg: Color32,
+    overlay_scrim: Color32,
+}
+
+fn storage_palette() -> StoragePalette {
+    let pal = crate::studio_ui::theme::current();
+    let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+        let ch = |x: u8, y: u8| ((x as f32) * (1.0 - t) + (y as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+    };
+    let folder_body = pal.warning;
+    let folder_tab = mix(pal.warning, pal.canvas, 0.22);
+    let warn_bg = mix(pal.panel, pal.warning, if pal.is_light { 0.14 } else { 0.16 });
+    let warn_btn_bg = if pal.is_light { pal.output_warn } else { mix(pal.warning, pal.canvas, 0.32) };
+    let warn_btn_fg = pal.text_on_accent;
+    StoragePalette {
+        bg_window: pal.panel,
+        bg_panel: pal.chrome,
+        bg_browser: pal.canvas,
+        bg_tile: pal.card,
+        bg_hover: pal.hover,
+        bg_selected: pal.selection,
+        border: pal.border,
+        accent: pal.accent,
+        accent_soft: pal.accent_soft,
+        text_primary: pal.text,
+        text_muted: pal.text_muted,
+        text_on_accent: pal.text_on_accent,
+        selection_text: pal.selection_text,
+        folder_body,
+        folder_tab,
+        warn_bg,
+        warn_border: pal.warning,
+        warn_text: pal.output_warn,
+        warn_btn_bg,
+        warn_btn_fg,
+        overlay_scrim: pal.overlay_scrim,
+    }
+}
 
 // ------------------------------------------------------------ Thumbnail worker
 
@@ -87,13 +131,14 @@ impl FileBadge {
     }
 
     fn color(self) -> Color32 {
+        let pal = crate::studio_ui::theme::current();
         match self {
-            Self::Img => Color32::from_rgb(78, 201, 176),
-            Self::Model3D => Color32::from_rgb(197, 134, 192),
-            Self::Audio => Color32::from_rgb(220, 205, 130),
-            Self::Roblox => Color32::from_rgb(86, 156, 214),
-            Self::Lua => Color32::from_rgb(79, 193, 255),
-            Self::File => Color32::from_rgb(140, 149, 166),
+            Self::Img => pal.success,
+            Self::Model3D => pal.anim_event,
+            Self::Audio => pal.output_warn,
+            Self::Roblox => pal.accent,
+            Self::Lua => pal.info,
+            Self::File => pal.text_muted,
         }
     }
 
@@ -316,17 +361,18 @@ const SAF_OPEN_DOC_REQUEST_CODE: i32 = 0x5254;
 /// Dedicated result slot for Android's SAF System Picker (`REQ_SAF_OPEN_DOC`).
 /// Completely separate from [`OPENED`] (which handles external "Open with" VIEW
 /// intents) so picking images/models/audio never triggers place-open prompts.
-static SAF_PICKER_RESULT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+static SAF_PICKER_RESULT: std::sync::Mutex<Option<Result<Vec<PathBuf>, String>>> =
+    std::sync::Mutex::new(None);
 
 fn clear_saf_picker_result() {
     *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn set_saf_picker_result(paths: Vec<PathBuf>) {
-    *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths);
+fn set_saf_picker_result(outcome: Result<Vec<PathBuf>, String>) {
+    *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
 }
 
-fn take_saf_picker_result() -> Option<Vec<PathBuf>> {
+fn take_saf_picker_result() -> Option<Result<Vec<PathBuf>, String>> {
     SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -644,13 +690,20 @@ impl Picker {
     }
 
     fn show_inner(&mut self, ctx: &egui::Context) -> Option<Option<Vec<PathBuf>>> {
+        let sp = storage_palette();
         // 1. Check if Android's System Picker (SAF) returned a result while paused/resumed.
-        if let Some(paths) = take_saf_picker_result() {
+        if let Some(outcome) = take_saf_picker_result() {
             self.waiting_system_picker = false;
-            if !paths.is_empty() {
-                self.clear_thumbnails();
-                let picked = if self.multi { paths } else { vec![paths[0].clone()] };
-                return Some(Some(picked));
+            match outcome {
+                Ok(paths) if !paths.is_empty() => {
+                    self.clear_thumbnails();
+                    let picked = if self.multi { paths } else { vec![paths[0].clone()] };
+                    return Some(Some(picked));
+                }
+                Ok(_) => {}
+                Err(msg) => {
+                    self.error = Some(msg);
+                }
             }
         }
         if self.waiting_system_picker {
@@ -680,35 +733,44 @@ impl Picker {
         let mut open = true;
         let mut nav_dir: Option<PathBuf> = None;
 
-        egui::Area::new(egui::Id::new("android-file-picker-backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
-            });
-
-        egui::Window::new(RichText::new(title).strong().color(TEXT_PRIMARY))
-            .id(egui::Id::new("android-file-picker"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .fixed_size(win_size)
-            .min_size(win_size)
-            .max_size(win_size)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        let modal = egui::Modal::new(egui::Id::new("android-file-picker"))
+            .backdrop_color(sp.overlay_scrim)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_WINDOW)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(sp.bg_window)
+                    .stroke(Stroke::new(1.0, sp.border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
+                ui.set_min_size(win_size);
+                ui.set_max_size(win_size);
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
                 let inner_w = ui.available_width().max(280.0);
+
+                // Modal header row (title + close button)
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(&title).size(14.0).strong().color(sp.text_primary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(15.0).color(sp.text_muted))
+                                        .frame(false)
+                                        .min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Close")
+                                .clicked()
+                            {
+                                open = false;
+                            }
+                        });
+                    },
+                );
+                ui.separator();
 
                 // ==================== 1. TOP TOOLBAR (~30px, clipped) ====================
                 ui.allocate_ui_with_layout(
@@ -724,8 +786,8 @@ impl Picker {
                         if ui
                             .add_enabled(
                                 up.is_some() && !at_root,
-                                egui::Button::new(RichText::new("↑ Up").size(11.5).color(TEXT_PRIMARY))
-                                    .fill(BG_TILE)
+                                egui::Button::new(RichText::new("↑ Up").size(11.5).color(sp.text_primary))
+                                    .fill(sp.bg_tile)
                                     .min_size(Vec2::new(42.0, 26.0)),
                             )
                             .clicked()
@@ -737,8 +799,8 @@ impl Picker {
 
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Home").size(11.5).color(TEXT_PRIMARY))
-                                    .fill(BG_TILE)
+                                egui::Button::new(RichText::new("Home").size(11.5).color(sp.text_primary))
+                                    .fill(sp.bg_tile)
                                     .min_size(Vec2::new(44.0, 26.0)),
                             )
                             .clicked()
@@ -748,8 +810,8 @@ impl Picker {
 
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("+ Folder").size(11.5).color(TEXT_PRIMARY))
-                                    .fill(BG_TILE)
+                                egui::Button::new(RichText::new("+ Folder").size(11.5).color(sp.text_primary))
+                                    .fill(sp.bg_tile)
                                     .min_size(Vec2::new(58.0, 26.0)),
                             )
                             .clicked()
@@ -761,8 +823,8 @@ impl Picker {
                         let right_controls_w = if self.kind == Kind::PickFile { 174.0 } else { 76.0 };
                         let path_w = (ui.available_width() - right_controls_w).max(36.0);
                         let (path_rect, _) = ui.allocate_exact_size(Vec2::new(path_w, 26.0), Sense::hover());
-                        ui.painter().rect_filled(path_rect, 5.0, BG_BROWSER);
-                        ui.painter().rect_stroke(path_rect, 5.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                        ui.painter().rect_filled(path_rect, 5.0, sp.bg_browser);
+                        ui.painter().rect_stroke(path_rect, 5.0, Stroke::new(1.0, sp.border), StrokeKind::Inside);
                         let max_path_chars = ((path_w - 14.0) / 6.5).floor().max(6.0) as usize;
                         let path_text = truncate_middle(&shorten(&self.listing.dir), max_path_chars);
                         ui.painter().with_clip_rect(ui.clip_rect().intersect(path_rect.shrink2(Vec2::new(6.0, 2.0)))).text(
@@ -770,7 +832,7 @@ impl Picker {
                             Align2::LEFT_CENTER,
                             path_text,
                             FontId::proportional(11.5),
-                            TEXT_MUTED,
+                            sp.text_muted,
                         );
 
                         // List / Grid toggle
@@ -778,10 +840,10 @@ impl Picker {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("List").size(11.5).color(if list_active { Color32::WHITE } else { TEXT_MUTED }),
+                                    RichText::new("List").size(11.5).color(if list_active { sp.selection_text } else { sp.text_muted }),
                                 )
-                                .fill(if list_active { ACCENT_SOFT } else { BG_TILE })
-                                .stroke(Stroke::new(1.0, if list_active { ACCENT } else { BORDER }))
+                                .fill(if list_active { sp.accent_soft } else { sp.bg_tile })
+                                .stroke(Stroke::new(1.0, if list_active { sp.accent } else { sp.border }))
                                 .min_size(Vec2::new(34.0, 26.0)),
                             )
                             .clicked()
@@ -792,10 +854,10 @@ impl Picker {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Grid").size(11.5).color(if grid_active { Color32::WHITE } else { TEXT_MUTED }),
+                                    RichText::new("Grid").size(11.5).color(if grid_active { sp.selection_text } else { sp.text_muted }),
                                 )
-                                .fill(if grid_active { ACCENT_SOFT } else { BG_TILE })
-                                .stroke(Stroke::new(1.0, if grid_active { ACCENT } else { BORDER }))
+                                .fill(if grid_active { sp.accent_soft } else { sp.bg_tile })
+                                .stroke(Stroke::new(1.0, if grid_active { sp.accent } else { sp.border }))
                                 .min_size(Vec2::new(34.0, 26.0)),
                             )
                             .clicked()
@@ -806,8 +868,8 @@ impl Picker {
                         if self.kind == Kind::PickFile {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("System Picker").size(11.5).strong().color(Color32::WHITE))
-                                        .fill(ACCENT)
+                                    egui::Button::new(RichText::new("System Picker").size(11.5).strong().color(sp.text_on_accent))
+                                        .fill(sp.accent)
                                         .min_size(Vec2::new(92.0, 26.0)),
                                 )
                                 .clicked()
@@ -831,8 +893,8 @@ impl Picker {
                 // Optional compact 1-line Scoped Storage banner when !storage_access
                 if !self.storage_access {
                     egui::Frame::new()
-                        .fill(WARN_BG)
-                        .stroke(Stroke::new(1.0, WARN_BORDER))
+                        .fill(sp.warn_bg)
+                        .stroke(Stroke::new(1.0, sp.warn_border))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -855,7 +917,7 @@ impl Picker {
                                                         "Android scoped storage active — grant access or use System Picker.",
                                                     )
                                                     .size(11.0)
-                                                    .color(WARN_TEXT),
+                                                    .color(sp.warn_text),
                                                 )
                                                 .truncate(),
                                             );
@@ -865,9 +927,9 @@ impl Picker {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("All Files Access").size(11.0).strong().color(Color32::WHITE),
+                                                    RichText::new("All Files Access").size(11.0).strong().color(sp.warn_btn_fg),
                                                 )
-                                                .fill(Color32::from_rgb(168, 114, 30))
+                                                .fill(sp.warn_btn_bg)
                                                 .min_size(Vec2::new(104.0, 20.0)),
                                             )
                                             .clicked()
@@ -887,8 +949,8 @@ impl Picker {
                     let mut make = false;
                     let mut cancel = false;
                     egui::Frame::new()
-                        .fill(BG_PANEL)
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .fill(sp.bg_panel)
+                        .stroke(Stroke::new(1.0, sp.border))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
@@ -898,16 +960,16 @@ impl Picker {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                                    ui.label(RichText::new("New folder:").size(11.5).color(TEXT_MUTED));
+                                    ui.label(RichText::new("New folder:").size(11.5).color(sp.text_muted));
                                     let edit_w = (bar_w - 200.0).clamp(80.0, 200.0);
                                     let r = ui.add(egui::TextEdit::singleline(nf).desired_width(edit_w));
                                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                         make = true;
                                     }
-                                    if ui.add(egui::Button::new(RichText::new("Create").size(11.5).color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                                    if ui.add(egui::Button::new(RichText::new("Create").size(11.5).color(sp.text_on_accent)).fill(sp.accent)).clicked() {
                                         make = true;
                                     }
-                                    if ui.add(egui::Button::new(RichText::new("Cancel").size(11.5)).fill(BG_TILE)).clicked() {
+                                    if ui.add(egui::Button::new(RichText::new("Cancel").size(11.5)).fill(sp.bg_tile)).clicked() {
                                         cancel = true;
                                     }
                                 },
@@ -934,7 +996,7 @@ impl Picker {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                            ui.label(RichText::new("Waiting for Android System Picker…").size(11.0).color(ACCENT));
+                            ui.label(RichText::new("Waiting for Android System Picker…").size(11.0).color(sp.accent));
                             if ui.small_button("Dismiss").clicked() {
                                 self.waiting_system_picker = false;
                             }
@@ -963,8 +1025,8 @@ impl Picker {
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                             egui::Frame::new()
-                                .fill(BG_PANEL)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .fill(sp.bg_panel)
+                                .stroke(Stroke::new(1.0, sp.border))
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(Margin::same(4))
                                 .show(ui, |ui| {
@@ -972,7 +1034,7 @@ impl Picker {
                                     let col_inner_h = (body_h - 8.0).max(80.0);
                                     ui.set_min_size(Vec2::new(col_inner_w, col_inner_h));
                                     ui.set_max_width(col_inner_w);
-                                    ui.label(RichText::new("PLACES").size(10.0).strong().color(TEXT_MUTED));
+                                    ui.label(RichText::new("PLACES").size(10.0).strong().color(sp.text_muted));
                                     ui.add_space(2.0);
                                     let scroll_h = (col_inner_h - 18.0).max(60.0);
                                     egui::ScrollArea::vertical()
@@ -993,21 +1055,21 @@ impl Picker {
                                                 let active = active_idx == Some(idx);
                                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
                                                 if active {
-                                                    ui.painter().rect_filled(rect, 5.0, BG_SELECTED);
+                                                    ui.painter().rect_filled(rect, 5.0, sp.bg_selected);
                                                     let bar = Rect::from_min_size(
                                                         Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
                                                         Vec2::new(3.0, rect.height() - 10.0),
                                                     );
-                                                    ui.painter().rect_filled(bar, 1.5, ACCENT);
+                                                    ui.painter().rect_filled(bar, 1.5, sp.accent);
                                                 } else if resp.hovered() {
-                                                    ui.painter().rect_filled(rect, 5.0, BG_HOVER);
+                                                    ui.painter().rect_filled(rect, 5.0, sp.bg_hover);
                                                 }
                                                 ui.painter().with_clip_rect(ui.clip_rect().intersect(rect.shrink2(Vec2::new(6.0, 2.0)))).text(
                                                     Pos2::new(rect.left() + 8.0, rect.center().y),
                                                     Align2::LEFT_CENTER,
                                                     r.label,
                                                     FontId::proportional(12.0),
-                                                    if active { Color32::WHITE } else { TEXT_PRIMARY },
+                                                    if active { sp.selection_text } else { sp.text_primary },
                                                 );
                                                 if resp.clicked() {
                                                     nav_dir = Some(r.path.clone());
@@ -1025,8 +1087,8 @@ impl Picker {
                         |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                             egui::Frame::new()
-                                .fill(BG_BROWSER)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .fill(sp.bg_browser)
+                                .stroke(Stroke::new(1.0, sp.border))
                                 .corner_radius(CornerRadius::same(7))
                                 .inner_margin(Margin::same(4))
                                 .show(ui, |ui| {
@@ -1052,7 +1114,7 @@ Tap \"All files\" below to show everything.",
                                                         "Empty folder.
 Use System Picker or copy files into this folder.".to_string()
                                                     };
-                                                    ui.label(RichText::new(msg).size(12.0).color(TEXT_MUTED));
+                                                    ui.label(RichText::new(msg).size(12.0).color(sp.text_muted));
                                                 });
                                             } else {
                                                 match self.view_mode {
@@ -1119,14 +1181,14 @@ Use System Picker or copy files into this folder.".to_string()
                             |ui| {
                                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                                 if self.kind == Kind::SaveFile {
-                                    ui.label(RichText::new("Name:").size(11.5).color(TEXT_MUTED));
+                                    ui.label(RichText::new("Name:").size(11.5).color(sp.text_muted));
                                     let name_w = (left_w - 130.0).clamp(80.0, 210.0);
                                     ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(name_w));
                                 } else if self.multi {
                                     if ui
                                         .add_enabled(
                                             !self.listing.files.is_empty(),
-                                            egui::Button::new(RichText::new("Select All").size(11.5)).fill(BG_TILE),
+                                            egui::Button::new(RichText::new("Select All").size(11.5)).fill(sp.bg_tile),
                                         )
                                         .clicked()
                                     {
@@ -1139,7 +1201,7 @@ Use System Picker or copy files into this folder.".to_string()
                                     if ui
                                         .add_enabled(
                                             !self.selected_multi.is_empty(),
-                                            egui::Button::new(RichText::new("Clear").size(11.5)).fill(BG_TILE),
+                                            egui::Button::new(RichText::new("Clear").size(11.5)).fill(sp.bg_tile),
                                         )
                                         .clicked()
                                     {
@@ -1162,10 +1224,10 @@ Use System Picker or copy files into this folder.".to_string()
                                             egui::Button::new(
                                                 RichText::new(pill_text)
                                                     .size(11.0)
-                                                    .color(if !all_on { Color32::WHITE } else { TEXT_MUTED }),
+                                                    .color(if !all_on { sp.selection_text } else { sp.text_muted }),
                                             )
-                                            .fill(if !all_on { ACCENT_SOFT } else { BG_TILE })
-                                            .stroke(Stroke::new(1.0, if !all_on { ACCENT } else { BORDER }))
+                                            .fill(if !all_on { sp.accent_soft } else { sp.bg_tile })
+                                            .stroke(Stroke::new(1.0, if !all_on { sp.accent } else { sp.border }))
                                             .min_size(Vec2::new(0.0, 24.0)),
                                         )
                                         .clicked()
@@ -1178,10 +1240,10 @@ Use System Picker or copy files into this folder.".to_string()
                                             egui::Button::new(
                                                 RichText::new("All files")
                                                     .size(11.0)
-                                                    .color(if all_on { Color32::WHITE } else { TEXT_MUTED }),
+                                                    .color(if all_on { sp.selection_text } else { sp.text_muted }),
                                             )
-                                            .fill(if all_on { ACCENT_SOFT } else { BG_TILE })
-                                            .stroke(Stroke::new(1.0, if all_on { ACCENT } else { BORDER }))
+                                            .fill(if all_on { sp.accent_soft } else { sp.bg_tile })
+                                            .stroke(Stroke::new(1.0, if all_on { sp.accent } else { sp.border }))
                                             .min_size(Vec2::new(0.0, 24.0)),
                                         )
                                         .clicked()
@@ -1190,7 +1252,7 @@ Use System Picker or copy files into this folder.".to_string()
                                         self.refresh_listing();
                                     }
                                 } else {
-                                    ui.label(RichText::new("All files").size(11.0).color(TEXT_MUTED));
+                                    ui.label(RichText::new("All files").size(11.0).color(sp.text_muted));
                                 }
                             },
                         );
@@ -1203,8 +1265,8 @@ Use System Picker or copy files into this folder.".to_string()
                                 if ui
                                     .add_enabled(
                                         count > 0,
-                                        egui::Button::new(RichText::new(label).size(12.0).strong().color(Color32::WHITE))
-                                            .fill(if count > 0 { ACCENT } else { BG_TILE })
+                                        egui::Button::new(RichText::new(label).size(12.0).strong().color(if count > 0 { sp.text_on_accent } else { sp.text_muted }))
+                                            .fill(if count > 0 { sp.accent } else { sp.bg_tile })
                                             .min_size(Vec2::new(84.0, 26.0)),
                                     )
                                     .clicked()
@@ -1220,8 +1282,8 @@ Use System Picker or copy files into this folder.".to_string()
                                 if ui
                                     .add_enabled(
                                         ready,
-                                        egui::Button::new(RichText::new(verb).size(12.0).strong().color(Color32::WHITE))
-                                            .fill(if ready { ACCENT } else { BG_TILE })
+                                        egui::Button::new(RichText::new(verb).size(12.0).strong().color(if ready { sp.text_on_accent } else { sp.text_muted }))
+                                            .fill(if ready { sp.accent } else { sp.bg_tile })
                                             .min_size(Vec2::new(68.0, 26.0)),
                                     )
                                     .clicked()
@@ -1231,8 +1293,8 @@ Use System Picker or copy files into this folder.".to_string()
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Cancel").size(12.0).color(TEXT_PRIMARY))
-                                        .fill(BG_TILE)
+                                    egui::Button::new(RichText::new("Cancel").size(12.0).color(sp.text_primary))
+                                        .fill(sp.bg_tile)
                                         .min_size(Vec2::new(62.0, 26.0)),
                                 )
                                 .clicked()
@@ -1244,10 +1306,13 @@ Use System Picker or copy files into this folder.".to_string()
                 );
             });
 
+        if modal.should_close() {
+            open = false;
+        }
         if let Some(dir) = nav_dir {
             self.go(&dir);
         }
-        if !open {
+        if !open && result.is_none() {
             result = Some(None);
         }
         if result.is_some() {
@@ -1272,6 +1337,7 @@ Use System Picker or copy files into this folder.".to_string()
         nav_dir: &mut Option<PathBuf>,
         result: &mut Option<Option<Vec<PathBuf>>>,
     ) {
+        let sp = storage_palette();
         let row_w = (center_w - 14.0).min(ui.available_width()).max(100.0);
         let row_h = 34.0;
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1284,10 +1350,10 @@ Use System Picker or copy files into this folder.".to_string()
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
             if ui.is_rect_visible(rect) {
                 if sel {
-                    ui.painter().rect_filled(rect, 5.0, BG_SELECTED);
-                    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                    ui.painter().rect_filled(rect, 5.0, sp.bg_selected);
+                    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, sp.accent), StrokeKind::Inside);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 5.0, BG_HOVER);
+                    ui.painter().rect_filled(rect, 5.0, sp.bg_hover);
                 }
                 let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 8.0), Vec2::new(20.0, 16.0));
                 paint_folder_icon(ui.painter(), icon_rect);
@@ -1301,14 +1367,14 @@ Use System Picker or copy files into this folder.".to_string()
                     Align2::LEFT_CENTER,
                     &name,
                     FontId::proportional(13.0),
-                    TEXT_PRIMARY,
+                    sp.text_primary,
                 );
                 ui.painter().text(
                     Pos2::new(rect.right() - 12.0, rect.center().y),
                     Align2::RIGHT_CENTER,
                     "›",
                     FontId::proportional(15.0),
-                    TEXT_MUTED,
+                    sp.text_muted,
                 );
             }
             if resp.double_clicked() || (resp.clicked() && self.kind != Kind::PickFolder) {
@@ -1339,10 +1405,10 @@ Use System Picker or copy files into this folder.".to_string()
                     to_request_thumbs.push(path.clone());
                 }
                 if is_selected {
-                    ui.painter().rect_filled(rect, 5.0, BG_SELECTED);
-                    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                    ui.painter().rect_filled(rect, 5.0, sp.bg_selected);
+                    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, sp.accent), StrokeKind::Inside);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 5.0, BG_HOVER);
+                    ui.painter().rect_filled(rect, 5.0, sp.bg_hover);
                 }
 
                 let mut x = rect.left() + 8.0;
@@ -1350,15 +1416,15 @@ Use System Picker or copy files into this folder.".to_string()
                 // Checkbox in multi-select mode
                 if self.multi {
                     let cb = Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::splat(16.0));
-                    ui.painter().rect_filled(cb, 3.0, if is_checked { ACCENT } else { BG_PANEL });
+                    ui.painter().rect_filled(cb, 3.0, if is_checked { sp.accent } else { sp.bg_panel });
                     ui.painter().rect_stroke(
                         cb,
                         3.0,
-                        Stroke::new(1.0, if is_checked { ACCENT } else { BORDER }),
+                        Stroke::new(1.0, if is_checked { sp.accent } else { sp.border }),
                         StrokeKind::Inside,
                     );
                     if is_checked {
-                        ui.painter().text(cb.center(), Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), Color32::WHITE);
+                        ui.painter().text(cb.center(), Align2::CENTER_CENTER, "✓", FontId::proportional(11.0), sp.text_on_accent);
                     }
                     x += 24.0;
                 }
@@ -1382,7 +1448,7 @@ Use System Picker or copy files into this folder.".to_string()
                     Align2::RIGHT_CENTER,
                     size_str,
                     FontId::proportional(11.5),
-                    TEXT_MUTED,
+                    sp.text_muted,
                 );
 
                 // Left-aligned filename clipped cleanly before size column
@@ -1395,7 +1461,7 @@ Use System Picker or copy files into this folder.".to_string()
                     Align2::LEFT_CENTER,
                     &name,
                     FontId::proportional(13.0),
-                    if is_selected { Color32::WHITE } else { TEXT_PRIMARY },
+                    if is_selected { sp.selection_text } else { sp.text_primary },
                 );
             }
 
@@ -1432,6 +1498,7 @@ Use System Picker or copy files into this folder.".to_string()
         nav_dir: &mut Option<PathBuf>,
         result: &mut Option<Option<Vec<PathBuf>>>,
     ) {
+        let sp = storage_palette();
         let avail_w = (center_w - 16.0).min(ui.available_width()).max(120.0);
         let gap = 6.0;
         let cols = ((center_w - 12.0) / 96.0).floor().max(2.0) as usize;
@@ -1463,10 +1530,10 @@ Use System Picker or copy files into this folder.".to_string()
                             let sel = self.kind == Kind::PickFolder && self.selected.as_deref() == Some(path.as_path());
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
                             if ui.is_rect_visible(rect) {
-                                let bg = if sel { BG_SELECTED } else if resp.hovered() { BG_HOVER } else { BG_TILE };
+                                let bg = if sel { sp.bg_selected } else if resp.hovered() { sp.bg_hover } else { sp.bg_tile };
                                 ui.painter().rect_filled(rect, 7.0, bg);
                                 if sel {
-                                    ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                                    ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, sp.accent), StrokeKind::Inside);
                                 }
                                 let icon_r = Rect::from_center_size(
                                     Pos2::new(rect.center().x, rect.top() + 38.0),
@@ -1483,7 +1550,7 @@ Use System Picker or copy files into this folder.".to_string()
                                     Align2::CENTER_CENTER,
                                     truncate_middle(&name, 14),
                                     FontId::proportional(11.5),
-                                    TEXT_PRIMARY,
+                                    sp.text_primary,
                                 );
                             }
                             if resp.double_clicked() || (resp.clicked() && self.kind != Kind::PickFolder) {
@@ -1510,17 +1577,17 @@ Use System Picker or copy files into this folder.".to_string()
                                 if badge.is_image() {
                                     to_request_thumbs.push(path.clone());
                                 }
-                                let bg = if is_selected { BG_SELECTED } else if resp.hovered() { BG_HOVER } else { BG_TILE };
+                                let bg = if is_selected { sp.bg_selected } else if resp.hovered() { sp.bg_hover } else { sp.bg_tile };
                                 ui.painter().rect_filled(rect, 7.0, bg);
                                 if is_selected {
-                                    ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                                    ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.5, sp.accent), StrokeKind::Inside);
                                 }
 
                                 let thumb_box = Rect::from_min_max(
                                     Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
                                     Pos2::new(rect.right() - 6.0, rect.top() + 72.0),
                                 );
-                                ui.painter().rect_filled(thumb_box, 5.0, BG_BROWSER);
+                                ui.painter().rect_filled(thumb_box, 5.0, sp.bg_browser);
                                 if let Some(ThumbEntry::Loaded { tex, .. }) = self.thumbs.get(&path) {
                                     let fit = fit_aspect(thumb_box.shrink(2.0), tex.size_vec2());
                                     egui::Image::new(tex).corner_radius(4.0).paint_at(ui, fit);
@@ -1534,13 +1601,13 @@ Use System Picker or copy files into this folder.".to_string()
                                         Pos2::new(rect.right() - 22.0, rect.top() + 6.0),
                                         Vec2::splat(16.0),
                                     );
-                                    ui.painter().rect_filled(check_r, 8.0, ACCENT);
+                                    ui.painter().rect_filled(check_r, 8.0, sp.accent);
                                     ui.painter().text(
                                         check_r.center(),
                                         Align2::CENTER_CENTER,
                                         "✓",
                                         FontId::proportional(10.5),
-                                        Color32::WHITE,
+                                        sp.text_on_accent,
                                     );
                                 }
 
@@ -1553,14 +1620,14 @@ Use System Picker or copy files into this folder.".to_string()
                                     Align2::LEFT_CENTER,
                                     truncate_middle(&name, 14),
                                     FontId::proportional(11.5),
-                                    if is_selected { Color32::WHITE } else { TEXT_PRIMARY },
+                                    if is_selected { sp.selection_text } else { sp.text_primary },
                                 );
                                 ui.painter().text(
                                     Pos2::new(rect.left() + 6.0, rect.bottom() - 10.0),
                                     Align2::LEFT_CENTER,
                                     format_size(size),
                                     FontId::proportional(10.0),
-                                    TEXT_MUTED,
+                                    sp.text_muted,
                                 );
                             }
 
@@ -1603,6 +1670,7 @@ Use System Picker or copy files into this folder.".to_string()
         body_h: f32,
         result: &mut Option<Option<Vec<PathBuf>>>,
     ) {
+        let sp = storage_palette();
         let badge = FileBadge::from_path(path);
         if badge.is_image() {
             self.request_preview_if_needed(ctx, path);
@@ -1617,8 +1685,8 @@ Use System Picker or copy files into this folder.".to_string()
             .unwrap_or_else(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
 
         egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(sp.bg_panel)
+            .stroke(Stroke::new(1.0, sp.border))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
@@ -1628,15 +1696,15 @@ Use System Picker or copy files into this folder.".to_string()
                 ui.set_max_width(inner_w);
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
 
-                ui.label(RichText::new("PREVIEW").size(10.0).strong().color(TEXT_MUTED));
+                ui.label(RichText::new("PREVIEW").size(10.0).strong().color(sp.text_muted));
                 ui.add_space(3.0);
 
                 // Preview thumbnail box fit cleanly inside 128x110
                 let box_w = inner_w.min(128.0);
                 let box_h = 110.0_f32.min((inner_h - 110.0).max(60.0));
                 let (pbox, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
-                ui.painter().rect_filled(pbox, 6.0, BG_BROWSER);
-                ui.painter().rect_stroke(pbox, 6.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                ui.painter().rect_filled(pbox, 6.0, sp.bg_browser);
+                ui.painter().rect_stroke(pbox, 6.0, Stroke::new(1.0, sp.border), StrokeKind::Inside);
 
                 let mut dims: Option<(u32, u32)> = None;
                 if badge.is_image() {
@@ -1659,7 +1727,7 @@ Use System Picker or copy files into this folder.".to_string()
                             Align2::CENTER_CENTER,
                             "Loading…",
                             FontId::proportional(11.0),
-                            TEXT_MUTED,
+                            sp.text_muted,
                         );
                     }
                 } else {
@@ -1673,7 +1741,7 @@ Use System Picker or copy files into this folder.".to_string()
                         RichText::new(truncate_middle(&name, 30))
                             .size(11.5)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(sp.text_primary),
                     )
                     .wrap(),
                 );
@@ -1682,11 +1750,11 @@ Use System Picker or copy files into this folder.".to_string()
                 ui.horizontal(|ui| {
                     let (br, _) = ui.allocate_exact_size(Vec2::new(34.0, 17.0), Sense::hover());
                     paint_badge(ui.painter(), br, badge, 9.0);
-                    ui.label(RichText::new(format_size(file_size)).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(format_size(file_size)).size(11.0).color(sp.text_muted));
                 });
 
                 if let Some((w, h)) = dims {
-                    ui.label(RichText::new(format!("{w} × {h} px")).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(format!("{w} × {h} px")).size(11.0).color(sp.text_muted));
                 }
 
                 // Quick primary action button inside preview pane
@@ -1694,8 +1762,8 @@ Use System Picker or copy files into this folder.".to_string()
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Open").size(12.0).strong().color(Color32::WHITE))
-                                    .fill(ACCENT)
+                                egui::Button::new(RichText::new("Open").size(12.0).strong().color(sp.text_on_accent))
+                                    .fill(sp.accent)
                                     .min_size(Vec2::new(inner_w, 26.0)),
                             )
                             .clicked()
@@ -1722,11 +1790,12 @@ Use System Picker or copy files into this folder.".to_string()
 // ------------------------------------------------------------ UI Helpers
 
 fn paint_folder_icon(painter: &egui::Painter, rect: Rect) {
+    let sp = storage_palette();
     let tab_h = (rect.height() * 0.28).max(3.0);
     let tab = Rect::from_min_size(rect.min, Vec2::new(rect.width() * 0.44, tab_h + 2.0));
-    painter.rect_filled(tab, CornerRadius::same(2), FOLDER_TAB);
+    painter.rect_filled(tab, CornerRadius::same(2), sp.folder_tab);
     let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + tab_h), rect.max);
-    painter.rect_filled(body, CornerRadius::same(2), FOLDER_BODY);
+    painter.rect_filled(body, CornerRadius::same(2), sp.folder_body);
 }
 
 fn paint_badge(painter: &egui::Painter, rect: Rect, badge: FileBadge, font_size: f32) {
@@ -1989,10 +2058,31 @@ pub unsafe fn jni_on_saf_document_opened(
         }
     };
 
+    set_saf_picker_result(parse_saf_callback_payload(&s, import_uri));
+    super::lifecycle::wake();
+}
+
+/// Parses the newline-delimited payload passed by `RustudioActivity.java` to
+/// [`jni_on_saf_document_opened`] into either selected local file paths (`Ok`)
+/// or a user-facing error (`Err`) when `ERR:` lines were reported and no files
+/// succeeded. An empty/whitespace-only payload represents user cancellation
+/// (`Ok(Vec::new())`).
+fn parse_saf_callback_payload(
+    payload: &str,
+    mut resolve_uri: impl FnMut(&str) -> Option<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
-    for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("content://") || line.starts_with("file://") {
-            if let Some(p) = import_uri(line) {
+    let mut saf_error: Option<String> = None;
+    for line in payload.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(err) = line.strip_prefix("ERR:") {
+            let msg = err.trim();
+            saf_error = Some(if msg.is_empty() {
+                "Failed to read selected file from system picker".to_string()
+            } else {
+                format!("Failed to read selected file: {msg}")
+            });
+        } else if line.starts_with("content://") || line.starts_with("file://") {
+            if let Some(p) = resolve_uri(line) {
                 paths.push(p);
             }
         } else {
@@ -2002,8 +2092,15 @@ pub unsafe fn jni_on_saf_document_opened(
             }
         }
     }
-    set_saf_picker_result(paths);
-    super::lifecycle::wake();
+    if paths.is_empty() {
+        if let Some(err) = saf_error {
+            Err(err)
+        } else {
+            Ok(paths)
+        }
+    } else {
+        Ok(paths)
+    }
 }
 
 // ------------------------------------------------------- the opening marker
@@ -2112,4 +2209,49 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saf_callback_parses_err_vs_empty_cancel() {
+        // Empty or whitespace-only payload means the user cancelled the SAF picker.
+        assert_eq!(parse_saf_callback_payload("", |_| None), Ok(Vec::new()));
+        assert_eq!(parse_saf_callback_payload("  \n\t  \n", |_| None), Ok(Vec::new()));
+
+        // `ERR:` with detail surfaces as Err so Picker.error displays it rather than swallowing it.
+        assert_eq!(
+            parse_saf_callback_payload("ERR:Failed to copy selected document", |_| None),
+            Err("Failed to read selected file: Failed to copy selected document".to_string()),
+        );
+
+        // Bare `ERR:` with blank message falls back to a default user-facing error.
+        assert_eq!(
+            parse_saf_callback_payload("  ERR:   ", |_| None),
+            Err("Failed to read selected file from system picker".to_string()),
+        );
+
+        // If at least one URI succeeds alongside an ERR line, return the resolved file(s).
+        let picked = PathBuf::from("/tmp/picked_asset.png");
+        assert_eq!(
+            parse_saf_callback_payload(
+                "content://com.android.providers.downloads/doc/1\nERR:Second file unreadable",
+                |uri| (uri == "content://com.android.providers.downloads/doc/1").then(|| picked.clone()),
+            ),
+            Ok(vec![picked]),
+        );
+
+        // Static slot preserves Err vs Ok(vec![]) distinguishably.
+        clear_saf_picker_result();
+        set_saf_picker_result(parse_saf_callback_payload("ERR:Permission denied", |_| None));
+        assert_eq!(
+            take_saf_picker_result(),
+            Some(Err("Failed to read selected file: Permission denied".to_string())),
+        );
+        set_saf_picker_result(parse_saf_callback_payload("", |_| None));
+        assert_eq!(take_saf_picker_result(), Some(Ok(Vec::new())));
+        assert_eq!(take_saf_picker_result(), None);
+    }
 }

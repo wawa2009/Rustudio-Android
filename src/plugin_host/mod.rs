@@ -355,6 +355,18 @@ impl PluginHost {
         if !self.enabled {
             return Err("plugins are turned off (--no-plugins / RUSTUDIO_NO_PLUGINS)".into());
         }
+        // Drop any stale non-running/failed spec for the exact same source so
+        // dynamic retries or reinstalls never accumulate duplicate error entries.
+        let src_path = source.path().map(|p| p.to_path_buf());
+        let src_asset = source.asset_id();
+        self.specs.retain(|s| {
+            if s.running || s.deferred.is_some() {
+                return true;
+            }
+            let same_cloud = src_asset > 0 && s.source.asset_id() == src_asset;
+            let same_path = src_path.as_ref().is_some_and(|p| s.source.path() == Some(p.as_path()));
+            !(same_cloud || same_path)
+        });
         let id = PluginId(self.next);
         self.next += 1;
         let name = source.plugin_name();
@@ -364,6 +376,9 @@ impl PluginHost {
         };
         let err = errors.first().cloned();
         self.specs.push(Spec { id, source, name: name.clone(), model, errors, running: false, deferred: None });
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
         match err {
             Some(e) => {
                 self.log.push((Level::Error, format!("Plugin {name} failed to load: {e}")));
@@ -498,11 +513,17 @@ impl PluginHost {
     /// Stops and removes a plugin (Unloading fires first, at the next frame).
     pub fn unload(&mut self, id: PluginId) {
         self.cmds.push(Cmd::Unload(id));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     /// Reads the plugin's source again and restarts it (unload, then load).
     pub fn reload(&mut self, id: PluginId) {
         self.cmds.push(Cmd::Reload(id));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     pub fn loaded(&self) -> Vec<PluginInfo> {
@@ -573,6 +594,9 @@ impl PluginHost {
     /// at the next frame (the harness's `--action plugin-button:…`).
     pub fn trigger(&mut self, t: Trigger) {
         self.cmds.push(Cmd::Trigger(t));
+        if let Some(ctx) = &self.repaint_context {
+            ctx.request_repaint();
+        }
     }
 
     /// Output lines from the host and the edit VM since the last call.
@@ -879,7 +903,24 @@ impl PluginHost {
             }
         }
         if self.edit.is_none() {
-            if self.specs.is_empty() {
+            // Drain unload commands directly if no VM exists yet so unloading
+            // a never-started or failed plugin doesn't spin up a wasted VM.
+            if self.cmds.iter().any(|c| matches!(c, Cmd::Unload(_))) {
+                let mut rest = Vec::with_capacity(self.cmds.len());
+                for c in std::mem::take(&mut self.cmds) {
+                    if let Cmd::Unload(id) = c {
+                        if self.specs.iter().any(|s| s.id == id && s.deferred.is_some()) {
+                            self.deferred_rev = self.deferred_rev.wrapping_add(1);
+                        }
+                        self.pending_triggers.retain(|p| p.plugin() != id);
+                        self.specs.retain(|s| s.id != id);
+                    } else {
+                        rest.push(c);
+                    }
+                }
+                self.cmds = rest;
+            }
+            if self.specs.is_empty() || (self.cmds.is_empty() && self.specs.iter().all(|s| s.deferred.is_some())) {
                 self.cmds.clear();
                 return;
             }
@@ -998,6 +1039,7 @@ impl PluginHost {
         }
         if loaded_any {
             vm::start_later(&e.rt);
+            e.rt.dispatch();
         }
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);

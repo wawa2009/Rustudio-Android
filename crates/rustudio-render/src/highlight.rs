@@ -87,7 +87,7 @@ fn fs_mask() -> @location(0) vec4<f32> {
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let x = f32(i32(i & 1u) * 4 - 1);
     let y = f32(i32(i >> 1u) * 4 - 1);
-    return vec4<f32>(x, y, 0.0, 1.0);
+    return vec4<f32>(x, y, 0.5, 1.0);
 }
 
 fn inside(q: vec2<i32>) -> bool {
@@ -122,6 +122,8 @@ pub struct HighlightPass {
     params_bg: wgpu::BindGroup,
     insts: wgpu::Buffer,
     inst_cap: usize,
+    /// Reusable instance staging buffer (avoids per-frame Vec allocation).
+    inst_scratch: Vec<Inst>,
     /// (size, MSAA mask, resolved mask, bind group)
     target: Option<([u32; 2], wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
 }
@@ -274,7 +276,7 @@ impl HighlightPass {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params, offset: 0, size: wgpu::BufferSize::new(PARAMS_STRIDE) }),
             }],
         });
-        HighlightPass { all, visible, comp, layout, params, params_bg, insts, inst_cap: 64, target: None }
+        HighlightPass { all, visible, comp, layout, params, params_bg, insts, inst_cap: 64, inst_scratch: Vec::new(), target: None }
     }
 
     fn inst_buf(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
@@ -346,9 +348,13 @@ impl HighlightPass {
             self.inst_cap = n_inst.next_power_of_two();
             self.insts = Self::inst_buf(device, self.inst_cap);
         }
-        let insts: Vec<Inst> = list.iter().flat_map(|(_, m)| m.iter().map(|x| x.1)).collect();
-        if !insts.is_empty() {
-            queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&insts));
+        self.inst_scratch.clear();
+        self.inst_scratch.reserve(n_inst);
+        for (_, m) in list.iter().take(MAX) {
+            self.inst_scratch.extend(m.iter().map(|x| x.1));
+        }
+        if !self.inst_scratch.is_empty() {
+            queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&self.inst_scratch));
         }
         for (i, (h, _)) in list.iter().enumerate().take(MAX) {
             let p = Params {
@@ -415,14 +421,18 @@ impl HighlightPass {
                     mesh.draw(pass, n..n + 1);
                 }
             };
-            {
+            // Only render the single mask channel `fs_comp` actually samples:
+            // `on_top` reads m.r (no depth test), occluded reads m.g (read-only depth).
+            // Eliminates a full-resolution TBDR render pass + MSAA/depth traffic per Highlight.
+            let ms_store = if samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
+            if h.on_top {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("highlight mask"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: ms,
                         depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        resolve_target: (samples > 1).then_some(one),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: ms_store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -431,19 +441,20 @@ impl HighlightPass {
                 });
                 pass.set_pipeline(&self.all);
                 draw_meshes(&mut pass);
-            }
-            {
+            } else {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("highlight visible mask"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: ms,
                         depth_slice: None,
                         resolve_target: (samples > 1).then_some(one),
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: ms_store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        // Read-only depth attachment (depth_write_enabled = false): avoids
+                        // writing the full depth buffer back to RAM on Mali TBDR GPUs.
+                        depth_ops: None,
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,

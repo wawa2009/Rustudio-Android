@@ -80,15 +80,29 @@ impl Throttle {
     /// 0.4 of the frames step the environment, else 4, one 60 Hz frame's worth). Studio's
     /// rule reads the throttle factor; Always and Disabled have none here, so they keep 12.
     pub fn max_world_steps(&self) -> usize {
-        // On Android (typically 30-60 fps), dropping max_world_steps to 4 (16.67 ms at 240 Hz)
-        // forces the player's Humanoid into 0.5x slow motion and traps the adaptive throttle at
-        // max level via owed steps. Keep the full 12-step (50 ms) budget for Mode::Default so
-        // environmental throttling only skips background parts while keeping 1.0x real-time speed.
-        let throttled = if cfg!(target_os = "android") {
-            matches!(self.mode, Mode::Skip(_)) && self.fraction() <= 0.4
-        } else {
-            matches!(self.mode, Mode::Default | Mode::Skip(_)) && self.fraction() <= 0.4
-        };
+        self.max_world_steps_for_target(cfg!(target_os = "android"))
+    }
+
+    /// Per-frame 240 Hz world-step cap for desktop vs. Android.
+    /// On Android, levels 0..=5 keep the full 12-step (50 ms) budget so healthy 30–60 fps
+    /// devices maintain 1.0x real-time Humanoid speed, while severe overload (level 6 -> 6
+    /// steps, levels 7..=8 -> 4 steps) breaks physics spiral-of-death freezes on low-end SoCs.
+    pub fn max_world_steps_for_target(&self, android: bool) -> usize {
+        if android {
+            if matches!(self.mode, Mode::Skip(_)) && self.fraction() <= 0.4 {
+                return rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS;
+            }
+            if self.mode == Mode::Default {
+                if self.level >= 7 {
+                    return rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS;
+                }
+                if self.level == 6 {
+                    return 6;
+                }
+            }
+            return rustudio_core::mech::MAX_PHYSICS_STEPS;
+        }
+        let throttled = matches!(self.mode, Mode::Default | Mode::Skip(_)) && self.fraction() <= 0.4;
         if throttled {
             rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS
         } else {
@@ -244,5 +258,23 @@ mod tests {
         // Owed steps raise it even when cheap.
         t.adapt(1000.0 / 60.0, 3);
         assert_eq!(t.level(), 1);
+    }
+
+    #[test]
+    fn android_throttle_caps_steps_when_overloaded() {
+        let mut t = Throttle::default();
+        // Healthy 30-60 fps Android (levels 0..=5) keeps full 12-step budget.
+        for level in 0..=5u8 {
+            t.level = level;
+            assert_eq!(t.max_world_steps_for_target(true), rustudio_core::mech::MAX_PHYSICS_STEPS);
+        }
+        // Heavy overload (level 6) tapers down, and severe overload (levels 7..=8) caps to 4
+        // so low-end phones break out of physics spiral-of-death.
+        t.level = 6;
+        assert_eq!(t.max_world_steps_for_target(true), 6);
+        for level in 7..=8u8 {
+            t.level = level;
+            assert_eq!(t.max_world_steps_for_target(true), rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS);
+        }
     }
 }

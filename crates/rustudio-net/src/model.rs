@@ -205,14 +205,14 @@ impl LiveModel {
             }
             RepOp::Reparent { id, parent } => {
                 if let (Some(r), Some(p)) = (
-                    self.refs.get(id),
+                    self.refs.get(id).filter(|r| self.dom.get_by_ref(*r).is_some()),
                     if parent == 0 {
                         Some(self.dom.root_ref())
                     } else {
-                        self.refs.get(parent)
+                        self.refs.get(parent).filter(|p| self.dom.get_by_ref(*p).is_some())
                     },
                 ) {
-                    if r != self.dom.root_ref() && r != p {
+                    if r != self.dom.root_ref() && r != p && !self.is_ancestor(r, p) {
                         self.dom.transfer_within(r, p);
                     }
                 }
@@ -283,7 +283,10 @@ impl LiveModel {
                 .and_then(|p| self.refs.get(p))
                 .filter(|p| self.dom.get_by_ref(*p).is_some())
             {
-                if reference != self.dom.root_ref() && reference != parent {
+                if reference != self.dom.root_ref()
+                    && reference != parent
+                    && !self.is_ancestor(reference, parent)
+                {
                     self.dom.transfer_within(reference, parent);
                 }
             }
@@ -343,8 +346,9 @@ impl LiveModel {
     ) -> Ref {
         // Replication omits Name when it matches the native constructor default.
         // Native defaults can differ from the class name used by InstanceBuilder.
-        let default_name = default_instance_name(class);
-        let mut builder = InstanceBuilder::new(class).with_name(default_name);
+        let safe_class = if class.is_empty() { "Folder" } else { class };
+        let default_name = default_instance_name(safe_class);
+        let mut builder = InstanceBuilder::new(safe_class).with_name(default_name);
         // An explicit wire Name always wins, including an empty name.
         if let Some((_, PropValue::String(name))) = props.iter().find(|(k, _)| k == "Name") {
             builder = builder.with_name(name.clone());
@@ -468,7 +472,10 @@ impl LiveModel {
                 let r = match existing {
                     Some(r) => {
                         self.apply_props(r, &c.props);
-                        if r != self.dom.root_ref() && r != parent_ref {
+                        if r != self.dom.root_ref()
+                            && r != parent_ref
+                            && !self.is_ancestor(r, parent_ref)
+                        {
                             self.dom.transfer_within(r, parent_ref);
                         }
                         r
@@ -504,6 +511,58 @@ impl LiveModel {
     fn drain_pending(&mut self, id: u64) {
         let r = self.refs.get(id).unwrap_or(self.dom.root_ref());
         self.drain_pending_into(id, r);
+    }
+
+    /// True when `ancestor` is `node` or an ancestor of `node` in the DOM.
+    /// Guards `WeakDom::transfer_within` against cyclic parent references in
+    /// corrupted replication streams.
+    fn is_ancestor(&self, ancestor: Ref, mut node: Ref) -> bool {
+        let mut hops = 0usize;
+        while let Some(inst) = self.dom.get_by_ref(node) {
+            if node == ancestor {
+                return true;
+            }
+            let parent = inst.parent();
+            if parent.is_none() || parent == node || hops > 4096 {
+                break;
+            }
+            node = parent;
+            hops += 1;
+        }
+        false
+    }
+
+    /// Recovers any instances still parked because their parent never arrived
+    /// (for example when a parent record was corrupted or skipped) by attaching
+    /// them under Workspace (or the DataModel root if Workspace does not exist).
+    /// Returns the number of instances attached.
+    pub fn recover_orphans(&mut self) -> usize {
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let fallback_parent = self
+            .dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .find(|&c| self.dom.get_by_ref(c).is_some_and(|i| i.class == "Workspace"))
+            .unwrap_or_else(|| self.dom.root_ref());
+        let pending = std::mem::take(&mut self.pending);
+        let mut recovered = 0usize;
+        let mut queue: Vec<PendingInstance> = Vec::new();
+        for (_missing_parent, children) in pending {
+            queue.extend(children);
+        }
+        for c in queue {
+            if self.refs.get(c.id).is_some_and(|r| self.dom.get_by_ref(r).is_some()) {
+                continue;
+            }
+            let r = self.insert_child(fallback_parent, c.id, &c.class, &c.props);
+            recovered += 1;
+            self.drain_pending_into(c.id, r);
+        }
+        recovered
     }
 }
 
@@ -901,7 +960,7 @@ fn to_variant(v: &PropValue, name: &str) -> Option<Variant> {
         PropValue::SharedString(bytes) | PropValue::CachedSharedString { bytes, .. }
             if name == "Source" =>
         {
-            Variant::String(String::from_utf8(bytes.clone()).ok()?)
+            Variant::String(String::from_utf8_lossy(bytes).into_owned())
         }
         PropValue::SharedString(bytes) | PropValue::CachedSharedString { bytes, .. } => {
             Variant::SharedString(rbx_types::SharedString::new(bytes.clone()))
@@ -1373,5 +1432,54 @@ mod tests {
         assert_eq!(kids, vec![("SpecialMesh".to_string(), "Mesh".to_string()), ("StringValue".to_string(), "Named".to_string())]);
         assert_eq!(m.dom().get_by_ref(m.reference(5).unwrap()).unwrap().name, "Wedge");
         assert_eq!(m.parked_count(), 0);
+    }
+
+    #[test]
+    fn cyclic_reparent_is_ignored_without_panicking() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Folder".into(), parent: Some(1), props: vec![] });
+        m.apply(RepOp::NewInstance { id: 3, class: "Folder".into(), parent: Some(2), props: vec![] });
+        // Attempt to reparent ancestor (2) under its own child (3): must not panic.
+        m.apply(RepOp::Reparent { id: 2, parent: 3 });
+        let f2 = m.reference(2).unwrap();
+        let f3 = m.reference(3).unwrap();
+        assert_eq!(m.dom().get_by_ref(f3).unwrap().parent(), f2);
+    }
+
+    #[test]
+    fn recover_orphans_attaches_parked_instances_under_workspace() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Workspace".into(), parent: Some(1), props: vec![] });
+        // Instance whose parent (999) was corrupt/skipped and never arrives.
+        m.apply(RepOp::NewInstance {
+            id: 10,
+            class: "Part".into(),
+            parent: Some(999),
+            props: vec![("Name".into(), PropValue::String("OrphanPart".into()))],
+        });
+        assert_eq!(m.parked_count(), 1);
+        let recovered = m.recover_orphans();
+        assert_eq!(recovered, 1);
+        assert_eq!(m.parked_count(), 0);
+        let ws = m.reference(2).unwrap();
+        let part = m.reference(10).unwrap();
+        assert_eq!(m.dom().get_by_ref(part).unwrap().parent(), ws);
+    }
+
+    #[test]
+    fn invalid_utf8_script_source_recovers_lossily() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance {
+            id: 2,
+            class: "Script".into(),
+            parent: Some(1),
+            props: vec![("Source".into(), PropValue::SharedString(vec![b'o', b'k', 0xff, b'!']))],
+        });
+        let r = m.reference(2).unwrap();
+        let src = m.dom().get_by_ref(r).unwrap().properties.get(&rbx_dom_weak::ustr("Source"));
+        assert!(matches!(src, Some(Variant::String(s)) if s.starts_with("ok") && s.ends_with('!')));
     }
 }

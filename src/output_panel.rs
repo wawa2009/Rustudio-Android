@@ -20,16 +20,19 @@ use egui::{Color32, FontId, RichText, Sense, Vec2};
 
 use crate::app::{Editor, Level, LogLine};
 use rustudio_engine::runtime::{error_origin, STACK_MARK};
-use rustudio_engine::theme;
 
+#[allow(dead_code)]
 pub const PRINT: Color32 = Color32::from_rgb(188, 190, 200);
+#[allow(dead_code)]
 pub const WARN: Color32 = Color32::from_rgb(245, 118, 48);
+#[allow(dead_code)]
 pub const ERROR: Color32 = Color32::from_rgb(231, 87, 80);
+#[allow(dead_code)]
 pub const INFO: Color32 = Color32::from_rgb(143, 180, 255);
+#[allow(dead_code)]
 pub const SERVER_BAR: Color32 = Color32::from_rgb(0, 204, 103);
+#[allow(dead_code)]
 pub const CLIENT_BAR: Color32 = Color32::from_rgb(52, 154, 213);
-const LINK_COLOR: Color32 = Color32::from_rgb(130, 185, 255);
-const DUP_BADGE_BG: Color32 = Color32::from_rgb(72, 92, 128);
 const LINE_H: f32 = 15.0;
 
 /// Studio Settings > Output > Output Font: its size (10 pt = 13 px, with
@@ -293,11 +296,12 @@ fn line_at(text: &str, c: TextPos) -> (TextPos, TextPos) {
 }
 
 pub fn kind_color(k: Kind) -> Color32 {
+    let pal = crate::studio_ui::theme::current();
     match k {
-        Kind::Print => PRINT,
-        Kind::Info => INFO,
-        Kind::Warn => WARN,
-        Kind::Error => ERROR,
+        Kind::Print => pal.output_print,
+        Kind::Info => pal.output_info,
+        Kind::Warn => pal.output_warn,
+        Kind::Error => pal.output_error,
     }
 }
 
@@ -432,6 +436,7 @@ fn wanted(st: &OutputState, filter: &str, s: &Shown, l: &LogLine) -> bool {
 /// The line as one LayoutJob in Studio's colours (bold for warnings / errors),
 /// together with clickable script-reference spans (in char offsets).
 pub fn line_job_with_links(st: &OutputState, l: &LogLine, s: &Shown) -> (egui::text::LayoutJob, Vec<ScriptLink>) {
+    let pal = crate::studio_ui::theme::current();
     let mut job = egui::text::LayoutJob::default();
     let mut links = Vec::new();
     let mut char_offset = 0usize;
@@ -440,13 +445,13 @@ pub fn line_job_with_links(st: &OutputState, l: &LogLine, s: &Shown) -> (egui::t
     if st.show_timestamp {
         let ts = format!("{}  ", l.at);
         char_offset += ts.chars().count();
-        job.append(&ts, 0.0, plain(PRINT));
+        job.append(&ts, 0.0, plain(pal.text_dim));
     }
     if st.show_context && s.context != Context::None {
         let c = if s.context == Context::Server { "Server" } else { "Client" };
         let ctx_s = format!("{c} - ");
         char_offset += ctx_s.chars().count();
-        job.append(&ctx_s, 0.0, plain(PRINT));
+        job.append(&ctx_s, 0.0, plain(pal.text_dim));
     }
     let mut fmt = plain(kind_color(s.kind));
     if matches!(s.kind, Kind::Warn | Kind::Error) {
@@ -488,13 +493,13 @@ pub fn line_job_with_links(st: &OutputState, l: &LogLine, s: &Shown) -> (egui::t
     }
     if st.show_source {
         if let Some(src) = &s.source {
-            job.append(" - ", 0.0, plain(PRINT));
+            job.append(" - ", 0.0, plain(pal.text_dim));
             char_offset += 3;
             let src_target = s.source_full.clone().or_else(|| parse_path_line(src));
             if let Some((script, line)) = src_target {
                 let src_chars = src.chars().count();
-                let mut src_fmt = plain(LINK_COLOR);
-                src_fmt.underline = egui::Stroke::new(1.0, LINK_COLOR);
+                let mut src_fmt = plain(pal.output_info);
+                src_fmt.underline = egui::Stroke::new(1.0, pal.output_info);
                 job.append(src, 0.0, src_fmt);
                 links.push(ScriptLink {
                     start_char: char_offset,
@@ -503,7 +508,7 @@ pub fn line_job_with_links(st: &OutputState, l: &LogLine, s: &Shown) -> (egui::t
                     line,
                 });
             } else {
-                job.append(src, 0.0, plain(PRINT));
+                job.append(src, 0.0, plain(pal.text_dim));
             }
         }
     }
@@ -520,76 +525,144 @@ impl Editor {
         let _p = rustudio_core::bench::scope("output_build");
         self.ui_rects.insert("output.panel", ui.max_rect());
         self.flush_output_changes();
+        let pal = crate::studio_ui::theme::current();
         let st = &mut self.output_view;
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("out_messages")
-                .width(96.0)
-                .selected_text(match st.messages {
-                    MessageFilter::All => "All Messages",
-                    MessageFilter::Output => "Output",
-                    MessageFilter::Info => "Info",
-                    MessageFilter::Warnings => "Warnings",
-                    MessageFilter::Errors => "Errors",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [
-                        (MessageFilter::All, "All Messages"),
-                        (MessageFilter::Output, "Output"),
-                        (MessageFilter::Info, "Info"),
-                        (MessageFilter::Warnings, "Warnings"),
-                        (MessageFilter::Errors, "Errors"),
-                    ] {
-                        ui.selectable_value(&mut st.messages, v, n);
-                    }
-                });
-            egui::ComboBox::from_id_salt("out_contexts")
-                .width(96.0)
-                .selected_text(match st.contexts {
-                    ContextFilter::All => "All Contexts",
-                    ContextFilter::Server => "Server",
-                    ContextFilter::Client => "Client",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [(ContextFilter::All, "All Contexts"), (ContextFilter::Server, "Server"), (ContextFilter::Client, "Client")] {
-                        ui.selectable_value(&mut st.contexts, v, n);
-                    }
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Output Settings");
-                rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", theme::TEXT);
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    if ui.checkbox(&mut st.show_timestamp, "Show Timestamp").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.show_context, "Show Context").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.show_source, "Show Source").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.collapse_duplicates, "Collapse Duplicates").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    // Studio Settings > Output > Clear Output On Start (the same setting).
-                    let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
-                    if ui.checkbox(&mut clear, "Clear On Play").changed() {
-                        crate::studio_settings::set("Studio", "Clear Output On Start", crate::studio_settings::Val::Bool(clear));
-                    }
-                    if let Some(path) = rustudio_core::diagnostics::path() {
-                        if ui.button("Copy Diagnostic Log Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
+        egui::Frame::new()
+            .fill(pal.bar)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let narrow = avail_w < 360.0;
+                let combo_w = if narrow {
+                    ((avail_w - 8.0) * 0.5).clamp(68.0, 96.0)
+                } else if avail_w < 440.0 {
+                    82.0
+                } else {
+                    96.0
+                };
+
+                let show_combos = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    egui::ComboBox::from_id_salt("out_messages")
+                        .width(combo_w)
+                        .selected_text(match st.messages {
+                            MessageFilter::All => "All Messages",
+                            MessageFilter::Output => "Output",
+                            MessageFilter::Info => "Info",
+                            MessageFilter::Warnings => "Warnings",
+                            MessageFilter::Errors => "Errors",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (MessageFilter::All, "All Messages"),
+                                (MessageFilter::Output, "Output"),
+                                (MessageFilter::Info, "Info"),
+                                (MessageFilter::Warnings, "Warnings"),
+                                (MessageFilter::Errors, "Errors"),
+                            ] {
+                                ui.selectable_value(&mut st.messages, v, n);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("out_contexts")
+                        .width(combo_w)
+                        .selected_text(match st.contexts {
+                            ContextFilter::All => "All Contexts",
+                            ContextFilter::Server => "Server",
+                            ContextFilter::Client => "Client",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (ContextFilter::All, "All Contexts"),
+                                (ContextFilter::Server, "Server"),
+                                (ContextFilter::Client, "Client"),
+                            ] {
+                                ui.selectable_value(&mut st.contexts, v, n);
+                            }
+                        });
+                };
+
+                let mut cleared = false;
+                let mut show_filter_and_actions = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let more = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Output Settings");
+                        rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", pal.text);
+                        egui::Popup::menu(&more)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                if ui.checkbox(&mut st.show_timestamp, "Show Timestamp").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_context, "Show Context").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_source, "Show Source").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.collapse_duplicates, "Collapse Duplicates").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                // Studio Settings > Output > Clear Output On Start (the same setting).
+                                let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
+                                if ui.checkbox(&mut clear, "Clear On Play").changed() {
+                                    crate::studio_settings::set(
+                                        "Studio",
+                                        "Clear Output On Start",
+                                        crate::studio_settings::Val::Bool(clear),
+                                    );
+                                }
+                                if let Some(path) = rustudio_core::diagnostics::path() {
+                                    if ui.button("Copy Diagnostic Log Path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                    }
+                                }
+                            });
+                        let clear = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Clear Output");
+                        rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", pal.text);
+                        if clear.clicked() {
+                            cleared = true;
                         }
-                    }
-                });
-                let clear = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Clear Output");
-                rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", theme::TEXT);
-                if clear.clicked() {
+                        let filter_w = (ui.available_width() - 4.0).clamp(60.0, 220.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.filter)
+                                .hint_text("Filter...")
+                                .desired_width(filter_w),
+                        );
+                    });
+                };
+
+                if narrow {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("out_toolbar_combos")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                show_combos(ui, st);
+                            });
+                        });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        show_filter_and_actions(ui, st);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        show_combos(ui, st);
+                        show_filter_and_actions(ui, st);
+                    });
+                }
+                if cleared {
                     self.game.log.clear();
                     st.log_cleared();
                 }
-                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter...").desired_width(240.0));
             });
-        });
+        ui.add_space(2.0);
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
         if let Some((script_ref, line)) = self.output_view.pending_jump.take() {
             self.jump_to_output_script(&script_ref, line);
@@ -716,9 +789,10 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                 let top = content.min.y + tops[k];
                 // One monospace space wide, then one more space.
                 let bar = egui::Rect::from_min_size(egui::pos2(content.min.x, top), Vec2::new(space, row_height));
+                let pal = crate::studio_ui::theme::current();
                 let bar_color = match s.context {
-                    Context::Server => Some(SERVER_BAR),
-                    Context::Client => Some(CLIENT_BAR),
+                    Context::Server => Some(pal.success),
+                    Context::Client => Some(pal.info),
                     Context::None => None,
                 };
                 if let Some(c) = bar_color {
@@ -730,22 +804,22 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                 if count > 1 {
                     let badge_text = format!("x{count}");
                     let badge_font = FontId::monospace((mono_px() - 1.5).max(9.0));
-                    let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, badge_font, Color32::WHITE));
+                    let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, badge_font, pal.text_on_accent));
                     let badge_size = Vec2::new(badge_galley.size().x + 8.0, (row_height - 2.0).max(11.0));
                     let badge_rect = egui::Rect::from_min_size(
                         egui::pos2(text_x, top + (row_height - badge_size.y) * 0.5),
                         badge_size,
                     );
-                    ui.painter().rect_filled(badge_rect, badge_size.y * 0.5, DUP_BADGE_BG);
+                    ui.painter().rect_filled(badge_rect, badge_size.y * 0.5, pal.accent);
                     ui.painter().galley(
                         egui::pos2(badge_rect.min.x + 4.0, badge_rect.center().y - badge_galley.size().y * 0.5),
                         badge_galley,
-                        Color32::WHITE,
+                        pal.text_on_accent,
                     );
                     text_x = badge_rect.max.x + space;
                 }
                 let pos = egui::pos2(text_x, top);
-                ui.painter().galley(pos, galley.clone(), PRINT);
+                ui.painter().galley(pos, galley.clone(), pal.output_print);
                 widest = widest.max(pos.x - content.min.x + galley.size().x + space);
                 rows.push((i, tops[k + 1] - tops[k], top, pos, galley, slot, space, links));
                 drawn += 1;

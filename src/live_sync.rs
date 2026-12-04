@@ -183,10 +183,14 @@ pub fn plan(
         if created.contains(&r) || !props_seen.insert((r, name)) || !in_place(doc, r) {
             continue;
         }
-        let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
         if is_local_live_instance(doc, model, r) {
             continue;
         }
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        let Some(id) = model.server_id(r) else {
+            out.unsynced.push(format!("{}.{name}: instance is not on the Team Create server yet", path(doc, r)));
+            continue;
+        };
         // Workspace.CurrentCamera naming this client's own camera.
         if name.as_str() == "CurrentCamera" && local_camera(doc, model).is_some_and(|c| doc.prop(r, "CurrentCamera") == Some(Variant::Ref(c))) {
             continue;
@@ -275,7 +279,24 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
                 continue;
             }
         }
-        let always = matches!(name.as_str(), "Source" | "ScriptGuid");
+        let is_constraint_class = matches!(
+            inst.class.as_str(),
+            "LinearVelocity"
+                | "AngularVelocity"
+                | "AlignPosition"
+                | "AlignOrientation"
+                | "VectorForce"
+                | "Torque"
+                | "LineForce"
+                | "SpringConstraint"
+                | "CylindricalConstraint"
+                | "PrismaticConstraint"
+                | "HingeConstraint"
+        );
+        let is_empty_value = matches!(value, Variant::String(s) if s.is_empty())
+            || matches!(value, Variant::BinaryString(b) if AsRef::<[u8]>::as_ref(b).is_empty());
+        let always = matches!(name.as_str(), "Source" | "ScriptGuid")
+            || (is_constraint_class && !is_empty_value);
         // The server's default is the constructor's (Studio's measured
         // values where the reflection database is wrong: a Part's Smooth
         // top, the database's default, has to be sent, or it is Studs).
@@ -848,6 +869,40 @@ mod tests {
             value: 2,
         });
         assert_eq!(live_value(&item, &model), Some(PropValue::Enum(2)));
+    }
+
+    #[test]
+    fn create_props_preserves_explicit_constraint_properties() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let part = live.new_inst(InstanceBuilder::new("Part").with_name("Body"));
+        let att = live.doc.dom.insert(part, InstanceBuilder::new("Attachment").with_name("Att"));
+        let lv = live.doc.dom.insert(
+            part,
+            InstanceBuilder::new("LinearVelocity")
+                .with_name("Mover")
+                .with_property("Enabled", true)
+                .with_property("MaxForce", 1000.0f32)
+                .with_property("VectorVelocity", rbx_types::Vector3::new(0.0, 0.0, 0.0))
+                .with_property("Attachment0", att),
+        );
+        live.set_parent(part, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        let lv_create = plan.ops.iter().find_map(|op| match op {
+            LiveOp::Create { reference, props, .. } if *reference == lv => Some(props),
+            _ => None,
+        }).expect("LinearVelocity Create op");
+        let names: Vec<_> = lv_create.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"Enabled"), "Enabled should be preserved: {names:?}");
+        assert!(names.contains(&"MaxForce"), "MaxForce should be preserved: {names:?}");
+        assert!(names.contains(&"VectorVelocity"), "VectorVelocity should be preserved: {names:?}");
+        assert!(!names.contains(&"Attachment0"), "Ref property must still be deferred: {names:?}");
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            LiveOp::Property { reference, name, value: PropValue::Ref(Some(_)), .. }
+                if *reference == lv && name == "Attachment0"
+        )));
     }
 }
 

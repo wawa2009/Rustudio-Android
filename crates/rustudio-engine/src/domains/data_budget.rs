@@ -100,9 +100,7 @@ pub fn call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result<Mul
         let mut b = lua.app_data_mut::<Budget>().unwrap();
         b.refresh(time, players);
         if name == "GetRequestBudgetForRequestType" {
-            return Ok(MultiValue::from_vec(vec![Value::Integer(
-                b.get(i, players) as i64,
-            )]));
+            return Ok(MultiValue::from_vec(vec![Value::Number(b.get(i, players) as f64)]));
         }
         let number = |index: usize| -> mlua::Result<f32> {
             match args.get(index) {

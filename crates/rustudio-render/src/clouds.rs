@@ -287,6 +287,8 @@ struct Sized {
     half: [u32; 2],
     quarter_view: wgpu::TextureView,
     half_view: wgpu::TextureView,
+    half_bg: wgpu::BindGroup,
+    comp_bg: wgpu::BindGroup,
 }
 
 pub struct CloudsGpu {
@@ -310,6 +312,8 @@ pub struct CloudsGpu {
     wind_pipe: wgpu::RenderPipeline,
     up_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
+    bsm_bg: wgpu::BindGroup,
+    quarter_bg: wgpu::BindGroup,
     sized: Option<Sized>,
     /// What the BSM was last drawn for: (Cover², Density, steps, Lamp0Dir.y).
     bsm_key: Option<[f32; 4]>,
@@ -319,6 +323,7 @@ pub struct CloudsGpu {
     f16: wgpu::TextureFormat,
     /// The sun cover read back: 0 idle, 1 copy recorded (map after submit), 2 mapping.
     readback: u8,
+    last_cover_read: Option<std::time::Instant>,
     mapped: std::sync::Arc<std::sync::atomic::AtomicU8>,
     target: f32,
     cover: f32,
@@ -468,6 +473,30 @@ impl CloudsGpu {
         let (detail, ok_detail) = content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true);
         let (noise, ok_noise) = content_texture(device, queue, "rbxasset://sky/bn.dds", false);
         let missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
+        let make_bg = |bsm_v: &wgpu::TextureView| {
+            use wgpu::BindingResource as R;
+            fn e(binding: u32, resource: R<'_>) -> wgpu::BindGroupEntry<'_> { wgpu::BindGroupEntry { binding, resource } }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds"),
+                layout: &layout,
+                entries: &[
+                    e(0, buf.as_entire_binding()),
+                    e(1, R::TextureView(&dist)),
+                    e(2, R::TextureView(&adv)),
+                    e(3, R::TextureView(&detail)),
+                    e(4, R::TextureView(&noise)),
+                    e(5, R::TextureView(bsm_v)),
+                    e(6, R::Sampler(&rep)),
+                    e(7, R::Sampler(&dist_s)),
+                    e(8, R::TextureView(&dummy2d)),
+                    e(9, R::Sampler(&clamp)),
+                    e(10, R::TextureView(&dummy2d)),
+                    e(11, R::TextureView(&dummy_depth)),
+                ],
+            })
+        };
+        let bsm_bg = make_bg(&dummy2d);
+        let quarter_bg = make_bg(&bsm);
         Self {
             buf,
             layout,
@@ -489,6 +518,8 @@ impl CloudsGpu {
             wind_pipe,
             up_pipe,
             comp_pipe,
+            bsm_bg,
+            quarter_bg,
             sized: None,
             bsm_key: None,
             started: rustudio_core::sim_clock::now(),
@@ -496,6 +527,7 @@ impl CloudsGpu {
             offset: Vec3::ZERO,
             f16,
             readback: 0,
+            last_cover_read: None,
             mapped: Default::default(),
             target: 1.0,
             cover: 1.0,
@@ -552,7 +584,11 @@ impl CloudsGpu {
                 })
                 .create_view(&Default::default())
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_view = make("clouds quarter", quarter);
+        let half_view = make("clouds half", half);
+        let half_bg = self.group(device, &self.bsm, &quarter_view, &self.dummy2d, &self.dummy_depth);
+        let comp_bg = self.group(device, &self.bsm, &half_view, &self.dummy2d, &self.dummy_depth);
+        self.sized = Some(Sized { full, quarter, half, quarter_view, half_view, half_bg, comp_bg });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -569,7 +605,8 @@ impl CloudsGpu {
                             self.cover = self.target;
                             self.have_cover = true;
                         }
-                        if std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some() {
+                        static CLOUDS_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *CLOUDS_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_CLOUDS_DEBUG").is_some()) {
                             eprintln!("[clouds] sun cover texel {b} target {:.4} smoothed {:.4}", self.target, self.cover);
                         }
                     }
@@ -617,6 +654,9 @@ impl CloudsGpu {
             self.detail = detail;
             self.noise = noise;
             self.missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
+            self.bsm_bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+            self.quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+            self.sized = None;
             self.bsm_key = None;
         }
         if self.missing_content {
@@ -629,10 +669,11 @@ impl CloudsGpu {
         self.last = now;
         self.active = true;
         self.update_cover(device, dt);
-        let time = std::env::var("RUSTUDIO_CLOUDS_TIME")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or_else(|| rustudio_core::sim_clock::since(self.started).as_secs_f32());
+        static CLOUDS_TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let time = (*CLOUDS_TIME.get_or_init(|| {
+            std::env::var("RUSTUDIO_CLOUDS_TIME").ok().and_then(|s| s.parse::<f32>().ok())
+        }))
+        .unwrap_or_else(|| rustudio_core::sim_clock::since(self.started).as_secs_f32());
         let wind = if look.wind.length() > WIND_MAX { look.wind.normalize() * WIND_MAX } else { look.wind };
         // fmodf: the sign follows the dividend.
         self.offset.x = (self.offset.x - WIND_KM * wind.x * dt) % WIND_WRAP;
@@ -677,12 +718,12 @@ impl CloudsGpu {
         let key = [cdq[0], cdq[1], cdq[2], sun_y];
         if self.bsm_key != Some(key) {
             self.bsm_key = Some(key);
-            let bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
-            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &bg);
+            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &self.bsm_bg);
         }
-        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
-        if self.readback == 0 {
-            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &quarter_bg);
+        let cover_due = self.last_cover_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+        if self.readback == 0 && cover_due {
+            self.last_cover_read = Some(std::time::Instant::now());
+            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &self.quarter_bg);
             encoder.copy_texture_to_buffer(
                 self.cover_tex.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -693,16 +734,15 @@ impl CloudsGpu {
             );
             self.readback = 1;
         }
-        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &quarter_bg);
-        let half_bg = self.group(device, &self.bsm, &s.quarter_view, &self.dummy2d, &self.dummy_depth);
-        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
+        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &self.quarter_bg);
+        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &s.half_bg);
     }
 
     /// Draws the clouds over the sky inside the main MSAA scene pass, before
     /// opaque, terrain, water, glass and transparent passes.
     pub fn draw_over_sky(
         &self,
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'_>,
         globals_bg: &wgpu::BindGroup,
     ) {
@@ -710,10 +750,9 @@ impl CloudsGpu {
             return;
         }
         let Some(s) = self.sized.as_ref() else { return };
-        let bg = self.group(device, &self.bsm, &s.half_view, &self.dummy2d, &self.dummy_depth);
         pass.set_pipeline(&self.comp_pipe);
         pass.set_bind_group(0, globals_bg, &[]);
-        pass.set_bind_group(3, &bg, &[]);
+        pass.set_bind_group(3, &s.comp_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 

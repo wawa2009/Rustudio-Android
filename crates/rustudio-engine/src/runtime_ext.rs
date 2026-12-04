@@ -292,7 +292,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("PreloadAsync", "ContentProvider"),
     ("RegisterKeyframeSequence", "KeyframeSequenceProvider"),
     ("RegisterActiveKeyframeSequence", "KeyframeSequenceProvider"),
-    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
     ("LoadAsset", "InsertService"),
     ("CreateMeshPartAsync", "AssetService"),
     ("CreateMeshPartAsync", "InsertService"),
@@ -6825,10 +6824,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .ok_or_else(|| rt_err(format!("{name}: KeyframeSequence expected")))?;
             let id = format!("rbxtemp://{}", sound_key_of(seq));
             one(Value::String(lua.create_string(id)?))
-        }
-        "GetKeyframeSequenceAsync" => {
-            let r = create_any(lua, "KeyframeSequence")?;
-            one(inst_value(lua, r)?)
         }
         "CreateMeshPartAsync" => {
             // A MeshPart showing the mesh, sized to the mesh's own bounds.

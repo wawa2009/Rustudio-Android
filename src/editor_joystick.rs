@@ -546,14 +546,20 @@ impl EditorJoystick {
         } else {
             cfg.opacity
         }) * vis;
-        let a = |factor: f32| -> u8 { (alpha * factor * 255.0).round().clamp(0.0, 255.0) as u8 };
+        let pal = crate::studio_ui::theme::current();
+        let tinted = |c: Color32, factor: f32| -> Color32 {
+            let a = (alpha * factor * (c.a() as f32 / 255.0) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
 
         let center = base.center();
         let radius = base.width() * 0.5;
 
-        // Translucent dark-tinted base disc and crisp outer ring.
-        let base_fill = Color32::from_rgba_unmultiplied(18, 22, 30, a(0.45));
-        let ring_color = Color32::from_rgba_unmultiplied(235, 242, 255, a(0.75));
+        // Translucent themed base disc and crisp outer ring.
+        let base_fill = tinted(pal.joystick_bg, if pal.is_light { 0.68 } else { 0.50 });
+        let ring_color = tinted(pal.joystick_ring, 0.80);
         painter.circle(center, radius, base_fill, Stroke::new(1.5, ring_color));
 
         // Subtle inner dead-zone guide ring.
@@ -562,14 +568,14 @@ impl EditorJoystick {
             painter.circle_stroke(
                 center,
                 dead_radius,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, a(0.28))),
+                Stroke::new(1.0, tinted(pal.joystick_ring, 0.32)),
             );
         }
 
         // Four cardinal directional tick marks (N, S, E, W).
         let tick_outer = radius - 4.0;
         let tick_inner = (radius - 11.0).max(dead_radius + 2.0);
-        let tick_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 238, 255, a(0.55)));
+        let tick_stroke = Stroke::new(1.5, tinted(pal.joystick_ring, 0.60));
         for dir in [
             EguiVec2::new(0.0, -1.0),
             EguiVec2::new(0.0, 1.0),
@@ -586,20 +592,20 @@ impl EditorJoystick {
         let knob_pos = self.knob_center(viewport_rect, config);
         let knob_radius = radius * 0.34;
         let glow_color = if active {
-            Color32::from_rgba_unmultiplied(120, 190, 255, a(0.35))
+            tinted(pal.joystick_accent, 0.38)
         } else {
-            Color32::from_rgba_unmultiplied(200, 225, 255, a(0.18))
+            tinted(pal.joystick_knob, 0.20)
         };
         painter.circle_filled(knob_pos, knob_radius * 1.38, glow_color);
 
         let knob_fill = if active {
-            Color32::from_rgba_unmultiplied(185, 222, 255, a(0.88))
+            tinted(pal.joystick_accent, 0.90)
         } else {
-            Color32::from_rgba_unmultiplied(230, 238, 250, a(0.68))
+            tinted(pal.joystick_knob, 0.74)
         };
         let knob_stroke = Stroke::new(
             1.5,
-            Color32::from_rgba_unmultiplied(255, 255, 255, a(0.92)),
+            tinted(if active { pal.text_on_accent } else { pal.joystick_ring }, 0.92),
         );
         painter.circle(knob_pos, knob_radius, knob_fill, knob_stroke);
 
@@ -619,12 +625,14 @@ pub fn paint_hold_to_hide_overlay(
     progress: f32,
     remaining_secs: u32,
 ) {
+    let pal = crate::studio_ui::theme::current();
+    let with_a = |c: Color32, a: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
     let progress = progress.clamp(0.0, 1.0);
     // Subtle background track ring
     painter.circle_stroke(
         center,
         arc_radius,
-        Stroke::new(3.0, Color32::from_rgba_unmultiplied(20, 24, 32, 140)),
+        Stroke::new(3.0, with_a(pal.joystick_bg, 165)),
     );
     // Active progress arc starting at 12 o'clock (-PI/2)
     let segments = ((progress * 48.0).ceil() as usize).max(2);
@@ -640,13 +648,13 @@ pub fn paint_hold_to_hide_overlay(
     }
     painter.add(Shape::line(
         pts,
-        Stroke::new(3.0, Color32::from_rgba_unmultiplied(110, 190, 255, 235)),
+        Stroke::new(3.0, with_a(pal.joystick_accent, 235)),
     ));
 
     // Compact countdown pill placed cleanly above (or below if near top edge) the control
     let label = format!("Hold to hide ({remaining_secs}s)");
     let font = FontId::proportional(11.5);
-    let galley = painter.layout_no_wrap(label, font, Color32::from_rgb(240, 245, 255));
+    let galley = painter.layout_no_wrap(label, font, pal.text);
     let pad = EguiVec2::new(8.0, 4.0);
     let pill_sz = galley.size() + pad * 2.0;
     let clip = painter.clip_rect();
@@ -658,14 +666,14 @@ pub fn paint_hold_to_hide_overlay(
         pill_pos.y = (anchor_rect.max.y + 8.0).min(clip.max.y - pill_sz.y - 6.0);
     }
     let pill_rect = Rect::from_min_size(pill_pos, pill_sz);
-    painter.rect_filled(pill_rect, 6.0, Color32::from_rgba_unmultiplied(18, 22, 30, 215));
+    painter.rect_filled(pill_rect, 6.0, with_a(pal.popup_bg, 230));
     painter.rect_stroke(
         pill_rect,
         6.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 190, 255, 160)),
+        Stroke::new(1.0, with_a(pal.joystick_accent, 180)),
         egui::StrokeKind::Inside,
     );
-    painter.galley(pill_rect.min + pad, galley, Color32::WHITE);
+    painter.galley(pill_rect.min + pad, galley, pal.text);
 }
 
 /// Dedicated single-finger touch controller for Edit-mode camera rotation on

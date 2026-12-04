@@ -27,6 +27,7 @@ pub mod autosave;
 pub mod plugin_store;
 pub mod toolbox;
 pub mod ui_pointer;
+pub mod changelog_screen;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
@@ -498,12 +499,14 @@ mod android_gpu_guard {
     fn known_broken_vulkan_reason() -> Option<String> {
         const KNOWN_BROKEN_LIBS: &[&str] = &[
             "/vendor/lib64/hw/vulkan.mt6765.so",
+            "/vendor/lib/hw/vulkan.mt6765.so",
             "/vendor/lib64/hw/vulkan.mt6762.so",
             "/vendor/lib64/hw/vulkan.mt6761.so",
             "/vendor/lib64/hw/vulkan.mt6739.so",
             "/vendor/lib64/hw/vulkan.mt8766.so",
             "/vendor/lib64/hw/vulkan.mt8768.so",
             "/vendor/lib64/hw/vulkan.powervr.so",
+            "/vendor/lib/hw/vulkan.powervr.so",
             "/vendor/lib64/egl/libGLES_powervr.so",
         ];
         for path in KNOWN_BROKEN_LIBS {
@@ -535,6 +538,13 @@ mod android_gpu_guard {
             "bxm",
             "dxt",
             "imagination",
+            "imgtec",
+            "helio g36",
+            "helio g37",
+            "helio g35",
+            "helio g25",
+            "helio p35",
+            "helio p22",
         ];
         for prop in PROPS {
             let val = getprop(prop);

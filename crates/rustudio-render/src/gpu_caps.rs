@@ -35,7 +35,16 @@ pub struct GpuCaps {
 fn matches_powervr(name: &str, driver: &str, driver_info: &str) -> bool {
     let hit = |s: &str| {
         let lower = s.to_ascii_lowercase();
-        lower.contains("powervr") || lower.contains("rogue") || lower.contains("imagination")
+        lower.contains("powervr")
+            || lower.contains("rogue")
+            || lower.contains("imagination")
+            || lower.contains("imgtec")
+            || lower.contains("ge8320")
+            || lower.contains("ge8300")
+            || lower.contains("ge8100")
+            || lower.contains("gm9446")
+            || lower.contains("bxm-")
+            || lower.contains("dxt-")
     };
     hit(name) || hit(driver) || hit(driver_info)
 }
@@ -61,7 +70,7 @@ impl GpuCaps {
                 .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
-        let float_rt_ok = |fmt: wgpu::TextureFormat| {
+        let float_rt_blendable = |fmt: wgpu::TextureFormat| {
             let f = adapter.get_texture_format_features(fmt);
             f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
                 && f.flags.contains(
@@ -69,11 +78,18 @@ impl GpuCaps {
                         | wgpu::TextureFormatFeatureFlags::BLENDABLE,
                 )
         };
+        let float_rt_renderable = |fmt: wgpu::TextureFormat| {
+            let f = adapter.get_texture_format_features(fmt);
+            f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && f.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        };
         let pvr = is_powervr_gl(&device.adapter_info());
-        caps.hdr_float_rt = !pvr && float_rt_ok(wgpu::TextureFormat::Rgba16Float);
+        caps.hdr_float_rt = !pvr && float_rt_blendable(wgpu::TextureFormat::Rgba16Float);
+        // R16Float / Rg16Float targets (SSAO depth/AO, DoF CoC, SunRays depth) are
+        // rendered unblended and sampled, so they do not require EXT_float_blend.
         caps.r16_float_rt = !pvr
-            && float_rt_ok(wgpu::TextureFormat::R16Float)
-            && float_rt_ok(wgpu::TextureFormat::Rg16Float);
+            && float_rt_renderable(wgpu::TextureFormat::R16Float)
+            && float_rt_renderable(wgpu::TextureFormat::Rg16Float);
         caps
     }
 
@@ -534,8 +550,69 @@ mod tests {
         assert_eq!(caps.driver, "ARM");
         assert_eq!(caps.driver_info, "Vulkan 1.1.191");
         assert_eq!(caps.weak_reason(), None);
+        assert!(!caps.is_powervr());
         assert!(!caps.reduced_bindings());
         assert!(caps.sampled_msaa());
+        assert!(caps.storage_lights());
+        assert!(caps.compute());
+    }
+
+    #[test]
+    fn powervr_ge8320_and_rogue_classified_weak_and_safe() {
+        // HONOR X5b (MediaTek Helio G36 / PowerVR Rogue GE8320) on Android GLES 3.2:
+        // 16384 B uniform block limit, 16 sampled textures per stage, no compute.
+        let mut pvr_gl_limits = wgpu::Limits::downlevel_webgl2_defaults();
+        pvr_gl_limits.max_uniform_buffer_binding_size = 16_384;
+        pvr_gl_limits.max_sampled_textures_per_shader_stage = 16;
+        let asked_gl = required_limits(&pvr_gl_limits);
+        assert!(asked_gl.check_limits(&pvr_gl_limits));
+        assert_eq!(asked_gl.max_uniform_buffer_binding_size, 16_384);
+
+        let pvr_gl = GpuCaps {
+            name: "PowerVR Rogue GE8320".into(),
+            vendor: 0x1010,
+            backend: wgpu::Backend::Gl,
+            driver: "Imagination Technologies".into(),
+            driver_info: "OpenGL ES 3.2 build 1.13@5776728".into(),
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            limits: asked_gl,
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::empty(),
+            r8_storage: false,
+            hdr_float_rt: false,
+            r16_float_rt: false,
+        };
+        assert!(pvr_gl.is_powervr());
+        assert!(pvr_gl.weak_reason().is_some());
+        assert!(pvr_gl.reduced_bindings());
+        assert!(!pvr_gl.sampled_msaa());
+        assert!(!pvr_gl.storage_lights());
+        assert!(pvr_gl.compact_mat_params());
+        assert!(!pvr_gl.compute());
+        assert!(!pvr_gl.hdr_float_rt);
+        assert!(!pvr_gl.r16_float_rt);
+
+        // Even if a vendor driver exposes Vulkan or omits "PowerVR" / "Rogue" and only reports "GE8320" / "BXM-8-256",
+        // PowerVR must still be classified as weak mobile GPU with compute disabled.
+        for name in ["PowerVR Rogue GE8320", "IMG GE8320", "GE8300", "IMG BXM-8-256"] {
+            let pvr_vk = GpuCaps {
+                name: name.into(),
+                vendor: 0x1010,
+                backend: wgpu::Backend::Vulkan,
+                driver: String::new(),
+                driver_info: String::new(),
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                limits: wgpu::Limits::default(),
+                features: wgpu::Features::empty(),
+                downlevel: wgpu::DownlevelFlags::compliant(),
+                r8_storage: false,
+                hdr_float_rt: true,
+                r16_float_rt: true,
+            };
+            assert!(pvr_vk.is_powervr(), "{name} should be detected as PowerVR");
+            assert_eq!(pvr_vk.weak_reason().as_deref(), Some("PowerVR mobile GPU"), "{name} weak_reason");
+            assert!(!pvr_vk.compute(), "{name} should disable compute shaders");
+        }
     }
 
     #[test]

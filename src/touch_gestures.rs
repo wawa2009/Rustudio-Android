@@ -196,6 +196,9 @@ impl Gestures {
         let mut out = Vec::new();
         match ev.state {
             TouchState::Begin => {
+                // If the OS reused a touch ID without sending End/Cancel first,
+                // drop the stale duplicate so ghost fingers never accumulate.
+                self.fingers.retain(|f| f.id != ev.id);
                 // The group's end before a new group starts (a lone second
                 // finger after a long press is still the same group).
                 self.fingers.push(Finger {
@@ -386,9 +389,23 @@ impl Gestures {
         1.0
     }
 
-    /// Once a frame: a finger held still long enough begins a long press.
+    /// Once a frame: prune ghost fingers with no activity for 15s, and
+    /// check whether a finger held still long enough begins a long press.
     pub fn tick(&mut self, now: Instant) -> Vec<Gesture> {
+        const GHOST_FINGER_TIMEOUT: Duration = Duration::from_secs(15);
         let mut out = Vec::new();
+        let before = self.fingers.len();
+        self.fingers.retain(|f| {
+            let last_t = f.samples.back().map(|(t, _)| *t).unwrap_or(f.since);
+            now.saturating_duration_since(last_t) < GHOST_FINGER_TIMEOUT
+        });
+        if before > 0 && self.fingers.is_empty() {
+            self.pan = Pan::default();
+            self.pinch = Pinch::default();
+            self.rotate = Rotate::default();
+            self.long_press = false;
+            self.gestured = false;
+        }
         if !self.long_press && !self.fingers.is_empty() && !self.pan.on {
             let first = &self.fingers[0];
             if !first.moved

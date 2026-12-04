@@ -9,8 +9,8 @@ icon: ../../assets/icons/rustudio-512.png
 android:
   manifest:
     package: com.logosforgestudios.rustudio
-    version_name: "v1.0.9-r4"
-    version_code: 16842769
+    version_name: "1.1.1"
+    version_code: 16842772
     sdk:
       # API 26: VibrationEffect (HapticService); 28: DisplayCutout
       # (ScreenGui.ScreenInsets); 30: WindowInsets.Type.ime (the keyboard's
@@ -22,6 +22,9 @@ android:
       - name: android.permission.INTERNET
       # ConnectivityManager for "is the network up" before a 60 MB download.
       - name: android.permission.ACCESS_NETWORK_STATE
+      # 24/7 Discord Rich Presence background keepalive Foreground Service.
+      - name: android.permission.FOREGROUND_SERVICE
+      - name: android.permission.FOREGROUND_SERVICE_DATA_SYNC
       # HapticService:SetMotor / HapticEffect:Play through Vibrator.
       - name: android.permission.VIBRATE
       # ActivityManager.moveTaskToFront: a place opened from a file manager
@@ -165,7 +168,9 @@ android:
         # (CustomTabsService, IDiscordRpcService, com.discord),
         # `android:theme="@android:style/Theme.Translucent.NoTitleBar"`, and
         # `<provider android:name="com.logosforgestudios.rustudio.RustudioDocumentsProvider">`
-        # (authority `com.logosforgestudios.rustudio.documents`, SAF storage roots)
+        # (authority `com.logosforgestudios.rustudio.documents`, SAF storage roots),
+        # and `<service android:name="com.logosforgestudios.rustudio.DiscordPresenceService"
+        # android:exported="false" android:foregroundServiceType="dataSync" />`
         # into the compiled AndroidManifest.xml during the universal-apk job.
         - name: com.discord.socialsdk.AuthenticationActivity
           exported: true

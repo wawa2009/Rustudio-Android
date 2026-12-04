@@ -75,13 +75,6 @@ pub fn call(lua: &Lua, class: &str, name: &str, _this: Ref, args: &MultiValue) -
             }
             csg(lua, name, &parts)
         })(),
-        "StartDrag" => (|| {
-            if !matches!(argv(args, 1), Value::Table(_)) {
-                return Err(rt_err("Unable to cast value to Dictionary"));
-            }
-            vm::todo(lua, "Plugin:StartDrag");
-            ret0()
-        })(),
         _ => return None,
     };
     Some(r)

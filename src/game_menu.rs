@@ -74,19 +74,9 @@ const BOTTOM_H: f32 = 80.0;
 /// addBottomBarButtonOld: 260 × LargeButtonHeight 48, 12 apart.
 const BUTTON: Vec2 = Vec2::new(260.0, 48.0);
 const BUTTON_GAP: f32 = 12.0;
-/// IGM_ButtonHover (56, 57, 59).
-const HOVER: Color32 = Color32::from_rgb(56, 57, 59);
-/// SecondaryDefault / SecondaryContent: White at 0.3 transparency.
-const SECONDARY_A: f32 = 0.7;
-/// Divider: White at 0.8 transparency.
-const DIVIDER_A: f32 = 0.2;
-/// Colors.Slate (BackgroundDefault: player rows), Flint (BackgroundUIDefault).
-const SLATE: Color32 = Color32::from_rgb(35, 37, 39);
-const FLINT: Color32 = Color32::from_rgb(57, 59, 61);
-/// IGM_Selected (217, 217, 217): slider steps up to the value.
-const SELECTED: Color32 = Color32::from_rgb(217, 217, 217);
-/// Utility.lua's ARROW_COLOR / ARROW_COLOR_HOVER.
-const ARROW: Color32 = Color32::from_rgb(204, 204, 204);
+fn with_alpha(c: Color32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
 /// nominalSizeFactor: Roblox → Builder Sans text sizes.
 const NOMINAL: f32 = 0.794;
 /// SettingsHub's shield tween: up from 36 px below the screen in 0.5 s
@@ -120,9 +110,7 @@ fn font(ctx: &egui::Context, px: f32, w: Weight) -> FontId {
     FontId::new(px * mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5), fam)
 }
 
-fn white(a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, (a.clamp(0.0, 1.0) * 255.0) as u8)
-}
+
 
 fn quart_in_out(t: f32) -> f32 {
     if t < 0.5 {
@@ -248,16 +236,22 @@ impl Editor {
     fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Some(view) = crate::gui::share().inspect.clone() else { return };
         let ctx = ui.ctx().clone();
+        let pal = crate::studio_ui::theme::current();
         let painter = ui.painter_at(rect);
         let panel = Rect::from_min_max(
             Pos2::new(rect.left() + 31.0, rect.top() + 92.0),
             Pos2::new(rect.right() - 31.0, rect.bottom() - 35.0),
         );
-        painter.rect_filled(panel, CornerRadius::same(8), Color32::from_rgba_unmultiplied(17, 18, 21, 217));
+        painter.rect_filled(
+            panel,
+            CornerRadius::same(8),
+            with_alpha(pal.popup_bg, if pal.is_light { 0.95 } else { 0.90 }),
+        );
+        painter.rect_stroke(panel, CornerRadius::same(8), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         // Back arrow.
         let a = Pos2::new(panel.left() + 28.0, panel.top() + 28.0);
-        painter.line_segment([a + Vec2::new(4.0, -7.0), a + Vec2::new(-3.0, 0.0)], Stroke::new(2.0, white(1.0)));
-        painter.line_segment([a + Vec2::new(-3.0, 0.0), a + Vec2::new(4.0, 7.0)], Stroke::new(2.0, white(1.0)));
+        painter.line_segment([a + Vec2::new(4.0, -7.0), a + Vec2::new(-3.0, 0.0)], Stroke::new(2.0, pal.text));
+        painter.line_segment([a + Vec2::new(-3.0, 0.0), a + Vec2::new(4.0, 7.0)], Stroke::new(2.0, pal.text));
         let back = Rect::from_center_size(a, Vec2::splat(32.0));
         let resp = ui.interact(back, ui.id().with("inspect_back"), Sense::click());
         if resp.clicked() {
@@ -286,28 +280,28 @@ impl Editor {
             egui::Align2::LEFT_CENTER,
             &view.title,
             font(&ctx, 20.0, Weight::Bold),
-            white(1.0),
+            pal.text,
         );
         clip.text(
             Pos2::new(x0 + 2.0, top + 231.0),
             egui::Align2::LEFT_CENTER,
             format!("\u{23E3}{}", view.robux),
             font(&ctx, 16.0, Weight::Regular),
-            white(0.85),
+            pal.text_muted,
         );
         let buy = Rect::from_min_size(Pos2::new(x0 + 488.0, top + 199.0), Vec2::new(120.0, 40.0));
-        clip.rect_filled(buy, CornerRadius::same(8), Color32::from_rgb(44, 64, 140));
-        clip.text(buy.center(), egui::Align2::CENTER_CENTER, "Buy items", font(&ctx, 14.0, Weight::Medium), white(0.7));
+        clip.rect_filled(buy, CornerRadius::same(8), pal.accent);
+        clip.text(buy.center(), egui::Align2::CENTER_CENTER, "Buy items", font(&ctx, 14.0, Weight::Medium), pal.text_on_accent);
         for i in 0..rows {
             let r = Rect::from_min_size(Pos2::new(x0, top + 257.0 + i as f32 * 116.0), Vec2::new(608.0, 100.0));
-            clip.rect_filled(r, CornerRadius::ZERO, white(0.08));
+            clip.rect_filled(r, CornerRadius::same(6), pal.panel_alt);
             if let Some((name, price)) = view.items.get(i) {
                 clip.text(
                     Pos2::new(r.left() + 16.0, r.center().y - 10.0),
                     egui::Align2::LEFT_CENTER,
                     name,
                     font(&ctx, 16.0, Weight::Medium),
-                    white(1.0),
+                    pal.text,
                 );
                 let p = match price {
                     Some(p) => format!("\u{23E3}{p}"),
@@ -318,7 +312,7 @@ impl Editor {
                     egui::Align2::LEFT_CENTER,
                     p,
                     font(&ctx, 14.0, Weight::Regular),
-                    white(0.7),
+                    pal.text_muted,
                 );
             }
         }
@@ -361,8 +355,9 @@ impl Editor {
         if since < OPEN_S.max(CLOSE_S) {
             ctx.request_repaint();
         }
+        let pal = crate::studio_ui::theme::current();
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_black_alpha((DARKEN_ALPHA * dark * 255.0) as u8));
+        painter.rect_filled(rect, 0.0, with_alpha(pal.overlay_scrim, DARKEN_ALPHA * dark));
         let dy = (1.0 - k) * (rect.height() + 36.0);
 
         let page = self.play.as_ref().map(|s| s.game.menu.page).unwrap_or_default();
@@ -383,7 +378,13 @@ impl Editor {
         painter.rect_filled(
             container,
             CornerRadius::same(CONTAINER_RADIUS as u8),
-            Color32::from_black_alpha((CONTAINER_ALPHA * 255.0) as u8),
+            with_alpha(pal.popup_bg, if pal.is_light { 0.95 } else { CONTAINER_ALPHA.max(0.86) }),
+        );
+        painter.rect_stroke(
+            container,
+            CornerRadius::same(CONTAINER_RADIUS as u8),
+            Stroke::new(1.0, pal.border),
+            egui::StrokeKind::Inside,
         );
         // The menu takes the mouse over the whole view (its Modal shield):
         // nothing under it is hovered or clicked.
@@ -511,17 +512,18 @@ impl Editor {
         interactive: bool,
         rects: &mut HashMap<&'static str, Rect>,
     ) -> bool {
+        let pal = crate::studio_ui::theme::current();
         let ctx = ui.ctx().clone();
         let resp = ui.interact(r, ui.id().with(("game_menu", id)), Sense::click());
         rects.insert(id, r);
         let hovered = interactive && resp.hovered();
         if hovered {
-            painter.rect_filled(r, CornerRadius::same(RADIUS as u8), HOVER);
+            painter.rect_filled(r, CornerRadius::same(RADIUS as u8), pal.hover);
         }
         painter.rect_stroke(
             r,
             CornerRadius::same(RADIUS as u8),
-            Stroke::new(1.0, white(SECONDARY_A)),
+            Stroke::new(1.0, pal.border_strong),
             egui::StrokeKind::Inside,
         );
         let mut text_rect = r;
@@ -537,7 +539,7 @@ impl Editor {
                     tex,
                     ir,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    white(SECONDARY_A),
+                    pal.text,
                 );
             }
             text_rect.min.x = ir.max.x;
@@ -548,7 +550,7 @@ impl Editor {
             egui::Align2::CENTER_CENTER,
             label,
             font(&ctx, text_px, Weight::Medium),
-            white(SECONDARY_A),
+            pal.text,
         );
         interactive && resp.clicked()
     }
@@ -562,6 +564,7 @@ impl Editor {
         interactive: bool,
         asked: &mut Asked,
     ) {
+        let pal = crate::studio_ui::theme::current();
         let ctx = ui.ctx().clone();
         let w = bar.width() / TABS.len() as f32;
         let title = font(&ctx, 24.0 * NOMINAL, Weight::Medium);
@@ -572,9 +575,7 @@ impl Editor {
                 asked.page = Some(*p);
             }
             let on = *p == page;
-            // Unselected tabs are at half transparency; the open one has a
-            // 2 px white bar along the bottom (TabSelection).
-            let c = white(if on { 1.0 } else { 0.5 });
+            let c = if on { pal.text } else { pal.text_muted };
             let galley = painter.layout_no_wrap(name.to_string(), title.clone(), c);
             // Icon 36 × 2/3 = 24, 10 px, the title; centred together.
             let icon_s = 24.0;
@@ -598,14 +599,14 @@ impl Editor {
                         Vec2::new(r.width() - 2.0, 2.0),
                     ),
                     0.0,
-                    Color32::WHITE,
+                    pal.accent,
                 );
             }
         }
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(bar.min.x, bar.max.y - 1.0), Vec2::new(bar.width(), 1.0)),
             0.0,
-            white(DIVIDER_A),
+            pal.divider,
         );
     }
 
@@ -663,13 +664,14 @@ impl Editor {
             ("Are you sure you want to leave the experience?", "Leave", "Don't Leave")
         };
         let band = Rect::from_min_size(inner.min + Vec2::new(0.0, 10.0), Vec2::new(inner.width(), 200.0));
+        let pal = crate::studio_ui::theme::current();
         let galley = painter.layout(
             question.to_string(),
             font(&ctx, 28.0, Weight::Bold),
-            Color32::WHITE,
+            pal.text,
             band.width() - 40.0,
         );
-        painter.galley(band.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        painter.galley(band.center() - galley.size() / 2.0, galley, pal.text);
         let y = band.max.y;
         let x = inner.center().x - 210.0;
         let a = Rect::from_min_size(Pos2::new(x, y), Vec2::new(200.0, 50.0));
@@ -713,21 +715,22 @@ impl Editor {
             MenuPage::People => self.menu_people(&ctx, &p, top, view.width()),
             MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked),
             MenuPage::Captures => {
+                let pal = crate::studio_ui::theme::current();
                 let c = Pos2::new(view.center().x, top.y + 120.0);
-                crate::ti::paint(&p, Rect::from_center_size(c, Vec2::splat(48.0)), "photo", white(0.5));
+                crate::ti::paint(&p, Rect::from_center_size(c, Vec2::splat(48.0)), "photo", pal.text_dim);
                 p.text(
                     c + Vec2::new(0.0, 48.0),
                     egui::Align2::CENTER_CENTER,
                     "No captures yet",
                     font(&ctx, 18.0, Weight::Medium),
-                    Color32::WHITE,
+                    pal.text,
                 );
                 p.text(
                     c + Vec2::new(0.0, 76.0),
                     egui::Align2::CENTER_CENTER,
                     "Screenshots you take in this experience show up here.",
                     font(&ctx, 16.0 * NOMINAL, Weight::Regular),
-                    white(0.7),
+                    pal.text_muted,
                 );
                 240.0
             }
@@ -769,7 +772,7 @@ impl Editor {
                 painter.rect_filled(
                     Rect::from_min_size(Pos2::new(view.max.x - 1.0, y), Vec2::new(1.0, h)),
                     0.0,
-                    white(0.5),
+                    crate::studio_ui::theme::current().scrollbar_thumb,
                 );
             }
         }
@@ -802,33 +805,34 @@ impl Editor {
                 )
             })
             .unwrap_or_default();
+        let pal = crate::studio_ui::theme::current();
         let name_f = font(ctx, 18.0, Weight::Medium);
         let user_f = font(ctx, 14.0, Weight::Regular);
         for (n, (display, user)) in players.iter().enumerate() {
             let r = Rect::from_min_size(top + Vec2::new(0.0, 80.0 * n as f32), Vec2::new(w, 62.0));
-            p.rect_filled(r, CornerRadius::same(RADIUS as u8), SLATE);
+            p.rect_filled(r, CornerRadius::same(RADIUS as u8), pal.panel_alt);
             let head = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(36.0));
-            p.circle_filled(head.center(), 18.0, FLINT);
+            p.circle_filled(head.center(), 18.0, pal.pill_bg);
             p.text(
                 head.center(),
                 egui::Align2::CENTER_CENTER,
                 display.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
                 font(ctx, 18.0, Weight::Bold),
-                Color32::WHITE,
+                pal.text,
             );
             p.text(
                 Pos2::new(r.min.x + 60.0, r.center().y - 10.0),
                 egui::Align2::LEFT_CENTER,
                 display,
                 name_f.clone(),
-                Color32::WHITE,
+                pal.text,
             );
             p.text(
                 Pos2::new(r.min.x + 60.0, r.center().y + 12.0),
                 egui::Align2::LEFT_CENTER,
                 format!("@{user}"),
                 user_f.clone(),
-                Color32::from_rgb(162, 162, 162),
+                pal.text_muted,
             );
         }
         if players.is_empty() {
@@ -837,7 +841,7 @@ impl Editor {
                 egui::Align2::CENTER_CENTER,
                 "No one else is here",
                 name_f,
-                white(0.7),
+                pal.text_muted,
             );
             return 80.0;
         }
@@ -879,6 +883,7 @@ impl Editor {
         let w = view.width();
         let row = |n: usize| Rect::from_min_size(top + Vec2::new(0.0, 50.0 * n as f32), Vec2::new(w, 50.0));
         let mut n = 0;
+        let pal = crate::studio_ui::theme::current();
         let label = |p: &egui::Painter, n: usize, text: &str| {
             let r = row(n);
             p.text(
@@ -886,7 +891,7 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 text,
                 label_f.clone(),
-                Color32::WHITE,
+                pal.text,
             );
             r
         };
@@ -904,13 +909,14 @@ impl Editor {
             Pos2::new(slider.max.x + 10.0, r.center().y - 0.4 * 50.0),
             Vec2::new(60.0, 0.8 * 50.0),
         );
-        p.rect_filled(tb, CornerRadius::same(RADIUS as u8), Color32::from_gray(51));
+        p.rect_filled(tb, CornerRadius::same(RADIUS as u8), pal.input_bg);
+        p.rect_stroke(tb, CornerRadius::same(RADIUS as u8), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         p.text(
             tb.center(),
             egui::Align2::CENTER_CENTER,
             format!("{:.2}", sens),
             font(&ctx, 18.0 * NOMINAL, Weight::Regular),
-            Color32::WHITE,
+            pal.text,
         );
         n += 1;
         // Volume: MasterVolume × 10 on 10 steps.
@@ -947,6 +953,7 @@ impl Editor {
         interactive: bool,
     ) -> Option<u32> {
         const STEPS: u32 = 10;
+        let pal = crate::studio_ui::theme::current();
         let ctx = ui.ctx().clone();
         let arrow_w = 32.0; // Theme.SelectorArrowButtonWidth
         let less = Rect::from_min_size(Pos2::new(r.min.x, r.min.y), Vec2::new(arrow_w, r.height()));
@@ -955,7 +962,7 @@ impl Editor {
         let mut out = None;
         for (ar, img, dir) in [(less, LESS, -1i32), (more, MORE, 1)] {
             let resp = ui.interact(ar, ui.id().with(("game_menu_slider", id, dir)), Sense::click());
-            let c = if interactive && resp.hovered() { Color32::WHITE } else { ARROW };
+            let c = if interactive && resp.hovered() { pal.text } else { pal.text_muted };
             if let Some((tex, _)) = self.gui.texture(&ctx, &mut self.assets, None, img) {
                 p.image(
                     tex,
@@ -982,7 +989,7 @@ impl Editor {
                 Pos2::new(steps.min.x + (i - 1) as f32 * sw + 2.0, steps.center().y - 12.0),
                 Vec2::new(sw - 4.0, 24.0),
             );
-            let c = if i <= shown { SELECTED } else { FLINT };
+            let c = if i <= shown { pal.slider_fill } else { pal.slider_track };
             let cr = match i {
                 1 => CornerRadius { nw: RADIUS as u8, sw: RADIUS as u8, ne: 0, se: 0 },
                 STEPS => CornerRadius { nw: 0, sw: 0, ne: RADIUS as u8, se: RADIUS as u8 },
@@ -1007,6 +1014,7 @@ impl Editor {
         index: usize,
         interactive: bool,
     ) -> Option<usize> {
+        let pal = crate::studio_ui::theme::current();
         let ctx = ui.ctx().clone();
         let r = Rect::from_min_max(Pos2::new(row.max.x - 0.6 * w, row.min.y), row.max);
         let n = values.len();
@@ -1015,7 +1023,7 @@ impl Editor {
         for (dx, img, dir) in [(0.0, LEFT, n - 1), (r.width() - 32.0, RIGHT, 1)] {
             let ar = Rect::from_min_size(Pos2::new(r.min.x + dx, r.min.y), Vec2::new(32.0, r.height()));
             let resp = ui.interact(ar, ui.id().with(("game_menu_sel_arrow", id, dir)), Sense::click());
-            let c = if interactive && resp.hovered() { Color32::WHITE } else { ARROW };
+            let c = if interactive && resp.hovered() { pal.text } else { pal.text_muted };
             if let Some((tex, _)) = self.gui.texture(&ctx, &mut self.assets, None, img) {
                 p.image(
                     tex,
@@ -1036,7 +1044,7 @@ impl Editor {
             egui::Align2::CENTER_CENTER,
             values[out.unwrap_or(index).min(n - 1)],
             font(&ctx, 22.0 * NOMINAL, Weight::Regular),
-            Color32::WHITE,
+            pal.text,
         );
         out
     }
@@ -1052,6 +1060,7 @@ impl Editor {
         interactive: bool,
         rects: &mut HashMap<&'static str, Rect>,
     ) -> f32 {
+        let pal = crate::studio_ui::theme::current();
         let ctx = ui.ctx().clone();
         let w = view.width();
         let label_f = font(&ctx, 16.0 * NOMINAL, Weight::Medium);
@@ -1068,18 +1077,18 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 *name,
                 label_f.clone(),
-                Color32::WHITE,
+                pal.text,
             );
-            // DropDownFrame: ControlInputBackground (Slate), Divider stroke.
+            // DropDownFrame: themed input background & border stroke.
             let d = Rect::from_min_size(
                 Pos2::new(r.max.x - 0.6 * w, r.center().y - 20.0),
                 Vec2::new(0.6 * w, 40.0),
             );
-            p.rect_filled(d, CornerRadius::same(RADIUS as u8), SLATE);
+            p.rect_filled(d, CornerRadius::same(RADIUS as u8), pal.input_bg);
             p.rect_stroke(
                 d,
                 CornerRadius::same(RADIUS as u8),
-                Stroke::new(1.0, white(DIVIDER_A)),
+                Stroke::new(1.0, pal.border),
                 egui::StrokeKind::Inside,
             );
             let dim = n == 1;
@@ -1088,14 +1097,14 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 *value,
                 font(&ctx, 22.0 * NOMINAL, Weight::Regular),
-                white(if dim { 0.5 } else { 1.0 }),
+                if dim { pal.text_dim } else { pal.text },
             );
             if n < 3 {
                 crate::ti::paint(
                     p,
                     Rect::from_center_size(Pos2::new(d.max.x - 20.0, d.center().y), Vec2::splat(18.0)),
                     "chevron-down",
-                    white(0.7),
+                    pal.text_muted,
                 );
             }
         }
@@ -1164,30 +1173,31 @@ impl Editor {
             let col = n % 3;
             let y = if n < 3 { 0.0 } else { col_y[col] + 50.0 };
             let x = top.x + col as f32 * (col_w + gap);
+            let pal = crate::studio_ui::theme::current();
             p.text(
                 Pos2::new(x + 10.0, top.y + y + 15.0),
                 egui::Align2::LEFT_CENTER,
                 *title,
                 title_f.clone(),
-                Color32::WHITE,
+                pal.text,
             );
             let mut ry = top.y + y + 30.0;
             for (action, keys) in rows.iter() {
                 let r = Rect::from_min_size(Pos2::new(x, ry), Vec2::new(col_w, 42.0));
-                p.rect_filled(r, CornerRadius::same(3), FLINT);
+                p.rect_filled(r, CornerRadius::same(3), pal.panel_alt);
                 p.text(
                     Pos2::new(r.min.x + 10.0, r.center().y),
                     egui::Align2::LEFT_CENTER,
                     *action,
                     title_f.clone(),
-                    Color32::WHITE,
+                    pal.text,
                 );
                 p.text(
                     Pos2::new(r.min.x + col_w * 0.5 - 4.0, r.center().y),
                     egui::Align2::LEFT_CENTER,
                     *keys,
                     text_f.clone(),
-                    Color32::WHITE,
+                    pal.text_muted,
                 );
                 ry += 44.0;
             }

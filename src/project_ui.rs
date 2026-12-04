@@ -7,9 +7,9 @@ use crate::app::Editor;
 use crate::project::FileKind;
 use crate::project_config::{kind_label, LineEndings, LuaExt, ProjectConfig, SyncRule, KINDS};
 use crate::project_export::{ExportOptions, CONTAINERS};
+use crate::studio_ui::theme;
 
 const FOOTER_HEIGHT: f32 = 44.0;
-const PRIMARY_BLUE: egui::Color32 = egui::Color32::from_rgb(0, 110, 230);
 
 /// Save as Project Folder: where, and what goes to files.
 pub struct ExportDialog {
@@ -36,23 +36,43 @@ fn safe_name(s: &str) -> String {
     if s.is_empty() { "game".into() } else { s }
 }
 
-fn modal_window<'a>(title: &'a str, screen: egui::Rect) -> egui::Window<'a> {
+fn modal_window<'a>(_ctx: &egui::Context, title: &'a str, screen: egui::Rect) -> egui::Window<'a> {
+    let pal = theme::current();
+    let frame = egui::Frame::new()
+        .fill(pal.popup_bg)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(12))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
+        });
     egui::Window::new(title)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)
+        .frame(frame)
         .constrain_to(screen.shrink(8.0))
 }
 
 fn primary_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label).strong().color(egui::Color32::WHITE))
-        .fill(PRIMARY_BLUE)
+    let pal = theme::current();
+    egui::Button::new(egui::RichText::new(label).strong().color(pal.text_on_accent))
+        .fill(pal.accent)
+        .corner_radius(egui::CornerRadius::same(8))
         .min_size(egui::vec2(84.0, 28.0))
 }
 
 fn secondary_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(label).min_size(egui::vec2(72.0, 28.0))
+    let pal = theme::current();
+    egui::Button::new(egui::RichText::new(label).color(pal.text))
+        .fill(pal.pill_bg)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .min_size(egui::vec2(72.0, 28.0))
 }
 
 impl Editor {
@@ -128,7 +148,7 @@ impl Editor {
                 })
             })
             .collect();
-        modal_window("Save as Project Folder", screen)
+        modal_window(ctx, "Save as Project Folder", screen)
             .fixed_size([win_w, win_h])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -196,7 +216,7 @@ impl Editor {
                         }
                         if let Some(e) = &d.error {
                             ui.add_space(4.0);
-                            ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+                            ui.colored_label(theme::current().danger, e);
                         }
                     });
                 ui.separator();
@@ -265,7 +285,7 @@ impl Editor {
             let mut cancel = false;
             let mut do_export = false;
             let mut do_open_folder = false;
-            modal_window("Project Settings", screen)
+            modal_window(ctx, "Project Settings", screen)
                 .min_width(win_w)
                 .max_width(win_w)
                 .max_height(max_h)
@@ -320,7 +340,7 @@ impl Editor {
         let mut cancel = false;
         let mut save = false;
         let mut write_map = false;
-        modal_window("Project Settings", screen)
+        modal_window(ctx, "Project Settings", screen)
             .fixed_size([win_w, win_h])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -447,7 +467,7 @@ impl Editor {
                         ui.label("Saved to rustudio.toml, and the shared keys (syncRules, ignore globs, emitLegacyScripts) into the project file so Rojo / Argon use them too.");
                         if let Some(e) = &d.error {
                             ui.add_space(4.0);
-                            ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+                            ui.colored_label(theme::current().danger, e);
                         }
                     });
                 ui.separator();

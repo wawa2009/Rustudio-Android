@@ -305,7 +305,9 @@ impl TextFitCache {
     ) -> Option<f32> {
         let _p = rustudio_core::bench::scope("gui_text_fit");
         let style = build(1.0, !simple);
-        let key = text_job_hash(&style, (bounds.x.to_bits(), bounds.y.to_bits(), max.to_bits()));
+        let qx = (bounds.x * 2.0).round() as i32;
+        let qy = (bounds.y * 2.0).round() as i32;
+        let key = text_job_hash(&style, (qx, qy, max.to_bits()));
         let (mut lo, mut hi, mut step) = match self.sizes.get(key).filter(|(job, _)| *job == style) {
             Some((_, FitSearch::Ready(size))) => return Some(*size),
             Some((_, FitSearch::Pending { lo, hi, step })) => (*lo, *hi, *step),

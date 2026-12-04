@@ -604,6 +604,7 @@ impl Game {
         removed.extend(self.vf_scene.peek_removed());
         let (live_redo, patched) = self.sync_live_meshes(&removed);
         if patched {
+            self.lighting.viewport_cache_key = None;
             if let Some(r) = self.renderer.as_mut() {
                 r.touch_layers();
             }
@@ -714,6 +715,8 @@ impl Game {
                         d.color = [0, 1, 2].map(|c| sp.draw.color[c] * mul[c]);
                         if !alpha_forced {
                             d.alpha = sp.draw.alpha;
+                        } else if d.placeholder {
+                            d.alpha = sp.draw.alpha.min(0.55);
                         }
                         d.reflectance = sp.draw.reflectance;
                         d.cast_shadow = sp.draw.cast_shadow;
@@ -886,10 +889,20 @@ impl Game {
                                 if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                     if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
-                                        let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
-                                        let have = rustudio_render::skin::slot_of(sp.r, p.len());
-                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
-                                        rustudio_render::skin::set_slot(sp.r, idx, p.len());
+                                        let corners = base.positions.len();
+                                        let have = rustudio_render::skin::slot_of(sp.r, corners);
+                                        let idx = match have {
+                                            Some(i) if rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin) => i,
+                                            _ => {
+                                                if have.is_none() {
+                                                    rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
+                                                }
+                                                let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+                                                let i = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
+                                                rustudio_render::skin::set_slot(sp.r, i, p.len());
+                                                i
+                                            }
+                                        };
                                         d.custom_mesh = Some(idx);
                                     }
                                 } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
@@ -917,13 +930,13 @@ impl Game {
                         }
                     }
                 } else {
-                    // No mesh yet (downloading) or none to have (Roblox refused
-                    // the download, or it doesn't parse): MeshParts have no box
-                    // fallback in Studio, so hide them until their mesh is in.
-                    // Regular Parts (e.g. R6 CharacterMesh limbs or SpecialMesh
-                    // Parts) fall back visibly to their primitive shape while
-                    // pending or if the cloud mesh is unavailable.
-                    if matches!(meshes.state(&asset.id), Some(Err(_))) {
+                    // Keep pending MeshParts hidden while actively downloading;
+                    // if the asset permanently failed (offline, 403/private, or
+                    // parse error), show a translucent placeholder box so
+                    // imported models never vanish invisibly. Regular Parts
+                    // fall back to their primitive shape.
+                    let failed = matches!(meshes.state(&asset.id), Some(Err(_)));
+                    if failed {
                         waiting = false;
                     }
                     let is_mesh_part = self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
@@ -938,6 +951,10 @@ impl Game {
                     if !is_mesh_part && has_primitive {
                         d.placeholder = false;
                         d.alpha = sp.draw.alpha;
+                    } else if failed {
+                        d.placeholder = true;
+                        d.alpha = sp.draw.alpha.min(0.55);
+                        alpha_forced = true;
                     } else {
                         d.alpha = 0.0;
                         d.placeholder = false;
@@ -2186,13 +2203,20 @@ impl Game {
         };
         let device = rs.device.clone();
         let density = density * radius_scale;
+        let mut grass_changed = false;
         if !on || density != self.terrain_grass_density || length.to_bits() != self.terrain_grass_length.to_bits() {
+            if !self.terrain_grass_built.is_empty() {
+                grass_changed = true;
+            }
             for k in self.terrain_grass_built.drain() {
                 renderer.set_terrain_grass(&device, k, &[]);
             }
             self.terrain_grass_density = density;
             self.terrain_grass_length = length;
             if !on {
+                if grass_changed {
+                    self.lighting.viewport_cache_key = None;
+                }
                 return;
             }
         }
@@ -2208,6 +2232,9 @@ impl Game {
             .filter(|k| !near(k, mech::GRASS_EVICTION_RADIUS * radius_scale))
             .copied()
             .collect();
+        if !far.is_empty() {
+            grass_changed = true;
+        }
         for k in far {
             self.terrain_grass_built.remove(&k);
             renderer.set_terrain_grass(&device, k, &[]);
@@ -2221,10 +2248,16 @@ impl Game {
         // Complete the visible working set before drawing this camera. Building
         // one chunk per frame leaves holes after a teleport or a length edit.
         pending.sort_unstable();
+        if !pending.is_empty() {
+            grass_changed = true;
+        }
         for k in pending {
             let blades = rustudio_core::terrain::grass_geometry_density(voxels, k, length, density);
             renderer.set_terrain_grass_geometry(&device, k, blades);
             self.terrain_grass_built.insert(k);
+        }
+        if grass_changed {
+            self.lighting.viewport_cache_key = None;
         }
     }
 
@@ -2318,6 +2351,7 @@ impl Game {
             eprintln!("GRASS_PALETTE| modern={use2022} rows={:?}", &params[24..28]);
         }
         renderer.set_terrain_params(&queue, &params);
+        self.lighting.viewport_cache_key = None;
         self.terrain_params_dirty = waiting;
         self.terrain_params_gen = generation;
     }
@@ -2330,6 +2364,7 @@ impl Game {
             self.sync_draws();
         }
         if std::mem::take(&mut self.scene.terrain_dirty) {
+            self.lighting.viewport_cache_key = None;
             self.sync_terrain();
         }
         self.sync_terrain_params();
@@ -2341,28 +2376,250 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        if self.is_playing() {
-            if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                return match level {
-                    0 => Some(self.automatic_quality.profile()),
-                    1..=9 => Some(rustudio_render::quality::Profile::at(level * 2)),
-                    _ => Some(rustudio_render::quality::Profile::at(21)),
-                };
+        resolve_quality_profile(
+            self.is_playing(),
+            rustudio_engine::gui::share().saved_quality,
+            rustudio_core::rustudio_settings::edit_quality_level(),
+            rustudio_core::rustudio_settings::quality_preset(),
+            self.automatic_quality.profile(),
+        )
+    }
+
+    /// Emits 3D wireframe range/direction guides for selected local lights
+    /// (`PointLight`, `SpotLight`, `SurfaceLight`) or selected `Part`/`Attachment`
+    /// hosts that directly parent them.
+    fn push_selected_light_guides(&self, lines: &mut Vec<LineVertex>) {
+        if self.doc.selection.is_empty() {
+            return;
+        }
+        let mut light_refs: Vec<Ref> = Vec::new();
+        let mut add_light = |r: Ref| {
+            if !light_refs.contains(&r) {
+                light_refs.push(r);
+            }
+        };
+        for &r in &self.doc.selection {
+            let Some(class) = self.doc.class_of(r) else {
+                continue;
+            };
+            if matches!(class.as_str(), "PointLight" | "SpotLight" | "SurfaceLight") {
+                add_light(r);
+            } else if rustudio_core::doc::is_a(&class, "BasePart")
+                || rustudio_core::doc::is_a(&class, "Attachment")
+            {
+                if let Some(inst) = self.doc.dom.get_by_ref(r) {
+                    for &c in inst.children() {
+                        if self.doc.class_of(c).is_some_and(|cc| {
+                            matches!(cc.as_str(), "PointLight" | "SpotLight" | "SurfaceLight")
+                        }) {
+                            add_light(c);
+                        }
+                    }
+                }
             }
         }
-        if let Some(level) = rustudio_core::rustudio_settings::edit_quality_level() {
-            return match level {
-                0 => Some(self.automatic_quality.profile()),
-                1..=20 => Some(rustudio_render::quality::Profile::at(level)),
-                _ => None,
-            };
+        if light_refs.is_empty() {
+            return;
         }
-        match rustudio_core::rustudio_settings::quality_preset() {
-            "automatic" => Some(self.automatic_quality.profile()),
-            "low" => Some(rustudio_render::quality::Profile::at(3)),
-            "medium" => Some(rustudio_render::quality::Profile::at(10)),
-            "high" => Some(rustudio_render::quality::Profile::at(21)),
+
+        let push_seg = |out: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 4]| {
+            out.push(LineVertex { pos: a.to_array(), color });
+            out.push(LineVertex { pos: b.to_array(), color });
+        };
+        let push_circle = |out: &mut Vec<LineVertex>,
+                           center: Vec3,
+                           axis_u: Vec3,
+                           axis_v: Vec3,
+                           radius: f32,
+                           segments: usize,
+                           color: [f32; 4]| {
+            let step = std::f32::consts::TAU / segments as f32;
+            for i in 0..segments {
+                let a0 = i as f32 * step;
+                let a1 = (i + 1) as f32 * step;
+                let p0 = center + (axis_u * a0.cos() + axis_v * a0.sin()) * radius;
+                let p1 = center + (axis_u * a1.cos() + axis_v * a1.sin()) * radius;
+                push_seg(out, p0, p1, color);
+            }
+        };
+        let face_dir = |fid: u32| match fid {
+            0 => Vec3::X,
+            1 => Vec3::Y,
+            2 => Vec3::Z,
+            3 => -Vec3::X,
+            4 => -Vec3::Y,
+            _ => -Vec3::Z,
+        };
+        let face_axes = |fid: u32| match fid {
+            0 | 3 => (Vec3::Y, Vec3::Z),
+            1 | 4 => (Vec3::X, Vec3::Z),
+            _ => (Vec3::X, Vec3::Y),
+        };
+        let f32_prop = |r: Ref, name: &str| match self.doc.prop(r, name) {
+            Some(Variant::Float32(v)) => Some(v),
+            Some(Variant::Float64(v)) => Some(v as f32),
+            Some(Variant::Int32(v)) => Some(v as f32),
+            Some(Variant::Int64(v)) => Some(v as f32),
             _ => None,
+        };
+        let enum_prop = |r: Ref, name: &str| match self.doc.prop(r, name) {
+            Some(Variant::Enum(e)) => Some(e.to_u32()),
+            Some(Variant::Int32(n)) if n >= 0 => Some(n as u32),
+            _ => None,
+        };
+
+        for light_ref in light_refs {
+            let Some(class) = self.doc.class_of(light_ref) else {
+                continue;
+            };
+            let Some(host) = self.doc.dom.get_by_ref(light_ref).map(|i| i.parent()) else {
+                continue;
+            };
+            let Some(hclass) = self.doc.class_of(host) else {
+                continue;
+            };
+            let (pos, rot, size) = if rustudio_core::doc::is_a(&hclass, "BasePart") {
+                let Some(xf) = self.scene.get(host).map(|sp| sp.xf) else {
+                    continue;
+                };
+                let sz = match self.doc.prop(host, "Size") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::ONE,
+                };
+                (xf.pos, xf.rot, sz)
+            } else if rustudio_core::doc::is_a(&hclass, "Attachment") {
+                let in_ws = self.doc.workspace().is_some_and(|ws| {
+                    let mut cur = host;
+                    let mut ok = false;
+                    for _ in 0..64 {
+                        let Some(inst) = self.doc.dom.get_by_ref(cur) else { break };
+                        let p = inst.parent();
+                        if p == ws { ok = true; break; }
+                        if p == self.doc.dom.root_ref() || p == cur { break; }
+                        cur = p;
+                    }
+                    ok
+                });
+                if !in_ws {
+                    continue;
+                }
+                let Some(xf) = rustudio_core::attachment::world(&self.doc, host, true) else {
+                    continue;
+                };
+                (xf.pos, xf.rot, Vec3::ZERO)
+            } else {
+                continue;
+            };
+
+            if !pos.is_finite() || !rot.is_finite() || !size.is_finite() {
+                continue;
+            }
+            let size = size.abs();
+            let default_range = if matches!(class.as_str(), "SpotLight" | "SurfaceLight") {
+                16.0
+            } else {
+                8.0
+            };
+            let range = f32_prop(light_ref, "Range")
+                .filter(|v| v.is_finite())
+                .unwrap_or(default_range)
+                .clamp(0.0, mech::LIGHT_MAX_RANGE);
+            if !range.is_finite() || range <= 0.0 {
+                continue;
+            }
+            let enabled = !matches!(self.doc.prop(light_ref, "Enabled"), Some(Variant::Bool(false)));
+            let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+            let rgb = match self.doc.prop(light_ref, "Color") {
+                Some(Variant::Color3(c)) => [clamp01(c.r), clamp01(c.g), clamp01(c.b)],
+                Some(Variant::Color3uint8(c)) => [
+                    c.r as f32 / 255.0,
+                    c.g as f32 / 255.0,
+                    c.b as f32 / 255.0,
+                ],
+                _ => [1.0, 1.0, 1.0],
+            };
+            // Alpha >= 2.0 disables distance fade in fs_line while keeping depth testing.
+            let color = if enabled {
+                [rgb[0], rgb[1], rgb[2], 2.85]
+            } else {
+                [rgb[0] * 0.45, rgb[1] * 0.45, rgb[2] * 0.45, 2.35]
+            };
+
+            const CIRCLE_SEGMENTS: usize = 24;
+            match class.as_str() {
+                "PointLight" => {
+                    let ax = rot * Vec3::X;
+                    let ay = rot * Vec3::Y;
+                    let az = rot * Vec3::Z;
+                    push_circle(lines, pos, ax, ay, range, CIRCLE_SEGMENTS, color);
+                    push_circle(lines, pos, ax, az, range, CIRCLE_SEGMENTS, color);
+                    push_circle(lines, pos, ay, az, range, CIRCLE_SEGMENTS, color);
+                }
+                "SpotLight" => {
+                    let fid = enum_prop(light_ref, "Face").unwrap_or(5);
+                    let dir = (rot * face_dir(fid)).normalize_or_zero();
+                    let (u_local, v_local) = face_axes(fid);
+                    let u = rot * u_local;
+                    let v = rot * v_local;
+                    let angle = f32_prop(light_ref, "Angle")
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half = (angle * 0.5).to_radians();
+                    let dist = range * half.cos();
+                    let radius = range * half.sin();
+                    let base_center = pos + dir * dist;
+                    push_circle(lines, base_center, u, v, radius, CIRCLE_SEGMENTS, color);
+                    push_seg(lines, pos, base_center + u * radius, color);
+                    push_seg(lines, pos, base_center - u * radius, color);
+                    push_seg(lines, pos, base_center + v * radius, color);
+                    push_seg(lines, pos, base_center - v * radius, color);
+                }
+                "SurfaceLight" => {
+                    let fid = enum_prop(light_ref, "Face").unwrap_or(5);
+                    let n_local = face_dir(fid);
+                    let dir = (rot * n_local).normalize_or_zero();
+                    let (u_local, v_local) = face_axes(fid);
+                    let u = rot * u_local;
+                    let v = rot * v_local;
+                    let half_size = size * 0.5;
+                    let face_center = pos + rot * (n_local * (half_size * n_local.abs()).length());
+                    let hu = size.dot(u_local) * 0.5;
+                    let hv = size.dot(v_local) * 0.5;
+                    let c0 = face_center - u * hu - v * hv;
+                    let c1 = face_center + u * hu - v * hv;
+                    let c2 = face_center + u * hu + v * hv;
+                    let c3 = face_center - u * hu + v * hv;
+                    push_seg(lines, c0, c1, color);
+                    push_seg(lines, c1, c2, color);
+                    push_seg(lines, c2, c3, color);
+                    push_seg(lines, c3, c0, color);
+
+                    let angle = f32_prop(light_ref, "Angle")
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half = (angle * 0.5).to_radians();
+                    let dist = range * half.cos();
+                    let spread = range * half.sin();
+                    let far_center = face_center + dir * dist;
+                    let hu_far = hu + spread;
+                    let hv_far = hv + spread;
+                    let f0 = far_center - u * hu_far - v * hv_far;
+                    let f1 = far_center + u * hu_far - v * hv_far;
+                    let f2 = far_center + u * hu_far + v * hv_far;
+                    let f3 = far_center - u * hu_far + v * hv_far;
+                    push_seg(lines, f0, f1, color);
+                    push_seg(lines, f1, f2, color);
+                    push_seg(lines, f2, f3, color);
+                    push_seg(lines, f3, f0, color);
+                    push_seg(lines, c0, f0, color);
+                    push_seg(lines, c1, f1, color);
+                    push_seg(lines, c2, f2, color);
+                    push_seg(lines, c3, f3, color);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2377,22 +2634,16 @@ impl Game {
     ) {
         let playing = self.is_playing();
         let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
-        if let Some(now) = quality_start {
-            let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
-            if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
-                if playing == was_playing {
-                    let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
-                    self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
-                }
-            }
-        } else {
+        if quality_start.is_none() {
             self.quality_frame_at = None;
         }
         let quality = self.quality_profile();
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
+        if !playing {
+            self.push_selected_light_guides(&mut lines);
+        }
         let ppp = ctx.pixels_per_point();
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
@@ -2439,8 +2690,10 @@ impl Game {
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
         // technologies' 128 px indoor reflection cube.
-        // Skip on PowerVR to avoid per-frame CPU raycasts + cubemap convolution passes.
-        let probe = (!is_powervr && quality.is_none_or(|p| p.detail() >= 2.0) && globals.env_spec[2] > 0.5 && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none()).then(|| {
+        // Skip on PowerVR or whenever shading detail < High (even on Custom quality)
+        // to avoid per-frame CPU raycasts + cubemap convolution passes.
+        let detail_level = globals.perf[0];
+        let probe = (!is_powervr && detail_level >= 2.0 && globals.env_spec[2] > 0.5 && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none()).then(|| {
             let _p = rustudio_core::bench::scope("env_probe");
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
             let now = rustudio_core::sim_clock::since(started).as_secs_f64();
@@ -2452,48 +2705,163 @@ impl Game {
         let vp_render = rustudio_core::bench::scope("vp_render");
         let no_world_gui_or_fx = self.gui.world_batches.is_empty()
             && self.effects.drawn().is_none_or(|f| f.draws.is_empty());
-        let cached_drag_tex = if sep_dragged && !self.is_playing() {
+        let cull_view_proj = self.cam.view_proj(rrect);
+        let sky_on = self.cam.ortho.is_none();
+        let clouds = quality.is_none_or(|p| p.clouds())
+            .then(|| rustudio_render::clouds::look(&self.doc)).flatten();
+        let cached_drag_tex = if sep_dragged && !playing {
             self.renderer.as_ref().and_then(|r| r.texture_id)
         } else {
             None
         };
+        let can_idle_cache = !playing
+            && !sep_dragged
+            && self.look_grab.is_none()
+            && no_world_gui_or_fx
+            && self.effects.is_empty()
+            && self.extra_adorn.is_empty()
+            && self.extra_highlights.is_empty()
+            && self.highlight_index.as_ref().is_some_and(|idx| idx.list().is_empty())
+            && !self.terrain_present[rustudio_core::terrain::WATER as usize]
+            && clouds.is_none()
+            && self.terrain_grass_built.is_empty()
+            && !self.terrain_params_dirty
+            && self.terrain_brushed.is_none()
+            && !self.lighting.sky_pending()
+            && !self.lighting.lightgrid_pending()
+            && self.lighting.lightocc_job.is_none()
+            && !self.lighting.lightocc_dirty
+            && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap && (p.blend <= 0.0 || p.blend >= 1.0))
+            && self.renderer.as_ref().is_some_and(|r| !r.pipelines_compiling() && !r.has_stale_shadows());
+        let idle_key = can_idle_cache.then(|| {
+            let r = self.renderer.as_ref().unwrap();
+            let aa_choice = rustudio_core::rustudio_settings::anti_aliasing_choice();
+            let samples_key = match aa_choice {
+                "off" => 1,
+                "2x" => 2,
+                "4x" => 4,
+                _ => quality.map_or_else(
+                    || if detail_level < 0.5 || cfg!(target_os = "android") { 1 } else { 4 },
+                    |p| p.samples(),
+                ),
+            };
+            let ssao_on = quality.map_or_else(
+                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
+                |p| p.ssao(),
+            );
+            let active_theme = rustudio_core::rustudio_settings::active_theme();
+            ViewportDirtyKey::build(
+                self.doc.id,
+                self.doc.revision,
+                &self.doc.selection,
+                &active_theme,
+                size,
+                samples_key,
+                quality.map_or(0, |p| p.level()),
+                ssao_on,
+                sky_on,
+                shadows,
+                r.static_gen(),
+                r.items_generation(),
+                self.asset_gen,
+                self.material_gen,
+                self.wrap_gen,
+                self.terrain_tris,
+                self.terrain_params_gen,
+                r.sky_size,
+                &self.lighting.sky_key,
+                self.lighting.lightgrid_shown,
+                self.lighting.lightocc_shown,
+                cull_view_proj,
+                self.cam.pos,
+                self.cam.fov_deg,
+                &globals,
+                &postfx,
+                &lights,
+                &sun_cascades,
+                probe.as_ref(),
+                &lines,
+                overlay,
+            )
+        });
+        let cached_idle_tex = if let Some(key) = idle_key {
+            if self.lighting.viewport_cache_key == Some(key) {
+                self.renderer.as_ref().and_then(|r| r.texture_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut rendered_fresh = false;
         let tex = if let Some(cached) = cached_drag_tex {
+            self.lighting.viewport_cache_key = None;
+            self.quality_frame_at = None;
+            Some(cached)
+        } else if let Some(cached) = cached_idle_tex {
+            self.quality_frame_at = None;
             Some(cached)
         } else {
-            match (self.renderer.as_mut(), self.render_state.as_ref()) {
-            (Some(r), Some(rs)) => {
-                r.defer_postfx = !no_world_gui_or_fx;
-                r.render(
-                rs,
-                size,
-                &Frame {
-                    globals,
-                    postfx,
-                    quality,
-                    cull_view_proj: self.cam.view_proj(rrect),
-                    fov_y: self.cam.fov_deg.to_radians(),
-                    lights: &lights,
-                    shadows,
-                    sun_cascades,
-                    overlay,
-                    lines: &lines,
-                    sky: self.cam.ortho.is_none(),
-                    water: rustudio_render::water::WaterLook {
-                        time: std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
-                        ..self.water_waves
-                    },
-                    clouds: quality.is_none_or(|p| p.clouds())
-                        .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
-                    probe,
-                },
-            )
-            },
-            _ => None,
-        }
+            if let Some(now) = quality_start {
+                let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
+                if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
+                    if playing == was_playing {
+                        let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
+                        let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                        self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
+                    }
+                }
+            }
+            rendered_fresh = true;
+            let auto_quality_active = if self.is_playing() {
+                matches!(rustudio_engine::gui::share().saved_quality, None | Some(0))
+            } else {
+                let edit = rustudio_core::rustudio_settings::edit_quality_level();
+                edit == Some(0)
+                    || (edit.is_none()
+                        && rustudio_core::rustudio_settings::quality_preset() == "automatic")
+            };
+            let rendered = match (self.renderer.as_mut(), self.render_state.as_ref()) {
+                (Some(r), Some(rs)) => {
+                    r.defer_postfx = !no_world_gui_or_fx;
+                    r.keep_depth = !self.extra_adorn.is_empty()
+                        || !self.extra_highlights.is_empty()
+                        || self.highlight_index.as_ref().is_some_and(|idx| !idx.list().is_empty());
+                    r.automatic_quality_active = auto_quality_active;
+                    r.render(
+                        rs,
+                        size,
+                        &Frame {
+                            globals,
+                            postfx,
+                            quality,
+                            cull_view_proj,
+                            fov_y: self.cam.fov_deg.to_radians(),
+                            lights: &lights,
+                            shadows,
+                            sun_cascades,
+                            overlay,
+                            lines: &lines,
+                            sky: sky_on,
+                            water: rustudio_render::water::WaterLook {
+                                time: std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
+                                ..self.water_waves
+                            },
+                            clouds,
+                            probe,
+                        },
+                    )
+                }
+                _ => None,
+            };
+            self.lighting.viewport_cache_key = if rendered.is_some() { idle_key } else { None };
+            rendered
         };
         drop(vp_render);
-        if let Some(start) = quality_start {
-            self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
+        if rendered_fresh {
+            if let Some(start) = quality_start {
+                self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
+            }
         }
         // The 3D view behind the GUI (UIBlur samples it).
         rustudio_engine::gui::share().scene = tex.map(|id| (id, rect));
@@ -2769,6 +3137,13 @@ impl Game {
             let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
             hl.extend(self.extra_highlights.iter().take(room).cloned());
         }
+        if !self.gui.world_batches.is_empty()
+            || self.effects.drawn().is_some_and(|f| !f.draws.is_empty())
+            || !self.extra_adorn.is_empty()
+            || !hl.is_empty()
+        {
+            self.lighting.viewport_cache_key = None;
+        }
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             let _g = rustudio_core::bench::scope("gui_world_pass");
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
@@ -2836,6 +3211,330 @@ impl LightingState {
 
 }
 
+/// Resolves the active render quality profile from Playtest override,
+/// Edit-mode level override (`0` = Automatic, `1..=21` = Level 1..21), or preset.
+fn resolve_quality_profile(
+    playing: bool,
+    saved_quality: Option<u8>,
+    edit_level: Option<u8>,
+    preset: &str,
+    auto: rustudio_render::quality::Profile,
+) -> Option<rustudio_render::quality::Profile> {
+    if playing {
+        if let Some(level) = saved_quality {
+            return match level {
+                0 => Some(auto),
+                1..=9 => Some(rustudio_render::quality::Profile::at(level * 2)),
+                _ => Some(rustudio_render::quality::Profile::at(21)),
+            };
+        }
+    }
+    if let Some(level) = edit_level {
+        return match level {
+            0 => Some(auto),
+            1..=21 => Some(rustudio_render::quality::Profile::at(level)),
+            _ => None,
+        };
+    }
+    match preset {
+        "automatic" => Some(auto),
+        "low" => Some(rustudio_render::quality::Profile::at(3)),
+        "medium" => Some(rustudio_render::quality::Profile::at(10)),
+        "high" => Some(rustudio_render::quality::Profile::at(21)),
+        _ => None,
+    }
+}
+
+/// Snapshot of all static/edit-mode 3D viewport inputs used to skip redundant
+/// full-pipeline redraws on idle egui frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewportDirtyKey {
+    doc_id: u64,
+    doc_revision: u64,
+    selection_hash: u64,
+    theme_hash: u64,
+    size: [u32; 2],
+    samples: u32,
+    quality_level: u8,
+    ssao_on: bool,
+    sky: bool,
+    shadows: bool,
+    static_gen: u64,
+    items_gen: u64,
+    asset_gen: u64,
+    material_gen: u64,
+    wrap_gen: u64,
+    terrain_tris: usize,
+    terrain_params_gen: u64,
+    sky_size: u32,
+    sky_key_hash: u64,
+    lightgrid_shown: Option<[i32; 3]>,
+    lightocc_shown: Option<([i32; 3], u32)>,
+    cam_hash: u64,
+    globals_hash: u64,
+    postfx_hash: u64,
+    lights_hash: u64,
+    cascades_hash: u64,
+    probe_hash: u64,
+    lines_len: usize,
+    lines_hash: u64,
+    overlay_len: usize,
+    overlay_hash: u64,
+}
+
+impl ViewportDirtyKey {
+    #[inline]
+    fn hash_f32s(h: &mut std::collections::hash_map::DefaultHasher, slice: &[f32]) {
+        use std::hash::Hash;
+        for &v in slice {
+            v.to_bits().hash(h);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        doc_id: u64,
+        doc_revision: u64,
+        selection: &[Ref],
+        theme: &str,
+        size: [u32; 2],
+        samples: u32,
+        quality_level: u8,
+        ssao_on: bool,
+        sky: bool,
+        shadows: bool,
+        static_gen: u64,
+        items_gen: u64,
+        asset_gen: u64,
+        material_gen: u64,
+        wrap_gen: u64,
+        terrain_tris: usize,
+        terrain_params_gen: u64,
+        sky_size: u32,
+        sky_key: &str,
+        lightgrid_shown: Option<[i32; 3]>,
+        lightocc_shown: Option<([i32; 3], f32)>,
+        cull_view_proj: glam::Mat4,
+        cam_pos: Vec3,
+        fov_deg: f32,
+        globals: &rustudio_render::render::Globals,
+        postfx: &rustudio_render::postfx::PostFxParams,
+        lights: &[rustudio_render::render::LightRaw],
+        sun_cascades: &[rustudio_render::sun_shadow::Cascade; rustudio_render::sun_shadow::CASCADES],
+        probe: Option<&rustudio_render::render::env_probe_gpu::ProbeFrame>,
+        lines: &[LineVertex],
+        overlay: &[PartDraw],
+    ) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        selection.len().hash(&mut h);
+        for r in selection {
+            r.hash(&mut h);
+        }
+        let selection_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        theme.hash(&mut h);
+        let theme_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        sky_key.hash(&mut h);
+        let sky_key_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        Self::hash_f32s(&mut h, &cull_view_proj.to_cols_array());
+        Self::hash_f32s(&mut h, &cam_pos.to_array());
+        fov_deg.to_bits().hash(&mut h);
+        let cam_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for row in &globals.view_proj { Self::hash_f32s(&mut h, row); }
+        for row in &globals.inv_view_proj { Self::hash_f32s(&mut h, row); }
+        Self::hash_f32s(&mut h, &globals.cam_pos);
+        Self::hash_f32s(&mut h, &globals.sun_dir);
+        Self::hash_f32s(&mut h, &globals.sun_color);
+        Self::hash_f32s(&mut h, &globals.ambient);
+        Self::hash_f32s(&mut h, &globals.outdoor);
+        Self::hash_f32s(&mut h, &globals.sky_top);
+        Self::hash_f32s(&mut h, &globals.sky_horizon);
+        Self::hash_f32s(&mut h, &globals.params);
+        Self::hash_f32s(&mut h, &globals.fog);
+        Self::hash_f32s(&mut h, &globals.fog_color);
+        Self::hash_f32s(&mut h, &globals.cc);
+        Self::hash_f32s(&mut h, &globals.cc_tint);
+        Self::hash_f32s(&mut h, &globals.bloom);
+        for mat in &globals.sun_casc {
+            for row in mat { Self::hash_f32s(&mut h, row); }
+        }
+        for row in &globals.sun_sphere { Self::hash_f32s(&mut h, row); }
+        for row in &globals.sun_rect { Self::hash_f32s(&mut h, row); }
+        Self::hash_f32s(&mut h, &globals.sky_rot);
+        for row in &globals.env { Self::hash_f32s(&mut h, row); }
+        Self::hash_f32s(&mut h, &globals.sky_tint);
+        Self::hash_f32s(&mut h, &globals.lightgrid);
+        Self::hash_f32s(&mut h, &globals.atmos);
+        Self::hash_f32s(&mut h, &globals.env_spec);
+        Self::hash_f32s(&mut h, &globals.lightocc);
+        for row in &globals.atmos_cube { Self::hash_f32s(&mut h, row); }
+        Self::hash_f32s(&mut h, &globals.atmos_sky);
+        Self::hash_f32s(&mut h, &globals.atmos_glare);
+        for row in &globals.env_indoor { Self::hash_f32s(&mut h, row); }
+        for row in &globals.sky_grad { Self::hash_f32s(&mut h, row); }
+        Self::hash_f32s(&mut h, &globals.lamp1);
+        Self::hash_f32s(&mut h, &globals.ssao);
+        Self::hash_f32s(&mut h, &globals.dof);
+        Self::hash_f32s(&mut h, &globals.perf);
+        Self::hash_f32s(&mut h, &globals.low_ambient);
+        Self::hash_f32s(&mut h, &globals.low_outdoor);
+        let globals_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        postfx.exposure.to_bits().hash(&mut h);
+        (postfx.tonemap_mode as u8).hash(&mut h);
+        postfx.raw_debug.hash(&mut h);
+        postfx.terrain_capture_id.hash(&mut h);
+        postfx.post_fx_tier.hash(&mut h);
+        postfx.bloom_allowed.hash(&mut h);
+        postfx.bloom_effect_enabled.hash(&mut h);
+        postfx.bloom_intensity.to_bits().hash(&mut h);
+        postfx.bloom_size.to_bits().hash(&mut h);
+        postfx.bloom_threshold.to_bits().hash(&mut h);
+        postfx.blur_size.to_bits().hash(&mut h);
+        Self::hash_f32s(&mut h, &postfx.dof);
+        postfx.cc_enabled.hash(&mut h);
+        postfx.cc_brightness.to_bits().hash(&mut h);
+        postfx.cc_contrast.to_bits().hash(&mut h);
+        postfx.cc_saturation.to_bits().hash(&mut h);
+        Self::hash_f32s(&mut h, &postfx.cc_tint);
+        postfx.sun_rays_enabled.hash(&mut h);
+        postfx.sun_rays_intensity.to_bits().hash(&mut h);
+        postfx.sun_rays_spread.to_bits().hash(&mut h);
+        Self::hash_f32s(&mut h, &postfx.sun_dir_world);
+        Self::hash_f32s(&mut h, &postfx.cam_forward);
+        Self::hash_f32s(&mut h, &postfx.sun_ndc);
+        Self::hash_f32s(&mut h, &postfx.sun_view);
+        Self::hash_f32s(&mut h, &postfx.inv_proj_xy);
+        Self::hash_f32s(&mut h, &postfx.ssao_half_diag);
+        postfx.near_plane.to_bits().hash(&mut h);
+        postfx.is_ortho.hash(&mut h);
+        let postfx_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        lights.len().hash(&mut h);
+        for l in lights {
+            Self::hash_f32s(&mut h, &l.pos_range);
+            Self::hash_f32s(&mut h, &l.color);
+            Self::hash_f32s(&mut h, &l.dir);
+            Self::hash_f32s(&mut h, &l.extra);
+            Self::hash_f32s(&mut h, &l.surface_u);
+            Self::hash_f32s(&mut h, &l.surface_v);
+        }
+        let lights_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        for c in sun_cascades {
+            c.tile.hash(&mut h);
+            c.level.hash(&mut h);
+            c.origin.hash(&mut h);
+            c.radius.to_bits().hash(&mut h);
+            c.test_radius.to_bits().hash(&mut h);
+            Self::hash_f32s(&mut h, &c.centre.to_array());
+            Self::hash_f32s(&mut h, &c.right.to_array());
+            Self::hash_f32s(&mut h, &c.up.to_array());
+            Self::hash_f32s(&mut h, &c.travel.to_array());
+        }
+        let cascades_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        if let Some(p) = probe {
+            1u8.hash(&mut h);
+            Self::hash_f32s(&mut h, &p.centre.to_array());
+            p.blend.to_bits().hash(&mut h);
+            p.swap.hash(&mut h);
+            p.tasks.len().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        let probe_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        lines.len().hash(&mut h);
+        for lv in lines {
+            Self::hash_f32s(&mut h, &lv.pos);
+            Self::hash_f32s(&mut h, &lv.color);
+        }
+        let lines_hash = h.finish();
+
+        let mut h = DefaultHasher::new();
+        overlay.len().hash(&mut h);
+        for p in overlay {
+            Self::hash_f32s(&mut h, &p.xf.pos.to_array());
+            Self::hash_f32s(&mut h, &p.xf.rot.to_cols_array());
+            Self::hash_f32s(&mut h, &p.size.to_array());
+            Self::hash_f32s(&mut h, &p.color);
+            p.alpha.to_bits().hash(&mut h);
+            p.mesh.hash(&mut h);
+            p.material.to_bits().hash(&mut h);
+            p.placeholder.hash(&mut h);
+            p.hover.hash(&mut h);
+            p.reflectance.to_bits().hash(&mut h);
+            p.custom_mesh.hash(&mut h);
+            p.texture.hash(&mut h);
+            (p.tex_mode as u8).hash(&mut h);
+            Self::hash_f32s(&mut h, &p.uvt);
+            Self::hash_f32s(&mut h, &p.emissive);
+            p.tex_albedo.to_bits().hash(&mut h);
+            p.surfaces.hash(&mut h);
+            p.material_id.hash(&mut h);
+            p.mat_layer.hash(&mut h);
+            if let Some(st) = p.surface_tint {
+                1u8.hash(&mut h);
+                Self::hash_f32s(&mut h, &st);
+            } else {
+                0u8.hash(&mut h);
+            }
+            p.cast_shadow.hash(&mut h);
+        }
+        let overlay_hash = h.finish();
+
+        Self {
+            doc_id,
+            doc_revision,
+            selection_hash,
+            theme_hash,
+            size,
+            samples,
+            quality_level,
+            ssao_on,
+            sky,
+            shadows,
+            static_gen,
+            items_gen,
+            asset_gen,
+            material_gen,
+            wrap_gen,
+            terrain_tris,
+            terrain_params_gen,
+            sky_size,
+            sky_key_hash,
+            lightgrid_shown,
+            lightocc_shown: lightocc_shown.map(|(o, s)| (o, s.to_bits())),
+            cam_hash,
+            globals_hash,
+            postfx_hash,
+            lights_hash,
+            cascades_hash,
+            probe_hash,
+            lines_len: lines.len(),
+            lines_hash,
+            overlay_len: overlay.len(),
+            overlay_hash,
+        }
+    }
+}
+
 /// Lighting the viewport keeps between frames.
 #[derive(Default)]
 pub struct LightingState {
@@ -2871,7 +3570,7 @@ pub struct LightingState {
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
-    lightgrid_inputs: Option<(Vec<u32>, Option<std::sync::Arc<Vec<u8>>>)>,
+    lightgrid_inputs: Option<(u64, Option<std::sync::Arc<Vec<u8>>>)>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
     lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
@@ -2913,6 +3612,8 @@ pub struct LightingState {
     /// The light particles, beams and trails take (round 26, effects.rs):
     /// this frame's terms, local lights, roof map and light grid.
     pub fx: rustudio_render::effects::SceneLight,
+    /// Last rendered idle Edit-mode viewport key for skipping redundant 3D draws.
+    viewport_cache_key: Option<ViewportDirtyKey>,
 }
 
 impl Game {
@@ -2970,6 +3671,7 @@ impl Game {
         ];
         renderer.set_indoor(&rs.device, &rs.queue, size, &cube);
         self.lighting.indoor_irr = rustudio_render::lighting::sky_irradiance(&cube, size);
+        self.lighting.viewport_cache_key = None;
     }
 
     /// The skybox: the Sky's six faces (or Studio's default sky), uploaded
@@ -3107,10 +3809,12 @@ impl Game {
             let hor = rustudio_render::lighting::sq(mech::SKY_GRADIENT_HORIZON);
             let side = (top + hor) * 0.5;
             self.lighting.sky_irr = [side, side, top, hor * 0.5, side, side];
+            self.lighting.viewport_cache_key = None;
             return;
         };
         renderer.set_sky(&rs.device, &rs.queue, size, Some(&cube));
         self.lighting.sky_irr = irr;
+        self.lighting.viewport_cache_key = None;
         let up = self.lighting.sky_irr[2];
         self.info(format!(
             "Sky: {size}px faces, light from above {:.3} {:.3} {:.3}",
@@ -3150,6 +3854,7 @@ impl Game {
                             for p in &patches {
                                 renderer.set_localgrid_region(&rs.queue, p);
                             }
+                            st.viewport_cache_key = None;
                         }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
@@ -3209,6 +3914,7 @@ impl Game {
                             renderer.set_localgrid(&rs.queue, &grid.local);
                         }
                         st.lightgrid_shown = Some(grid.origin);
+                        st.viewport_cache_key = None;
                         // (the GPU has the channel; it's kept as `locals`)
                         grid.local = Vec::new();
                         st.fx.grid = Some(std::sync::Arc::new(grid));
@@ -3335,30 +4041,35 @@ impl Game {
             // local lights are kept up by their own path either way.
             drop(scope);
             let scope = rustudio_core::bench::scope("lg_inputs");
-            let mut inputs: Vec<u32> = Vec::with_capacity(prims.len() * 18 + 8);
-            inputs.extend(origin.map(|v| v as u32));
-            inputs.push(u32::from(shadows));
-            inputs.extend(sun.to_array().map(f32::to_bits));
-            for (i, (p, boxes)) in prims.iter().enumerate() {
-                if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
-                    // (not known yet: never the same as a build that knew it)
-                    inputs.push(u32::MAX - 1);
-                }
-                inputs.push(p.kind as u32);
-                inputs.extend(p.size.to_array().map(f32::to_bits));
-                inputs.extend(p.rot.map(f32::to_bits));
-                inputs.extend(p.pos.to_array().map(f32::to_bits));
-                inputs.push(p.transparency.to_bits());
-                match boxes {
-                    None => inputs.push(u32::MAX),
-                    Some(b) => {
-                        inputs.push(b.len() as u32);
-                        for (lo, hi) in b {
-                            inputs.extend(lo.to_array().into_iter().chain(hi.to_array()).map(f32::to_bits));
+            let inputs: u64 = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                origin.hash(&mut h);
+                shadows.hash(&mut h);
+                sun.to_array().map(f32::to_bits).hash(&mut h);
+                prims.len().hash(&mut h);
+                for (i, (p, boxes)) in prims.iter().enumerate() {
+                    if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
+                        (u32::MAX - 1).hash(&mut h);
+                    }
+                    (p.kind as u32).hash(&mut h);
+                    p.size.to_array().map(f32::to_bits).hash(&mut h);
+                    p.rot.map(f32::to_bits).hash(&mut h);
+                    p.pos.to_array().map(f32::to_bits).hash(&mut h);
+                    p.transparency.to_bits().hash(&mut h);
+                    match boxes {
+                        None => u32::MAX.hash(&mut h),
+                        Some(b) => {
+                            (b.len() as u32).hash(&mut h);
+                            for (lo, hi) in b {
+                                lo.to_array().map(f32::to_bits).hash(&mut h);
+                                hi.to_array().map(f32::to_bits).hash(&mut h);
+                            }
                         }
                     }
                 }
-            }
+                h.finish()
+            };
             let same_terrain = match (&terrain, &st.lightgrid_inputs) {
                 (None, Some((_, None))) => true,
                 (Some(a), Some((_, Some(b)))) => std::sync::Arc::ptr_eq(a, b),
@@ -3438,6 +4149,9 @@ impl Game {
                                 for p in &patches {
                                     renderer.set_localgrid_region(&rs.queue, p);
                                 }
+                                if !patches.is_empty() {
+                                    st.viewport_cache_key = None;
+                                }
                             }
                             st.lightgrid_local_dirty = false;
                         }
@@ -3483,6 +4197,7 @@ impl Game {
                     if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                         renderer.set_lightocc(&rs.queue, &grid.data);
                         st.lightocc_shown = Some((grid.origin, grid.voxel));
+                        st.viewport_cache_key = None;
                     }
                     st.lightocc_job = None;
                 }
@@ -3568,6 +4283,7 @@ impl Game {
         };
         if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             renderer.set_studs(&rs.device, &rs.queue, img.width, img.height, &img.pixels);
+            self.lighting.viewport_cache_key = None;
         }
     }
 
@@ -3595,7 +4311,18 @@ impl Game {
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
         let quality = self.quality_profile();
-        let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
+        let user_detail = match rustudio_core::rustudio_settings::performance_value("detail") {
+            "low" => Some(0.0_f32),
+            "medium" => Some(1.0_f32),
+            _ => None,
+        };
+        let detail_level = match (quality, user_detail) {
+            (Some(p), Some(u)) => p.detail().min(u),
+            (Some(p), None) => p.detail(),
+            (None, Some(u)) => u,
+            (None, None) => 2.0,
+        };
+        let voxel_lights = detail_level < 2.0;
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
         }, voxel_lights);
@@ -3612,7 +4339,7 @@ impl Game {
             &self.lighting.indoor_irr,
         );
         if let Some(profile) = quality {
-            fl.globals.perf[0] = profile.detail();
+            fl.globals.perf[0] = detail_level;
             fl.globals.perf[3] = 1.0;
             fl.postfx.post_fx_tier = profile.post_fx_tier();
             if !profile.depth_of_field() {
@@ -4677,4 +5404,155 @@ fn draw_device_emulator_chrome(
         bar_took = true;
     }
     bar_took
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustudio_render::{
+        postfx::PostFxParams,
+        quality::Profile,
+        render::Globals,
+        sun_shadow::{Cascade, CASCADES},
+    };
+
+    fn sample_cascades() -> [Cascade; CASCADES] {
+        [Cascade {
+            centre: Vec3::ZERO,
+            radius: 16.0,
+            test_radius: 14.0,
+            level: 1,
+            tile: 512,
+            origin: [0, 0],
+            right: Vec3::X,
+            up: Vec3::Y,
+            travel: Vec3::NEG_Z,
+        }; CASCADES]
+    }
+
+    #[test]
+    fn edit_quality_level_21_resolves_to_profile_21_matching_playtest_max() {
+        let auto = Profile::at(5);
+        let edit_max = resolve_quality_profile(false, None, Some(21), "custom", auto);
+        let play_max = resolve_quality_profile(true, Some(10), None, "custom", auto);
+        let preset_high = resolve_quality_profile(false, None, None, "high", auto);
+
+        assert_eq!(edit_max.map(Profile::level), Some(Profile::at(21).level()));
+        assert_eq!(edit_max.map(Profile::level), play_max.map(Profile::level));
+        assert_eq!(edit_max.map(Profile::level), preset_high.map(Profile::level));
+        assert_eq!(edit_max.map(Profile::detail), Some(2.0));
+
+        // Automatic (0), valid mid-range levels, and out-of-range fallback.
+        assert_eq!(
+            resolve_quality_profile(false, None, Some(0), "custom", auto).map(Profile::level),
+            Some(auto.level())
+        );
+        assert_eq!(
+            resolve_quality_profile(false, None, Some(12), "custom", auto).map(Profile::level),
+            Some(12)
+        );
+        assert!(resolve_quality_profile(false, None, Some(22), "custom", auto).is_none());
+    }
+
+    #[test]
+    fn viewport_dirty_key_invalidates_on_doc_camera_selection_and_quality_changes() {
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let r1 = dom.root_ref();
+        let r2 = dom.insert(r1, rbx_dom_weak::InstanceBuilder::new("Part"));
+
+        let globals: Globals = bytemuck::Zeroable::zeroed();
+        let postfx = PostFxParams::default();
+        let cascades = sample_cascades();
+
+        let make = |doc_id: u64,
+                    doc_rev: u64,
+                    sel: &[Ref],
+                    theme: &str,
+                    size: [u32; 2],
+                    samples: u32,
+                    quality_level: u8,
+                    ssao_on: bool,
+                    shadows: bool,
+                    asset_gen: u64,
+                    cam_pos: Vec3,
+                    fov_deg: f32,
+                    g: &Globals,
+                    pfx: &PostFxParams,
+                    lines: &[LineVertex]| {
+            ViewportDirtyKey::build(
+                doc_id,
+                doc_rev,
+                sel,
+                theme,
+                size,
+                samples,
+                quality_level,
+                ssao_on,
+                true,
+                shadows,
+                1,
+                1,
+                asset_gen,
+                1,
+                1,
+                0,
+                1,
+                0,
+                "default_sky",
+                None,
+                None,
+                glam::Mat4::IDENTITY,
+                cam_pos,
+                fov_deg,
+                g,
+                pfx,
+                &[],
+                &cascades,
+                None,
+                lines,
+                &[],
+            )
+        };
+
+        let base = make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]);
+        let same = make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]);
+        assert_eq!(base, same);
+
+        // Doc identity & revision changes.
+        assert_ne!(base, make(2, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 11, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+
+        // Selection changes (empty -> r1, r1 -> r2).
+        let sel_r1 = make(1, 10, &[r1], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]);
+        let sel_r2 = make(1, 10, &[r2], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]);
+        assert_ne!(base, sel_r1);
+        assert_ne!(sel_r1, sel_r2);
+
+        // Camera move / FOV changes.
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::new(0.1, 0.0, 0.0), 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 75.0, &globals, &postfx, &[]));
+
+        // Quality, graphics settings, resize, asset gen, theme, lighting/postfx, and light guides.
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 10, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 4, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, false, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, false, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1920, 1080], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 2, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+        assert_ne!(base, make(1, 10, &[], "light", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &[]));
+
+        let mut g_detail = globals;
+        g_detail.perf[0] = 1.0;
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &g_detail, &postfx, &[]));
+
+        let mut pfx_ortho = postfx;
+        pfx_ortho.is_ortho = true;
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &pfx_ortho, &[]));
+
+        let guide = [
+            LineVertex { pos: [0.0, 0.0, 0.0], color: [1.0, 1.0, 0.0, 2.85] },
+            LineVertex { pos: [0.0, 8.0, 0.0], color: [1.0, 1.0, 0.0, 2.85] },
+        ];
+        assert_ne!(base, make(1, 10, &[], "dark", [1280, 720], 1, 21, true, true, 1, Vec3::ZERO, 70.0, &globals, &postfx, &guide));
+    }
 }

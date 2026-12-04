@@ -18,4 +18,12 @@ fn main() {
     // of the NDK sysroot the link runs against). Weak references (Rust's
     // std probes newer bionic entry points that way) stay allowed.
     println!("cargo:rustc-link-arg-cdylib=-Wl,--no-undefined");
+    // Android 15+ devices with 16 KB memory pages require 16 KB-aligned ELF
+    // LOAD segments in 64-bit shared libraries (arm64-v8a, x86_64).
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("aarch64") | Ok("x86_64")
+    ) {
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
+    }
 }

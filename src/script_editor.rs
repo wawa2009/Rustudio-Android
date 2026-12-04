@@ -13,10 +13,9 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::app::Editor;
 use crate::icons;
 use rustudio_engine::runtime;
-use rustudio_engine::theme;
 
 const KEYWORDS: &[&str] = &[
-    "and", "break", "continue", "do", "else", "elseif", "end", "export", "false", "for",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "false", "for",
     "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
     "type", "until", "while",
 ];
@@ -112,9 +111,10 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        // `local function foo(a, b)` or `function foo(a, b)` or `function Mod:Bar(a)`
+        // `export function foo(a, b)`, `local function foo(a, b)`, `function foo(a, b)`, `function Mod:Bar(a)`
         if let Some(rest) = line
-            .strip_prefix("local function ")
+            .strip_prefix("export function ")
+            .or_else(|| line.strip_prefix("local function "))
             .or_else(|| line.strip_prefix("function "))
         {
             let rest = rest.trim_start();
@@ -143,8 +143,16 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
             }
             continue;
         }
-        // `local a, b = ...`
-        if let Some(rest) = line.strip_prefix("local ") {
+        // `if local x = ... then`, `elseif local x = ... then`, `if const x = ... then`,
+        // `elseif const x = ... then`, `while local x = ... do`, `while const x = ... do`
+        if let Some(rest) = line
+            .strip_prefix("if local ")
+            .or_else(|| line.strip_prefix("if const "))
+            .or_else(|| line.strip_prefix("elseif local "))
+            .or_else(|| line.strip_prefix("elseif const "))
+            .or_else(|| line.strip_prefix("while local "))
+            .or_else(|| line.strip_prefix("while const "))
+        {
             let lhs = rest.split('=').next().unwrap_or(rest);
             for var in lhs.split(',') {
                 let name = var.split(':').next().unwrap_or("").trim();
@@ -152,6 +160,42 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
                     && name.chars().all(is_ident_char)
                 {
                     push(name);
+                }
+            }
+            continue;
+        }
+        // `export local a = ...`, `export const A = ...`, `local a, b = ...`, `const a, b = ...`
+        if let Some(rest) = line
+            .strip_prefix("export local ")
+            .or_else(|| line.strip_prefix("export const "))
+            .or_else(|| line.strip_prefix("local "))
+            .or_else(|| line.strip_prefix("const "))
+        {
+            let lhs = rest.split('=').next().unwrap_or(rest);
+            for var in lhs.split(',') {
+                let name = var.split(':').next().unwrap_or("").trim();
+                if name.chars().next().is_some_and(is_ident_start)
+                    && name.chars().all(is_ident_char)
+                {
+                    push(name);
+                }
+            }
+            // Also scrape inline `if local x = ... then` / `if const x = ... then` expressions on RHS.
+            if let Some((_, rhs)) = rest.split_once('=') {
+                let rhs = rhs.trim();
+                if let Some(cond_rest) = rhs
+                    .strip_prefix("if local ")
+                    .or_else(|| rhs.strip_prefix("if const "))
+                {
+                    let inner_lhs = cond_rest.split('=').next().unwrap_or(cond_rest);
+                    for var in inner_lhs.split(',') {
+                        let name = var.split(':').next().unwrap_or("").trim();
+                        if name.chars().next().is_some_and(is_ident_start)
+                            && name.chars().all(is_ident_char)
+                        {
+                            push(name);
+                        }
+                    }
                 }
             }
             continue;
@@ -294,20 +338,36 @@ fn line_block_closer(raw_line: &str) -> Option<&'static str> {
 fn block_balance(src: &str) -> (isize, isize) {
     let mut end_bal: isize = 0;
     let mut repeat_bal: isize = 0;
+    let mut prev_sig: Option<(Tok, &str)> = None;
     for (range, tok) in tokenize(src) {
-        if tok != Tok::Keyword {
+        let text = &src[range];
+        if tok == Tok::Comment || (tok == Tok::Plain && text.trim().is_empty()) {
             continue;
         }
-        match &src[range] {
-            // In Luau: `if ... then`, `for ... do`, `while ... do`, bare `do`,
-            // and `function ...` each close with `end`. Counting `do` covers
-            // `for`, `while`, and bare `do` without double-counting.
-            "if" | "do" | "function" => end_bal += 1,
-            "end" => end_bal -= 1,
-            "repeat" => repeat_bal += 1,
-            "until" => repeat_bal -= 1,
-            _ => {}
+        if tok == Tok::Keyword {
+            match text {
+                // In Luau: `if ... then`, `for ... do`, `while ... do`, bare `do`,
+                // and `function ...` each close with `end`. Counting `do` covers
+                // `for`, `while`, and bare `do` without double-counting.
+                // Skip `if` expressions (preceded by `=`, `(`, `,`, `{`, `return`, `and`, `or`, `not`, etc.).
+                "if" => {
+                    let is_if_expr = matches!(
+                        prev_sig,
+                        Some((Tok::Op, "=" | "(" | "," | "{" | "[" | "+" | "-" | "*" | "/" | ".."))
+                            | Some((Tok::Keyword, "return" | "and" | "or" | "not"))
+                    );
+                    if !is_if_expr {
+                        end_bal += 1;
+                    }
+                }
+                "do" | "function" => end_bal += 1,
+                "end" => end_bal -= 1,
+                "repeat" => repeat_bal += 1,
+                "until" => repeat_bal -= 1,
+                _ => {}
+            }
         }
+        prev_sig = Some((tok, text));
     }
     (end_bal, repeat_bal)
 }
@@ -499,8 +559,15 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 i += 1;
             }
             let word = &src[start..i];
-            let after_dot = start > 0 && b[start - 1] == b'.' || start > 0 && b[start - 1] == b':';
-            let t = if KEYWORDS.contains(&word) {
+            let after_dot = start > 0 && (b[start - 1] == b'.' || b[start - 1] == b':');
+            let is_export_kw = word == "export" && !after_dot && {
+                let rest = src[i..].trim_start_matches([' ', '\t']);
+                let next_end = rest
+                    .find(|c: char| !is_ident_char(c))
+                    .unwrap_or(rest.len());
+                matches!(&rest[..next_end], "local" | "const" | "function" | "type")
+            };
+            let t = if KEYWORDS.contains(&word) || is_export_kw {
                 Tok::Keyword
             } else if GLOBALS.contains(&word) && !after_dot {
                 Tok::Global
@@ -775,18 +842,34 @@ fn highlight_with_matches(
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     let err = error_line.and_then(|l| line_range(src, l));
-    // Studio Settings > Script Editor > Theme.
+    // Studio Settings > Script Editor > Theme (with automatic light-theme legibility when at schema defaults).
+    let pal = crate::studio_ui::theme::current();
     let sc = crate::studio_settings::script_colors();
+    let default_dark_bg = Color32::from_rgb(32, 34, 39);
+    let default_dark_text = Color32::from_rgb(188, 190, 200);
+    let use_light_syntax = pal.is_light && sc.background == default_dark_bg && sc.text == default_dark_text;
     let mut m_cursor = 0usize;
     for (range, tok) in tokenize(src) {
-        let color = match tok {
-            Tok::Plain => sc.text,
-            Tok::Keyword => sc.keyword,
-            Tok::Global => sc.builtin,
-            Tok::Str => sc.string,
-            Tok::Num => sc.number,
-            Tok::Comment => sc.comment,
-            Tok::Op => sc.operator,
+        let color = if use_light_syntax {
+            match tok {
+                Tok::Plain => pal.text,
+                Tok::Keyword => Color32::from_rgb(180, 45, 110),
+                Tok::Global => pal.accent,
+                Tok::Str => Color32::from_rgb(24, 128, 72),
+                Tok::Num => Color32::from_rgb(176, 98, 16),
+                Tok::Comment => pal.text_dim,
+                Tok::Op => pal.text_muted,
+            }
+        } else {
+            match tok {
+                Tok::Plain => sc.text,
+                Tok::Keyword => sc.keyword,
+                Tok::Global => sc.builtin,
+                Tok::Str => sc.string,
+                Tok::Num => sc.number,
+                Tok::Comment => sc.comment,
+                Tok::Op => sc.operator,
+            }
         };
         while m_cursor < matches.len() && matches[m_cursor].end <= range.start {
             m_cursor += 1;
@@ -826,9 +909,19 @@ fn highlight_with_matches(
                 let m = &matches[mj];
                 if a >= m.start && z <= m.end && m.start != m.end {
                     match_bg = Some(if active_match == Some(mj) {
-                        Color32::from_rgba_unmultiplied(235, 165, 50, 120)
+                        Color32::from_rgba_unmultiplied(
+                            pal.warning.r(),
+                            pal.warning.g(),
+                            pal.warning.b(),
+                            if pal.is_light { 135 } else { 115 },
+                        )
                     } else {
-                        Color32::from_rgba_unmultiplied(220, 190, 70, 55)
+                        Color32::from_rgba_unmultiplied(
+                            pal.warning.r(),
+                            pal.warning.g(),
+                            pal.warning.b(),
+                            if pal.is_light { 70 } else { 55 },
+                        )
                     });
                     break;
                 }
@@ -836,7 +929,7 @@ fn highlight_with_matches(
             }
             let background = match_bg.unwrap_or_else(|| {
                 if on_err {
-                    Color32::from_rgba_unmultiplied(240, 96, 86, 28)
+                    pal.danger.linear_multiply(0.14)
                 } else {
                     Color32::TRANSPARENT
                 }
@@ -846,7 +939,7 @@ fn highlight_with_matches(
                 color,
                 italics: tok == Tok::Comment,
                 underline: if on_err {
-                    Stroke::new(1.5, theme::ERROR)
+                    Stroke::new(1.5, pal.danger)
                 } else {
                     Stroke::NONE
                 },
@@ -1133,7 +1226,8 @@ impl Editor {
         self.live_draft_toolbar(ui, r);
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             ui.add_space(12.0);
-            ui.label(RichText::new("This script is not in the DataModel being shown (it may belong to the edit copy while playing).").color(theme::TEXT_DIM));
+            let pal = crate::studio_ui::theme::current();
+            ui.label(RichText::new("This script is not in the DataModel being shown (it may belong to the edit copy while playing).").color(pal.text_dim));
             return;
         };
         let class = inst.class.to_string();
@@ -1216,23 +1310,28 @@ impl Editor {
         let mut toggle_maximize = false;
         let mut toggle_portrait = false;
 
+        let pal = crate::studio_ui::theme::current();
         let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
 
         // Top toolbar: script info + syntax status + Portrait/Landscape toggle + Maximize/Exit Fullscreen.
+        egui::Frame::new()
+            .fill(pal.bar)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
         ui.horizontal(|ui| {
             icons::class_icon(ui, &class, 16.0);
-            ui.label(RichText::new(&full_name).strong());
+            ui.label(RichText::new(&full_name).strong().color(pal.text));
             ui.label(
                 RichText::new(format!("{} lines", buf.text.lines().count().max(1)))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(pal.text_dim),
             );
             match &buf.error {
                 Some((_, msg)) => {
-                    ui.label(RichText::new(format!("⚠ {msg}")).color(theme::ERROR));
+                    ui.label(RichText::new(format!("⚠ {msg}")).color(pal.danger));
                 }
                 None => {
-                    let color = Color32::from_rgb(130, 200, 120);
+                    let color = pal.success;
                     ui.label(rustudio_engine::ti::text("check", 12.0).color(color));
                     ui.label(RichText::new("no syntax errors").small().color(color));
                 }
@@ -1247,11 +1346,12 @@ impl Editor {
                 ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
                 let btn_h = if cfg!(target_os = "android") { 34.0 } else { 26.0 };
                 let max_btn = if is_maximized {
-                    egui::Button::new(RichText::new("⤡ Exit").size(13.0).strong().color(Color32::WHITE))
-                        .fill(theme::ACCENT)
+                    egui::Button::new(RichText::new("⤡ Exit").size(13.0).strong().color(pal.text_on_accent))
+                        .fill(pal.accent)
                         .min_size(egui::vec2(72.0, btn_h))
                 } else {
-                    egui::Button::new(RichText::new("⛶ Full").size(13.0))
+                    egui::Button::new(RichText::new("⛶ Full").size(13.0).color(pal.text))
+                        .fill(pal.pill_bg)
                         .min_size(egui::vec2(72.0, btn_h))
                 };
                 if ui
@@ -1263,11 +1363,12 @@ impl Editor {
                 }
 
                 let orient_btn = if is_portrait {
-                    egui::Button::new(RichText::new("↻ Port").size(13.0).strong().color(Color32::WHITE))
-                        .fill(theme::ACCENT)
+                    egui::Button::new(RichText::new("↻ Port").size(13.0).strong().color(pal.text_on_accent))
+                        .fill(pal.accent)
                         .min_size(egui::vec2(74.0, btn_h))
                 } else {
-                    egui::Button::new(RichText::new("↻ Land").size(13.0))
+                    egui::Button::new(RichText::new("↻ Land").size(13.0).color(pal.text))
+                        .fill(pal.pill_bg)
                         .min_size(egui::vec2(74.0, btn_h))
                 };
                 if ui
@@ -1279,11 +1380,12 @@ impl Editor {
                 }
 
                 let find_btn = if buf.find.open {
-                    egui::Button::new(RichText::new("Find").size(13.0).strong().color(Color32::WHITE))
-                        .fill(theme::ACCENT)
+                    egui::Button::new(RichText::new("Find").size(13.0).strong().color(pal.text_on_accent))
+                        .fill(pal.accent)
                         .min_size(egui::vec2(56.0, btn_h))
                 } else {
-                    egui::Button::new(RichText::new("Find").size(13.0))
+                    egui::Button::new(RichText::new("Find").size(13.0).color(pal.text))
+                        .fill(pal.pill_bg)
                         .min_size(egui::vec2(56.0, btn_h))
                 };
                 if ui
@@ -1304,9 +1406,10 @@ impl Editor {
 
             });
         });
+        });
 
         for (line, msg) in &buf.plugin_diags {
-            ui.label(RichText::new(format!("⚠ line {line}: {msg}")).small().color(theme::ERROR));
+            ui.label(RichText::new(format!("⚠ line {line}: {msg}")).small().color(pal.danger));
         }
         ui.separator();
 
@@ -1428,8 +1531,9 @@ impl Editor {
             let mut query_changed = false;
 
             egui::Frame::new()
-                .fill(theme::PANEL_DARK)
-                .stroke(Stroke::new(1.0, theme::DIVIDER))
+                .fill(pal.bar)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1475,10 +1579,11 @@ impl Editor {
                         }
 
                         let mc_btn = if buf.find.match_case {
-                            egui::Button::new(RichText::new("Aa").small().strong().color(Color32::WHITE))
-                                .fill(theme::ACCENT)
+                            egui::Button::new(RichText::new("Aa").small().strong().color(pal.text_on_accent))
+                                .fill(pal.accent)
                         } else {
-                            egui::Button::new(RichText::new("Aa").small())
+                            egui::Button::new(RichText::new("Aa").small().color(pal.text))
+                                .fill(pal.pill_bg)
                         };
                         if ui.add(mc_btn).on_hover_text("Match Case").clicked() {
                             buf.find.match_case = !buf.find.match_case;
@@ -1494,9 +1599,9 @@ impl Editor {
                         };
                         if !count_text.is_empty() {
                             let color = if matches.is_empty() {
-                                theme::ERROR
+                                pal.danger
                             } else {
-                                theme::TEXT_DIM
+                                pal.text_dim
                             };
                             ui.label(RichText::new(count_text).small().color(color));
                         }
@@ -1653,12 +1758,13 @@ impl Editor {
             let mut close_goto = false;
 
             egui::Frame::new()
-                .fill(theme::PANEL_DARK)
-                .stroke(Stroke::new(1.0, theme::DIVIDER))
+                .fill(pal.bar)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Go to Line:").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Go to Line:").small().color(pal.text_dim));
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut buf.goto_bar.input)
                                 .id(goto_id)
@@ -1745,7 +1851,13 @@ impl Editor {
         let font = FontId::monospace(crate::studio_settings::font_px("Studio", "Font"));
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = crate::studio_settings::flag("Studio", "Text Wrapping", false);
-        let bg = crate::studio_settings::script_colors().background;
+        let settings_bg = crate::studio_settings::script_colors().background;
+        // Fall back to the active ThemePalette's `script_bg` unless the user explicitly customized Studio Script Editor Background Color.
+        let bg = if settings_bg == Color32::from_rgb(32, 34, 39) {
+            pal.script_bg
+        } else {
+            settings_bg
+        };
         ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, bg);
         let error_line = buf.error.as_ref().map(|e| e.0);
         let mut caret_pos: Option<(egui::Pos2, egui::Pos2)> = None;
@@ -1815,8 +1927,8 @@ impl Editor {
                 .exact_size(44.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(24, 26, 32))
-                        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                        .fill(pal.bar)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
                         .inner_margin(egui::Margin::symmetric(6, 5)),
                 )
                 .show(ui, |ui| {
@@ -1897,9 +2009,9 @@ impl Editor {
 
                                 let p = ui.painter();
                                 let track_bg = if bar_select_mode {
-                                    Color32::from_rgb(36, 46, 68)
+                                    pal.accent_soft
                                 } else {
-                                    Color32::from_rgb(34, 37, 46)
+                                    pal.input_bg
                                 };
                                 p.rect_filled(track_rect, 15.0, track_bg);
                                 p.rect_stroke(
@@ -1907,7 +2019,7 @@ impl Editor {
                                     15.0,
                                     egui::Stroke::new(
                                         1.0,
-                                        if track_resp.dragged() { theme::ACCENT } else { theme::DIVIDER },
+                                        if track_resp.dragged() { pal.accent } else { pal.border },
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
@@ -1915,40 +2027,39 @@ impl Editor {
                                 let cy = track_rect.center().y;
                                 p.line_segment(
                                     [egui::Pos2::new(cx, track_rect.min.y + 6.0), egui::Pos2::new(cx, track_rect.max.y - 6.0)],
-                                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 190, 210, 80)),
+                                    egui::Stroke::new(1.0, pal.border_strong),
                                 );
                                 p.text(
                                     egui::Pos2::new(track_rect.min.x + 10.0, cy),
                                     egui::Align2::CENTER_CENTER,
                                     "‹",
                                     egui::FontId::proportional(13.0),
-                                    theme::TEXT_DIM,
+                                    pal.text_dim,
                                 );
                                 p.text(
                                     egui::Pos2::new(track_rect.max.x - 10.0, cy),
                                     egui::Align2::CENTER_CENTER,
                                     "›",
                                     egui::FontId::proportional(13.0),
-                                    theme::TEXT_DIM,
+                                    pal.text_dim,
                                 );
                                 let max_travel = (track_rect.width() * 0.5 - 14.0).max(1.0);
                                 let thumb_x = cx + bar_slider_norm * max_travel;
-                                let thumb_color = if bar_select_mode {
-                                    Color32::from_rgb(80, 165, 255)
-                                } else if track_resp.dragged() {
-                                    theme::ACCENT
+                                let thumb_color = if bar_select_mode || track_resp.dragged() {
+                                    pal.accent
                                 } else {
-                                    Color32::from_rgb(200, 210, 228)
+                                    pal.text_muted
                                 };
                                 p.circle_filled(egui::Pos2::new(thumb_x, cy), 10.5, thumb_color);
 
                                 // 3. Select toggle (holds selection anchor while sliding or tapping arrows)
                                 let sel_btn = if bar_select_mode {
-                                    egui::Button::new(RichText::new("Select").size(12.5).strong().color(Color32::WHITE))
-                                        .fill(theme::ACCENT)
+                                    egui::Button::new(RichText::new("Select").size(12.5).strong().color(pal.text_on_accent))
+                                        .fill(pal.accent)
                                         .min_size(egui::vec2(58.0, btn_h))
                                 } else {
-                                    egui::Button::new(RichText::new("Select").size(12.5))
+                                    egui::Button::new(RichText::new("Select").size(12.5).color(pal.text))
+                                        .fill(pal.pill_bg)
                                         .min_size(egui::vec2(58.0, btn_h))
                                 };
                                 if ui.add(sel_btn).clicked() {
@@ -2297,7 +2408,7 @@ impl Editor {
                         RichText::new(format!("⏸ Paused at {}:{}", snap.source, snap.line))
                             .strong()
                             .small()
-                            .color(Color32::from_rgb(255, 210, 80)),
+                            .color(pal.warning),
                     );
                     if ui.small_button("▶ Continue").clicked() {
                         rustudio_engine::debugger::resume(rustudio_engine::debugger::StepAction::Continue);
@@ -2319,13 +2430,13 @@ impl Editor {
                             .map(|v| format!("{}={}", v.name, v.value))
                             .collect::<Vec<_>>()
                             .join("  ");
-                        ui.label(RichText::new(summary).monospace().small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(summary).monospace().small().color(pal.text_dim));
                     }
                 } else {
                     ui.label(
                         RichText::new(format!("● Debugger armed ({} bp)", script_bps.len()))
                             .small()
-                            .color(Color32::from_rgb(230, 95, 95)),
+                            .color(pal.danger),
                     );
                     if ui.small_button("⏸ Pause").clicked() {
                         rustudio_engine::debugger::request_pause_next();
@@ -2343,15 +2454,23 @@ impl Editor {
             .id_salt(("script_scroll", r))
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    // Line numbers.
+                    // Line numbers + active line indicator.
+                    let active_line_1based: Option<usize> = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                        .and_then(|st| st.cursor.char_range())
+                        .map(|cr| {
+                            let idx = cr.primary.index.0.min(buf.text.chars().count());
+                            buf.text.chars().take(idx).filter(|&c| c == '\n').count() + 1
+                        });
                     let lines = buf.text.split('\n').count().max(1);
                     let digits = lines.to_string().len().max(2);
                     let mut gutter = LayoutJob::default();
                     for n in 1..=lines {
                         let c = if Some(n) == error_line {
-                            theme::ERROR
+                            pal.danger
+                        } else if Some(n) == active_line_1based {
+                            pal.text
                         } else {
-                            theme::TEXT_DIM
+                            pal.text_dim
                         };
                         let nl = if n == lines { "" } else { "\n" };
                         gutter.append(
@@ -2370,8 +2489,22 @@ impl Editor {
                         egui::vec2(galley.size().x + 10.0 + bp_pad, galley.size().y.max(row_h)),
                         egui::Sense::click(),
                     );
-                    ui.painter().rect_filled(rect, 0.0, theme::PANEL_DARK);
+                    ui.painter().rect_filled(rect, 0.0, pal.script_gutter);
+                    ui.painter().line_segment(
+                        [rect.right_top(), rect.right_bottom()],
+                        Stroke::new(1.0, pal.border_subtle),
+                    );
                     let line_h = (galley.size().y / lines as f32).max(row_h);
+                    if let Some(al) = active_line_1based {
+                        if al >= 1 && al <= lines {
+                            let ly = rect.min.y + 2.0 + (al as f32 - 1.0) * line_h;
+                            let hl_rect = egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x, ly),
+                                egui::vec2(ui.available_width().max(rect.width()), line_h),
+                            );
+                            ui.painter().rect_filled(hl_rect, 0.0, pal.script_line_highlight);
+                        }
+                    }
                     if gutter_resp.clicked() {
                         if let Some(pos) = gutter_resp.interact_pointer_pos() {
                             let clicked_line = (((pos.y - rect.min.y - 2.0) / line_h).floor() as isize + 1)
@@ -2385,7 +2518,7 @@ impl Editor {
                             ui.painter().circle_filled(
                                 egui::pos2(rect.min.x + 8.0, cy),
                                 4.5,
-                                Color32::from_rgb(228, 66, 66),
+                                pal.danger,
                             );
                         }
                     }
@@ -2399,13 +2532,13 @@ impl Editor {
                             ];
                             ui.painter().add(egui::Shape::convex_polygon(
                                 tri,
-                                Color32::from_rgb(255, 212, 64),
+                                pal.warning,
                                 egui::Stroke::NONE,
                             ));
                         }
                     }
                     ui.painter()
-                        .galley(rect.min + egui::vec2(4.0 + bp_pad, 2.0), galley, theme::TEXT_DIM);
+                        .galley(rect.min + egui::vec2(4.0 + bp_pad, 2.0), galley, pal.text_dim);
 
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
@@ -2523,8 +2656,9 @@ impl Editor {
                 .fixed_pos(egui::pos2(x, y))
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style())
-                        .fill(theme::PANEL)
-                        .stroke(Stroke::new(1.0, theme::DIVIDER))
+                        .fill(pal.popup_bg)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(6.0)
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_min_width(popup_w);
@@ -2543,9 +2677,9 @@ impl Editor {
                                         );
                                         if is_sel || resp.hovered() {
                                             let fill = if is_sel {
-                                                theme::ACCENT.linear_multiply(0.32)
+                                                pal.selection
                                             } else {
-                                                theme::PANEL_DARK
+                                                pal.hover
                                             };
                                             ui.painter().rect_filled(rect, 4.0, fill);
                                         }
@@ -2557,7 +2691,12 @@ impl Editor {
                                         ui.painter().rect_filled(
                                             badge_rect,
                                             3.0,
-                                            badge_color.linear_multiply(0.22),
+                                            Color32::from_rgba_unmultiplied(
+                                                badge_color.r(),
+                                                badge_color.g(),
+                                                badge_color.b(),
+                                                if pal.is_light { 36 } else { 56 },
+                                            ),
                                         );
                                         ui.painter().text(
                                             badge_rect.center(),
@@ -2572,7 +2711,7 @@ impl Editor {
                                             egui::Align2::LEFT_CENTER,
                                             &item.label,
                                             FontId::monospace(13.0),
-                                            if is_sel { Color32::WHITE } else { theme::TEXT },
+                                            if is_sel { pal.selection_text } else { pal.text },
                                         );
                                         if !item.detail.is_empty() {
                                             ui.painter().text(
@@ -2580,7 +2719,7 @@ impl Editor {
                                                 egui::Align2::RIGHT_CENTER,
                                                 &item.detail,
                                                 FontId::proportional(10.5),
-                                                theme::TEXT_DIM,
+                                                if is_sel { pal.selection_text } else { pal.text_dim },
                                             );
                                         }
                                         if resp.clicked() {
@@ -3030,5 +3169,91 @@ mod tests {
         assert_eq!(tm, "  -- local a = 1\n  -- local b = 2\n  local c = 3");
         let (tm2, _, _) = toggle_comment_lines(&tm, mlo, mhi);
         assert_eq!(tm2, multi);
+    }
+
+    #[test]
+    fn highlights_const_and_contextual_export() {
+        let src = "export const MAX = 10
+export local x = 1
+export function foo()
+end
+export type Foo = number
+local export = 5
+print(m.export)";
+        let toks: Vec<(&str, Tok)> = tokenize(src)
+            .into_iter()
+            .map(|(r, k)| (&src[r], k))
+            .filter(|(s, _)| !s.trim().is_empty())
+            .collect();
+
+        // First 4 `export` occurrences (before const/local/function/type) must be Tok::Keyword.
+        let export_toks: Vec<Tok> = toks
+            .iter()
+            .filter(|(s, _)| *s == "export")
+            .map(|(_, k)| *k)
+            .collect();
+        assert_eq!(
+            export_toks,
+            vec![
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Plain,
+                Tok::Plain,
+            ]
+        );
+        assert!(toks.iter().any(|(s, k)| *s == "const" && *k == Tok::Keyword));
+    }
+
+    #[test]
+    fn auto_close_if_local_while_local_and_export_function() {
+        // `if local x = foo() then`
+        let (t, _) = apply_auto_edit(
+            "if local x = foo() then",
+            23,
+            "if local x = foo() then
+",
+            24,
+        )
+        .unwrap();
+        assert_eq!(t, "if local x = foo() then
+    
+end");
+
+        // `elseif local y = bar() then` should NOT insert another `end`
+        assert!(line_block_closer("elseif local y = bar() then").is_none());
+
+        // `while local item = next() do`
+        let (t, _) = apply_auto_edit(
+            "while local item = next() do",
+            28,
+            "while local item = next() do
+",
+            29,
+        )
+        .unwrap();
+        assert_eq!(t, "while local item = next() do
+    
+end");
+
+        // `export function greet(name)`
+        let (t, _) = apply_auto_edit(
+            "export function greet(name)",
+            27,
+            "export function greet(name)
+",
+            28,
+        )
+        .unwrap();
+        assert_eq!(t, "export function greet(name)
+    
+end");
+
+        // `if local` expression should not unbalance block_balance
+        let expr_src = "local v = if local x = opt then x else 0
+if ok then
+end";
+        assert_eq!(block_balance(expr_src), (0, 0));
     }
 }

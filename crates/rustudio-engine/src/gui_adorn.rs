@@ -25,10 +25,25 @@ pub(super) fn is_adornment(class: &str) -> bool {
 
 fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
     let ad = match d.prop(a, "Adornee") {
-        Some(Variant::Ref(r)) if d.exists(r) => r,
-        _ => return None,
+        Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => r,
+        _ => {
+            let p = d.dom.get_by_ref(a)?.parent();
+            if p.is_some() && d.exists(p) { p } else { return None }
+        }
     };
     let class = d.class_of(ad)?;
+    if class == "Terrain" {
+        return Some((
+            Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ZERO),
+        ));
+    }
+    if class == "Bone" {
+        return Some((rustudio_core::attachment::world(d, ad, true)?, Vec3::ZERO));
+    }
+    if doc::is_a(&class, "Attachment") {
+        return Some((rustudio_core::attachment::world(d, ad, false)?, Vec3::ZERO));
+    }
     if doc::is_a(&class, "BasePart") {
         return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
     }
@@ -51,6 +66,16 @@ fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
     None
 }
 
+fn is_always_on_top(d: &Document, a: Ref) -> bool {
+    if boolp(d, a, "AlwaysOnTop", false) {
+        return true;
+    }
+    let always_val = doc::enum_item_by_name("AdornShading", "AlwaysOnTop")
+        .map(|(_, v)| v)
+        .unwrap_or(4);
+    enum_u32(d.prop(a, "Shading")) == Some(always_val)
+}
+
 fn then(a: &Xform, b: &Xform) -> Xform {
     Xform { pos: a.apply(b.pos), rot: a.rot * b.rot }
 }
@@ -71,6 +96,7 @@ impl Gui {
             }
             list.extend(self.adorn_pg_order.iter().flatten().copied().filter(|r| d.exists(*r)));
         }
+        list.sort_by_key(|&a| (is_always_on_top(d, a), num(d, a, "ZIndex", 0.0) as i32));
         let proj = |p: Vec3| cam.project(rect, p);
         for a in list {
             let Some(class) = d.class_of(a) else { continue };
@@ -282,9 +308,162 @@ impl Gui {
                             };
                             boxed(s, Vec3::ZERO)
                         }
-                        "CylinderHandleAdornment" | "ConeHandleAdornment" => {
-                            let r = num(d, a, "Radius", 1.0);
-                            boxed(Vec3::new(r * 2.0, r * 2.0, num(d, a, "Height", 1.0)), Vec3::ZERO)
+                        "CylinderHandleAdornment" => {
+                            let r = num(d, a, "Radius", 1.0).max(0.0);
+                            let inner_r = num(d, a, "InnerRadius", 0.0).max(0.0);
+                            let h = num(d, a, "Height", 1.0).max(0.0);
+                            let angle_deg = num(d, a, "Angle", 360.0).clamp(0.0, 360.0);
+                            if r > 1e-5 && inner_r < r - 1e-5 && angle_deg > 1e-4 {
+                                let hz = h * 0.5;
+                                let mut polys: Vec<Vec<Vec3>> = Vec::new();
+                                if inner_r > 1e-4 || angle_deg < 359.9 {
+                                    let segs = ((angle_deg / 360.0 * 32.0).ceil() as usize).clamp(4, 36);
+                                    let angle_rad = angle_deg.to_radians();
+                                    let pt = |rad: f32, t: f32, z: f32| {
+                                        base.apply(Vec3::new(rad * t.cos(), rad * t.sin(), z))
+                                    };
+                                    let c_top = base.apply(Vec3::new(0.0, 0.0, hz));
+                                    let c_bot = base.apply(Vec3::new(0.0, 0.0, -hz));
+                                    for i in 0..segs {
+                                        let t0 = (i as f32 / segs as f32) * angle_rad;
+                                        let t1 = ((i + 1) as f32 / segs as f32) * angle_rad;
+                                        let o0_top = pt(r, t0, hz);
+                                        let o1_top = pt(r, t1, hz);
+                                        let o0_bot = pt(r, t0, -hz);
+                                        let o1_bot = pt(r, t1, -hz);
+                                        if h > 1e-4 {
+                                            polys.push(vec![o0_bot, o1_bot, o1_top, o0_top]);
+                                        }
+                                        if inner_r > 1e-4 {
+                                            let i0_top = pt(inner_r, t0, hz);
+                                            let i1_top = pt(inner_r, t1, hz);
+                                            let i0_bot = pt(inner_r, t0, -hz);
+                                            let i1_bot = pt(inner_r, t1, -hz);
+                                            if h > 1e-4 {
+                                                polys.push(vec![i1_bot, i0_bot, i0_top, i1_top]);
+                                            }
+                                            polys.push(vec![i0_top, o0_top, o1_top, i1_top]);
+                                            polys.push(vec![i1_bot, o1_bot, o0_bot, i0_bot]);
+                                        } else {
+                                            polys.push(vec![c_top, o0_top, o1_top]);
+                                            polys.push(vec![c_bot, o1_bot, o0_bot]);
+                                        }
+                                    }
+                                    if angle_deg < 359.9 && h > 1e-4 {
+                                        polys.push(vec![
+                                            pt(inner_r, 0.0, -hz),
+                                            pt(r, 0.0, -hz),
+                                            pt(r, 0.0, hz),
+                                            pt(inner_r, 0.0, hz),
+                                        ]);
+                                        polys.push(vec![
+                                            pt(r, angle_rad, -hz),
+                                            pt(inner_r, angle_rad, -hz),
+                                            pt(inner_r, angle_rad, hz),
+                                            pt(r, angle_rad, hz),
+                                        ]);
+                                    }
+                                } else {
+                                    const SEGS: usize = 24;
+                                    let mut top = Vec::with_capacity(SEGS);
+                                    let mut bot = Vec::with_capacity(SEGS);
+                                    for i in 0..SEGS {
+                                        let t = i as f32 / SEGS as f32 * std::f32::consts::TAU;
+                                        let (cx, sy) = (r * t.cos(), r * t.sin());
+                                        top.push(base.apply(Vec3::new(cx, sy, hz)));
+                                        bot.push(base.apply(Vec3::new(cx, sy, -hz)));
+                                    }
+                                    if h > 1e-4 {
+                                        for i in 0..SEGS {
+                                            let j = (i + 1) % SEGS;
+                                            polys.push(vec![bot[i], bot[j], top[j], top[i]]);
+                                        }
+                                    }
+                                    polys.push(top);
+                                    bot.reverse();
+                                    polys.push(bot);
+                                }
+                                let mut faces: Vec<(f32, Vec<Vec3>)> = polys
+                                    .into_iter()
+                                    .filter(|q| {
+                                        q.len() >= 3 && {
+                                            let n = (q[1] - q[0]).cross(q[2] - q[0]);
+                                            n.dot(cam.pos - q[0]) > 0.0
+                                        }
+                                    })
+                                    .map(|q| {
+                                        let center = q.iter().copied().sum::<Vec3>() / q.len() as f32;
+                                        ((center - cam.pos).length_squared(), q)
+                                    })
+                                    .collect();
+                                faces.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                for (_, q) in faces {
+                                    let p: Option<Vec<Pos2>> = q.iter().map(|v| proj(*v)).collect();
+                                    if let Some(mut p) = p {
+                                        let area: f32 = (0..p.len())
+                                            .map(|i| {
+                                                let (pa, pb) = (p[i], p[(i + 1) % p.len()]);
+                                                pa.x * pb.y - pb.x * pa.y
+                                            })
+                                            .sum();
+                                        if area < 0.0 {
+                                            p.reverse();
+                                        }
+                                        painter.add(Shape::convex_polygon(p, col, Stroke::NONE));
+                                    }
+                                }
+                            }
+                        }
+                        "ConeHandleAdornment" => {
+                            let r = num(d, a, "Radius", 1.0).max(0.0);
+                            let h = num(d, a, "Height", 1.0).max(0.0);
+                            if r > 1e-5 {
+                                const SEGS: usize = 24;
+                                let apex = base.apply(Vec3::new(0.0, 0.0, -h));
+                                let ring: Vec<Vec3> = (0..SEGS)
+                                    .map(|i| {
+                                        let t = i as f32 / SEGS as f32 * std::f32::consts::TAU;
+                                        base.apply(Vec3::new(r * t.cos(), r * t.sin(), 0.0))
+                                    })
+                                    .collect();
+                                let mut polys: Vec<Vec<Vec3>> = Vec::with_capacity(SEGS + 1);
+                                if h > 1e-5 {
+                                    for i in 0..SEGS {
+                                        let j = (i + 1) % SEGS;
+                                        polys.push(vec![ring[i], apex, ring[j]]);
+                                    }
+                                }
+                                polys.push(ring);
+                                let mut faces: Vec<(f32, Vec<Vec3>)> = polys
+                                    .into_iter()
+                                    .filter(|q| {
+                                        q.len() >= 3 && {
+                                            let n = (q[1] - q[0]).cross(q[2] - q[0]);
+                                            n.dot(cam.pos - q[0]) > 0.0
+                                        }
+                                    })
+                                    .map(|q| {
+                                        let center = q.iter().copied().sum::<Vec3>() / q.len() as f32;
+                                        ((center - cam.pos).length_squared(), q)
+                                    })
+                                    .collect();
+                                faces.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                for (_, q) in faces {
+                                    let p: Option<Vec<Pos2>> = q.iter().map(|v| proj(*v)).collect();
+                                    if let Some(mut p) = p {
+                                        let area: f32 = (0..p.len())
+                                            .map(|i| {
+                                                let (pa, pb) = (p[i], p[(i + 1) % p.len()]);
+                                                pa.x * pb.y - pb.x * pa.y
+                                            })
+                                            .sum();
+                                        if area < 0.0 {
+                                            p.reverse();
+                                        }
+                                        painter.add(Shape::convex_polygon(p, col, Stroke::NONE));
+                                    }
+                                }
+                            }
                         }
                         "PyramidHandleAdornment" => {
                             let h = num(d, a, "Height", 1.0);

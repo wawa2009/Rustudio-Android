@@ -104,6 +104,12 @@ impl RepMap {
         self.streaming.is_some()
     }
 
+    pub fn initial_stream_ready(&self) -> bool {
+        self.streaming
+            .as_ref()
+            .is_none_or(|s| s.ready || (s.initial_stream_delivered() && self.queue.is_empty()))
+    }
+
     pub fn set_streaming_spawn(&mut self, position: glam::Vec3) {
         if let Some(state) = &mut self.streaming {
             state.spawn_focus = Some(position);

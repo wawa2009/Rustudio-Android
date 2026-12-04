@@ -22,7 +22,6 @@ use crate::terrain_brush::{self as brush, BrushOp, FlattenMode, Pivot, PlaneLock
 use crate::terrain_gen::{self as gen, Biome};
 use rustudio_core::terrain_region::{self as region, Region, Rot};
 use crate::terrain_ui::{self as tui, Seg, TileIcon};
-use rustudio_engine::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -74,20 +73,27 @@ impl Tool {
     /// Studio's tile icons are white line art with one coloured mark;
     /// these are Tabler glyphs in the same spirit (no Roblox art shipped).
     fn icon(self) -> TileIcon {
-        let green = Color32::from_rgb(52, 214, 120);
+        let pal = crate::studio_ui::theme::current();
+        let green = pal.success;
+        let red = pal.danger;
+        let purple = if pal.is_light {
+            Color32::from_rgb(122, 68, 212)
+        } else {
+            Color32::from_rgb(160, 110, 255)
+        };
         let (icon, mark) = match self {
-            Tool::Import => ("mountain", Some(("arrow-narrow-left", Color32::WHITE))),
+            Tool::Import => ("mountain", Some(("arrow-narrow-left", pal.text))),
             Tool::Generate => ("mountain", Some(("arrow-narrow-up", green))),
-            Tool::Clear => ("mountain", Some(("eraser", Color32::from_rgb(240, 96, 110)))),
+            Tool::Clear => ("mountain", Some(("eraser", red))),
             Tool::Select => ("pointer-filled", None),
             Tool::Transform => ("vector-bezier", None),
             Tool::Fill => ("bucket-droplet", None),
             Tool::SeaLevel => ("ripple", None),
             Tool::Draw => ("mountain", Some(("plus", green))),
             Tool::Sculpt => ("arrow-big-up-lines", Some(("", green))),
-            Tool::Smooth => ("hemisphere", Some(("diamond-filled", Color32::from_rgb(160, 110, 255)))),
+            Tool::Smooth => ("hemisphere", Some(("diamond-filled", purple))),
             Tool::Paint => ("mountain", Some(("brush", green))),
-            Tool::Flatten => ("box-align-bottom", Some(("mountain", Color32::from_rgb(240, 96, 110)))),
+            Tool::Flatten => ("box-align-bottom", Some(("mountain", red))),
         };
         TileIcon { icon, mark: mark.filter(|m| !m.0.is_empty()) }
     }
@@ -459,7 +465,7 @@ impl Editor {
         }
         if !allowed {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("   Stop the game to edit terrain.").color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("   Stop the game to edit terrain.").color(crate::studio_ui::theme::current().text_dim));
         }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.add_enabled_ui(allowed, |ui| {
@@ -1814,12 +1820,13 @@ impl Editor {
         let sea = tool == Tool::SeaLevel;
         let handles = self.region_handles(rect, tool);
         let hovered = pointer.and_then(|p| region_handle_at(&handles, p));
+        let pal = crate::studio_ui::theme::current();
         if let Some(b) = self.tool_box(tool) {
-            // Studio's region: a translucent blue box with white edges.
+            // Studio's region: a translucent accent/sky box over the 3D viewport.
             let fill = if tool == Tool::Transform {
-                Color32::from_rgba_unmultiplied(40, 90, 255, 40)
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 44)
             } else {
-                Color32::from_rgba_unmultiplied(180, 225, 255, 28)
+                Color32::from_rgba_unmultiplied(pal.info.r(), pal.info.g(), pal.info.b(), 32)
             };
             let edges = box_edges(&self.game.cam, rect, &b);
             if self.game.cam.project(rect, b.center()).is_some() {
@@ -1829,7 +1836,7 @@ impl Editor {
                     painter.add(egui::Shape::convex_polygon(hull, fill, Stroke::NONE));
                 }
             }
-            let edge = if tool == Tool::Transform { Color32::from_rgb(40, 90, 255) } else { Color32::WHITE };
+            let edge = if tool == Tool::Transform { pal.accent } else { Color32::WHITE };
             for [a, c] in edges {
                 painter.line_segment([a, c], Stroke::new(1.0, edge));
             }
@@ -1840,7 +1847,7 @@ impl Editor {
                 RegionHandle::Face(a, _) | RegionHandle::Arrow(a, _) | RegionHandle::Ring(a) => *a,
             };
             let col = if hovered == Some(*h) || active == Some(*h) {
-                Color32::from_rgb(255, 214, 92)
+                pal.warning
             } else {
                 crate::viewport::AXIS_COLORS[axis]
             };

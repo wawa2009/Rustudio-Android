@@ -28,7 +28,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// (package, folder it unpacks into, relative to the Studio root).
 const PACKAGES: &[(&str, &str)] = &[
@@ -80,11 +80,17 @@ fn missing_packages(root: &Path) -> Vec<(&'static str, &'static str)> {
 
 /// Fetches `missing_packages` into an installed `root` of `version`.
 fn install_missing_packages(agent: &ureq::Agent, version: &str, root: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
-    for (pkg, sub) in missing_packages(root) {
-        progress(&format!("downloading {pkg}"));
+    let missing = missing_packages(root);
+    let total = missing.len();
+    if total > 0 && PACKAGES_TOTAL.load(Ordering::Relaxed) == 0 {
+        reset_progress(total as u32);
+    }
+    for (i, (pkg, sub)) in missing.into_iter().enumerate() {
+        progress(&format!("downloading {pkg} ({}/{total})", i + 1));
         let done = root.join(format!(".done-{pkg}"));
-        install_package(agent, version, pkg, &root.join(sub), &done)?;
+        install_package(agent, version, pkg, &root.join(sub), &done, progress)?;
         let _ = std::fs::remove_file(done);
+        PACKAGES_DONE.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -271,23 +277,26 @@ pub fn spawn_background_install_if_missing() {
                                 }
                             }
                         }
+                        let upgrade_progress = |msg: &str| {
+                            set_download_status(DownloadUiStatus::Downloading(msg.to_string()));
+                        };
                         if need_ui {
-                            set_download_status(DownloadUiStatus::Downloading("Downloading Studio UI textures…".into()));
-                            if let Err(e) = install_studio_ui_textures(&a, &version, &root) {
+                            upgrade_progress("Downloading Studio UI textures…");
+                            if let Err(e) = install_studio_ui_textures(&a, &version, &root, &upgrade_progress) {
                                 post(true, format!("Couldn't download Studio's UI textures: {e}"));
                                 first_err.get_or_insert(e);
                             }
                         }
                         if need_vs {
-                            set_download_status(DownloadUiStatus::Downloading("Downloading Studio View Selector…".into()));
-                            if let Err(e) = install_view_selector(&a, &version, &root) {
+                            upgrade_progress("Downloading Studio View Selector…");
+                            if let Err(e) = install_view_selector(&a, &version, &root, &upgrade_progress) {
                                 post(true, format!("Couldn't download Studio's View Selector: {e}"));
                                 first_err.get_or_insert(e);
                             }
                         }
                         if need_lp {
-                            set_download_status(DownloadUiStatus::Downloading("Downloading Studio LuaPackages assets…".into()));
-                            if let Err(e) = install_lua_package_assets(&a, &version, &root) {
+                            upgrade_progress("Downloading Studio LuaPackages assets…");
+                            if let Err(e) = install_lua_package_assets(&a, &version, &root, &upgrade_progress) {
                                 post(true, format!("Couldn't download Studio's LuaPackages assets: {e}"));
                                 first_err.get_or_insert(e);
                             }
@@ -324,9 +333,18 @@ pub fn spawn_background_install_if_missing() {
         set_download_status(DownloadUiStatus::Downloading("Connecting to Roblox CDN…".into()));
         post(false, "No Roblox Studio install found: downloading Studio's built-in content (default character, player scripts, fonts, textures, sounds, the CoreScripts' icon font; about 70 MB) from Roblox's CDN…".into());
         let step = |s: &str| {
-            set_download_status(DownloadUiStatus::Downloading(format!("Studio content: {s}")));
-            if s.starts_with("downloading ") || (s.starts_with("fetching ") && !s.starts_with("fetching legacy ")) {
-                post(false, format!("Studio content: {s}…"));
+            let ui_text = if s.starts_with("Retrying ") || s.starts_with("Resuming ") {
+                s.to_string()
+            } else {
+                format!("Studio content: {s}")
+            };
+            set_download_status(DownloadUiStatus::Downloading(ui_text));
+            if s.starts_with("downloading ")
+                || s.starts_with("Retrying ")
+                || s.starts_with("Resuming ")
+                || (s.starts_with("fetching ") && !s.starts_with("fetching legacy "))
+            {
+                post(false, format!("Studio content: {s}"));
             } else if s.starts_with("ready") || s.starts_with("couldn't ") {
                 post(false, format!("Studio content: {s}"));
             }
@@ -364,22 +382,30 @@ pub fn spawn_background_install_if_missing() {
     });
 }
 
-const MAX_PACKAGE_ATTEMPTS: u32 = 6;
+const MAX_PACKAGE_ATTEMPTS: u32 = 5;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
+const READ_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn agent() -> ureq::Agent {
-    // Streaming download agent: no global/body timeout so large packages like
-    // BuiltInPlugins.zip are never killed mid-transfer on slow mobile links,
-    // while resolve/connect/response/per-read timeouts still catch dead sockets.
+    // Streaming download agent tuned for slow/flaky mobile networks:
+    // - No global/body timeout so large packages like BuiltInPlugins.zip are
+    //   never killed mid-transfer on slow cellular links.
+    // - Generous connect (20s), response-header (45s), and per-read (60s)
+    //   timeouts to tolerate mobile stalls while still catching dead sockets.
+    // - max_idle_connections_per_host(0) prevents reusing stale half-closed
+    //   keep-alive sockets across CDN zip downloads (a common trigger of
+    //   "Peer disconnected" on mobile CGNAT and CDNs).
     static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         let config = ureq::Agent::config_builder()
-            .timeout_resolve(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(READ_CHUNK_TIMEOUT))
             .timeout_recv_body(None)
             .timeout_global(None)
-            .max_idle_connections_per_host(4)
+            .max_idle_connections_per_host(0)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build();
         rustudio_account::http::agent(config)
@@ -391,12 +417,12 @@ fn agent() -> ureq::Agent {
 fn meta_agent() -> ureq::Agent {
     static META_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         let config = ureq::Agent::config_builder()
-            .timeout_resolve(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_per_read(Some(Duration::from_secs(30)))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .max_idle_connections_per_host(4)
+            .timeout_global(Some(Duration::from_secs(45)))
+            .max_idle_connections_per_host(0)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build();
         rustudio_account::http::agent(config)
@@ -404,28 +430,74 @@ fn meta_agent() -> ureq::Agent {
     META_AGENT.clone()
 }
 
-fn sub_bytes_done(delta: u64) {
+fn sub_atomic_u64(counter: &AtomicU64, delta: u64) {
     if delta == 0 {
         return;
     }
-    let mut cur = BYTES_DONE.load(Ordering::Relaxed);
+    let mut cur = counter.load(Ordering::Relaxed);
     loop {
         let next = cur.saturating_sub(delta);
-        match BYTES_DONE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
     }
 }
 
+fn sub_bytes_done(delta: u64) {
+    sub_atomic_u64(&BYTES_DONE, delta);
+}
+
+fn sub_bytes_total(delta: u64) {
+    sub_atomic_u64(&BYTES_TOTAL, delta);
+}
+
+/// Deterministic exponential backoff schedule: 1s, 2s, 4s, 8s (capped at 8s).
+fn retry_backoff_base(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(3);
+    Duration::from_secs(1u64 << shift)
+}
+
 fn retry_backoff_delay(attempt: u32) -> Duration {
-    // Exponential backoff: 1s, 2s, 4s, 8s, 16s + 0..500ms jitter.
-    let base_secs = 1u64 << attempt.saturating_sub(1).min(4);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let jitter_ms = (nanos % 500) as u64;
-    Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms)
+    retry_backoff_base(attempt)
+}
+
+#[derive(Debug, Clone)]
+struct DownloadError {
+    message: String,
+    retryable: bool,
+}
+
+impl DownloadError {
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
+fn is_transient_status(code: u16) -> bool {
+    matches!(code, 408 | 416 | 429 | 500..=599)
+}
+
+fn is_transient_ureq_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Protocol(_) => true,
+        ureq::Error::StatusCode(code) => is_transient_status(*code),
+        _ => false,
+    }
 }
 
 fn write_marker_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -456,11 +528,12 @@ fn download_to_part_once(
     url: &str,
     part_path: &Path,
     force_close: bool,
-    total_registered: &mut bool,
+    total_registered: &mut u64,
     bytes_counted: &mut u64,
-) -> Result<(), String> {
+) -> Result<(), DownloadError> {
     if let Some(dir) = part_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| DownloadError::fatal(format!("{}: {e}", dir.display())))?;
     }
     let existing = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
     let mut req = agent.get(url);
@@ -474,18 +547,28 @@ fn download_to_part_once(
         Ok(r) => r,
         Err(ureq::Error::StatusCode(416)) => {
             if existing > 0 {
-                if let Ok(total) = content_length(&meta_agent(), url) {
+                if let Ok(total) = content_length_once(agent, url) {
                     if existing == total {
                         return Ok(());
                     }
                 }
             }
-            let _ = File::create(part_path);
+            let _ = std::fs::remove_file(part_path);
             sub_bytes_done(*bytes_counted);
             *bytes_counted = 0;
-            return Err(format!("{url}: HTTP 416 Range Not Satisfiable"));
+            sub_bytes_total(*total_registered);
+            *total_registered = 0;
+            return Err(DownloadError::retryable(format!(
+                "{url}: HTTP 416 Range Not Satisfiable"
+            )));
         }
-        Err(e) => return Err(format!("{url}: {e}")),
+        Err(e) => {
+            let retryable = is_transient_ureq_error(&e);
+            return Err(DownloadError {
+                message: format!("{url}: {e}"),
+                retryable,
+            });
+        }
     };
 
     let status = resp.status().as_u16();
@@ -501,39 +584,53 @@ fn download_to_part_once(
                 .headers()
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| format!("{url}: HTTP 206 missing Content-Range"))?;
+                .ok_or_else(|| {
+                    let _ = std::fs::remove_file(part_path);
+                    sub_bytes_done(*bytes_counted);
+                    *bytes_counted = 0;
+                    sub_bytes_total(*total_registered);
+                    *total_registered = 0;
+                    DownloadError::retryable(format!("{url}: HTTP 206 missing Content-Range"))
+                })?;
             let Some(range_total) = parse_content_range_total(cr, existing) else {
-                return Err(format!(
+                let _ = std::fs::remove_file(part_path);
+                sub_bytes_done(*bytes_counted);
+                *bytes_counted = 0;
+                sub_bytes_total(*total_registered);
+                *total_registered = 0;
+                return Err(DownloadError::retryable(format!(
                     "{url}: unexpected Content-Range '{cr}' (expected 'bytes {existing}-...')"
-                ));
+                )));
             };
             let expected_total = range_total
                 .or_else(|| resp_content_len.map(|cl| existing.saturating_add(cl)));
-            if !*total_registered {
+            if *total_registered == 0 {
                 if let Some(rem) = expected_total
                     .map(|t| t.saturating_sub(existing))
                     .or(resp_content_len)
                 {
                     BYTES_TOTAL.fetch_add(rem, Ordering::Relaxed);
-                    *total_registered = true;
+                    *total_registered = rem;
                 }
             }
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(part_path)
-                .map_err(|e| format!("{}: {e}", part_path.display()))?;
+                .map_err(|e| DownloadError::fatal(format!("{}: {e}", part_path.display())))?;
             (file, existing, expected_total)
         }
         200 => {
-            if existing > 0 && *bytes_counted > 0 {
+            if existing > 0 {
                 sub_bytes_done(*bytes_counted);
                 *bytes_counted = 0;
+                sub_bytes_total(*total_registered);
+                *total_registered = 0;
             }
-            if !*total_registered {
+            if *total_registered == 0 {
                 if let Some(len) = resp_content_len {
                     BYTES_TOTAL.fetch_add(len, Ordering::Relaxed);
-                    *total_registered = true;
+                    *total_registered = len;
                 }
             }
             let file = OpenOptions::new()
@@ -541,10 +638,15 @@ fn download_to_part_once(
                 .write(true)
                 .truncate(true)
                 .open(part_path)
-                .map_err(|e| format!("{}: {e}", part_path.display()))?;
+                .map_err(|e| DownloadError::fatal(format!("{}: {e}", part_path.display())))?;
             (file, 0u64, resp_content_len)
         }
-        other => return Err(format!("{url}: unexpected HTTP {other}")),
+        other => {
+            return Err(DownloadError {
+                message: format!("{url}: unexpected HTTP {other}"),
+                retryable: is_transient_status(other),
+            });
+        }
     };
 
     let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, file);
@@ -556,47 +658,75 @@ fn download_to_part_once(
             Ok(n) => {
                 writer
                     .write_all(&buf[..n])
-                    .map_err(|e| format!("{}: {e}", part_path.display()))?;
+                    .map_err(|e| DownloadError::fatal(format!("{}: {e}", part_path.display())))?;
                 cur_len += n as u64;
                 BYTES_DONE.fetch_add(n as u64, Ordering::Relaxed);
                 *bytes_counted += n as u64;
                 if cur_len > (1 << 30) {
                     let _ = writer.flush();
-                    return Err(format!("{url}: response exceeded 1 GiB limit"));
+                    return Err(DownloadError::fatal(format!(
+                        "{url}: response exceeded 1 GiB limit"
+                    )));
                 }
             }
             Err(e) => {
                 let _ = writer.flush();
-                return Err(format!("{url}: {e}"));
+                return Err(DownloadError::retryable(format!("{url}: {e}")));
             }
         }
     }
     writer
         .flush()
-        .map_err(|e| format!("{}: {e}", part_path.display()))?;
+        .map_err(|e| DownloadError::fatal(format!("{}: {e}", part_path.display())))?;
     if let Some(expected) = expected_total {
         if cur_len < expected {
-            return Err(format!("{url}: premature EOF ({cur_len}/{expected} bytes)"));
+            return Err(DownloadError::retryable(format!(
+                "{url}: premature EOF ({cur_len}/{expected} bytes)"
+            )));
         }
     }
     Ok(())
 }
 
-fn download_and_unpack_with_retry<F>(
+fn format_retry_progress(label: &str, next_attempt: u32, partial_bytes: u64) -> String {
+    if partial_bytes > 0 {
+        format!(
+            "Retrying {label} ({next_attempt}/{MAX_PACKAGE_ATTEMPTS}, {:.1} MB)…",
+            partial_bytes as f64 / 1_048_576.0
+        )
+    } else {
+        format!("Retrying {label} ({next_attempt}/{MAX_PACKAGE_ATTEMPTS})…")
+    }
+}
+
+fn download_and_unpack_with_retry_impl<F, S>(
     agent: &ureq::Agent,
     url: &str,
+    label: &str,
     part_path: &Path,
+    progress: &(dyn Fn(&str) + Sync),
+    mut sleep_fn: S,
     mut unpack: F,
 ) -> Result<(), String>
 where
     F: FnMut(&mut File) -> Result<(), String>,
+    S: FnMut(Duration),
 {
-    let mut total_registered = false;
+    let mut total_registered = 0u64;
     let mut bytes_counted = 0u64;
     let mut last_err = String::new();
     for attempt in 1..=MAX_PACKAGE_ATTEMPTS {
-        let force_close = attempt > 1;
-        if let Err(e) = download_to_part_once(
+        let force_close = true;
+        if attempt > 1 {
+            let existing = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+            if existing > 0 {
+                progress(&format!(
+                    "Resuming {label} ({attempt}/{MAX_PACKAGE_ATTEMPTS}, {:.1} MB)…",
+                    existing as f64 / 1_048_576.0
+                ));
+            }
+        }
+        if let Err(err) = download_to_part_once(
             agent,
             url,
             part_path,
@@ -606,9 +736,11 @@ where
         ) {
             // Preserve .part file across transient network failures so the next
             // attempt resumes via HTTP Range.
-            last_err = e;
-            if attempt < MAX_PACKAGE_ATTEMPTS {
-                std::thread::sleep(retry_backoff_delay(attempt));
+            last_err = err.message;
+            if err.retryable && attempt < MAX_PACKAGE_ATTEMPTS {
+                let partial_bytes = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+                progress(&format_retry_progress(label, attempt + 1, partial_bytes));
+                sleep_fn(retry_backoff_delay(attempt));
                 continue;
             }
             return Err(last_err);
@@ -624,8 +756,116 @@ where
                 let _ = std::fs::remove_file(part_path);
                 sub_bytes_done(bytes_counted);
                 bytes_counted = 0;
+                sub_bytes_total(total_registered);
+                total_registered = 0;
                 last_err = e;
                 if attempt < MAX_PACKAGE_ATTEMPTS {
+                    progress(&format_retry_progress(label, attempt + 1, 0));
+                    sleep_fn(retry_backoff_delay(attempt));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn download_and_unpack_with_retry<F>(
+    agent: &ureq::Agent,
+    url: &str,
+    label: &str,
+    part_path: &Path,
+    progress: &(dyn Fn(&str) + Sync),
+    unpack: F,
+) -> Result<(), String>
+where
+    F: FnMut(&mut File) -> Result<(), String>,
+{
+    download_and_unpack_with_retry_impl(
+        agent,
+        url,
+        label,
+        part_path,
+        progress,
+        std::thread::sleep,
+        unpack,
+    )
+}
+
+fn get_once(
+    agent: &ureq::Agent,
+    url: &str,
+    range: Option<(u64, u64)>,
+) -> Result<Vec<u8>, DownloadError> {
+    let mut req = agent.get(url).header("Connection", "close");
+    if let Some((a, b)) = range {
+        req = req.header("Range", &format!("bytes={a}-{b}"));
+    }
+    let mut resp = req.call().map_err(|e| DownloadError {
+        retryable: is_transient_ureq_error(&e),
+        message: format!("{url}: {e}"),
+    })?;
+    if range.is_some() && resp.status().as_u16() != 206 {
+        let code = resp.status().as_u16();
+        return Err(DownloadError {
+            message: format!("{url}: no range support (HTTP {code})"),
+            retryable: is_transient_status(code),
+        });
+    }
+    let expected_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(len) = expected_len {
+        BYTES_TOTAL.fetch_add(len, Ordering::Relaxed);
+    }
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                BYTES_DONE.fetch_add(n as u64, Ordering::Relaxed);
+                if out.len() > (1 << 30) {
+                    return Err(DownloadError::fatal(format!(
+                        "{url}: response exceeded 1 GiB limit"
+                    )));
+                }
+            }
+            Err(e) => {
+                sub_bytes_done(out.len() as u64);
+                if let Some(len) = expected_len {
+                    sub_bytes_total(len);
+                }
+                return Err(DownloadError::retryable(format!("{url}: {e}")));
+            }
+        }
+    }
+    if let Some(expected) = expected_len {
+        if (out.len() as u64) < expected {
+            sub_bytes_done(out.len() as u64);
+            sub_bytes_total(expected);
+            return Err(DownloadError::retryable(format!(
+                "{url}: premature EOF ({}/{expected} bytes)",
+                out.len()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_PACKAGE_ATTEMPTS {
+        match get_once(agent, url, range) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                last_err = err.message;
+                if err.retryable && attempt < MAX_PACKAGE_ATTEMPTS {
                     std::thread::sleep(retry_backoff_delay(attempt));
                     continue;
                 }
@@ -636,47 +876,38 @@ where
     Err(last_err)
 }
 
-fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
-    let mut req = agent.get(url);
-    if let Some((a, b)) = range {
-        req = req.header("Range", &format!("bytes={a}-{b}"));
-    }
-    let mut resp = req.call().map_err(|e| format!("{url}: {e}"))?;
-    if range.is_some() && resp.status().as_u16() != 206 {
-        return Err(format!("{url}: no range support (HTTP {})", resp.status()));
-    }
-    if let Some(len) = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        BYTES_TOTAL.fetch_add(len, Ordering::Relaxed);
-    }
-    let mut reader = resp.body_mut().as_reader();
-    let mut out = Vec::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        BYTES_DONE.fetch_add(n as u64, Ordering::Relaxed);
-        if out.len() > (1 << 30) {
-            return Err(format!("{url}: response exceeded 1 GiB limit"));
-        }
-    }
-    Ok(out)
-}
-
-fn content_length(agent: &ureq::Agent, url: &str) -> Result<u64, String> {
-    let resp = agent.head(url).call().map_err(|e| format!("{url}: {e}"))?;
+fn content_length_once(agent: &ureq::Agent, url: &str) -> Result<u64, DownloadError> {
+    let resp = agent
+        .head(url)
+        .header("Connection", "close")
+        .call()
+        .map_err(|e| DownloadError {
+            retryable: is_transient_ureq_error(&e),
+            message: format!("{url}: {e}"),
+        })?;
     resp.headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
-        .ok_or_else(|| format!("{url}: no Content-Length"))
+        .ok_or_else(|| DownloadError::fatal(format!("{url}: no Content-Length")))
+}
+
+fn content_length(agent: &ureq::Agent, url: &str) -> Result<u64, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_PACKAGE_ATTEMPTS {
+        match content_length_once(agent, url) {
+            Ok(len) => return Ok(len),
+            Err(err) => {
+                last_err = err.message;
+                if err.retryable && attempt < MAX_PACKAGE_ATTEMPTS {
+                    std::thread::sleep(retry_backoff_delay(attempt));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Download and unpack everything. Returns the Studio version installed.
@@ -732,7 +963,7 @@ fn has_view_selector(root: &Path) -> bool {
         })
 }
 
-fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
     // Publish the body last so the renderer can pick up the complete cube.
     let vs_textures_ready = ["front", "back", "left", "right", "top", "bottom"].iter().all(|face| {
         ["", "_hover"].iter().all(|suffix| {
@@ -747,7 +978,7 @@ fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Res
         let url = format!("{CDN}/{version}-{pkg}");
         let part_path = root.join(format!(".part-{pkg}"));
         let dest_dir = root.join("StudioContent").join(kind);
-        download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+        download_and_unpack_with_retry(agent, &url, &pkg, &part_path, progress, |file| {
             let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
             for entry in &zip.entries {
                 let Some((dir, name)) = entry.name.split_once(['\\', '/']) else { continue };
@@ -788,12 +1019,12 @@ fn has_lua_package_assets(root: &Path) -> bool {
         .all(|rel| root.join("ExtraContent/LuaPackages").join(rel).is_file())
 }
 
-fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
     let pkg = "extracontent-luapackages.zip";
     let url = format!("{CDN}/{version}-{pkg}");
     let part_path = root.join(format!(".part-{pkg}"));
     let base = root.join("ExtraContent/LuaPackages");
-    download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+    download_and_unpack_with_retry(agent, &url, pkg, &part_path, progress, |file| {
         let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
         for e in &zip.entries {
             if e.name.ends_with(['/', '\\']) || !is_lua_package_asset(&e.name) {
@@ -816,7 +1047,7 @@ fn has_studio_ui_textures(root: &Path) -> bool {
         && root.join("StudioContent/textures/StudioToolbox/RoundedBackground.png").is_file()
 }
 
-fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
     for (pkg, sub) in [
         ("content-studio_svg_textures.zip", "content/studio_svg_textures"),
         ("studiocontent-textures.zip", "StudioContent/textures"),
@@ -824,7 +1055,7 @@ fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -
         let url = format!("{CDN}/{version}-{pkg}");
         let part_path = root.join(format!(".part-{pkg}"));
         let base = root.join(sub);
-        download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+        download_and_unpack_with_retry(agent, &url, pkg, &part_path, progress, |file| {
             let zip = Zip::parse_file(file).map_err(|e| format!("{url}: {e}"))?;
             for e in &zip.entries {
                 if e.name.ends_with(['/', '\\']) {
@@ -895,15 +1126,15 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
             install_missing_packages(&agent, &version, &dest, progress)?;
             if !has_view_selector(&dest) {
                 progress("downloading Studio View Selector");
-                install_view_selector(&agent, &version, &dest)?;
+                install_view_selector(&agent, &version, &dest, progress)?;
             }
             if !has_lua_package_assets(&dest) {
                 progress("downloading Studio LuaPackages UI assets");
-                install_lua_package_assets(&agent, &version, &dest)?;
+                install_lua_package_assets(&agent, &version, &dest, progress)?;
             }
             if !has_studio_ui_textures(&dest) {
                 progress("downloading Studio UI textures");
-                install_studio_ui_textures(&agent, &version, &dest)?;
+                install_studio_ui_textures(&agent, &version, &dest, progress)?;
             }
             progress("already installed");
             return Ok(version);
@@ -951,7 +1182,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
                         continue;
                     }
                     progress(&format!("downloading {pkg} ({}/{total})", n + 1));
-                    if let Err(e) = install_package(&agent, &version, pkg, &partial.join(sub), &done) {
+                    if let Err(e) = install_package(&agent, &version, pkg, &partial.join(sub), &done, progress) {
                         if let Ok(mut f) = failed.lock() {
                             f.get_or_insert(e);
                         }
@@ -968,11 +1199,11 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
         // install: `install_extras`)
         if !has_lua_package_assets(&partial) {
             progress("downloading Studio LuaPackages UI assets");
-            install_lua_package_assets(&agent, &version, &partial)?;
+            install_lua_package_assets(&agent, &version, &partial, progress)?;
         }
         if !has_studio_ui_textures(&partial) {
             progress("downloading Studio UI textures");
-            install_studio_ui_textures(&agent, &version, &partial)?;
+            install_studio_ui_textures(&agent, &version, &partial, progress)?;
         }
         for (pkg, file) in SINGLE_FILES {
             if partial.join(file).is_file() {
@@ -1011,17 +1242,28 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     Ok(version)
 }
 
-/// How many packages are downloaded at once.
+/// How many packages are downloaded at once (fewer on Android to avoid
+/// starving sockets on slow cellular networks).
+#[cfg(target_os = "android")]
+const PARALLEL_PACKAGES: usize = 2;
+#[cfg(not(target_os = "android"))]
 const PARALLEL_PACKAGES: usize = 3;
 /// How many retired textures are fetched at once.
 const PARALLEL_LEGACY: usize = 2;
 
 /// One package: streamed to `.part-{pkg}` with Range resume and retries,
 /// unpacked directly from `File`, `done` written atomically, then `.part-{pkg}` removed.
-fn install_package(agent: &ureq::Agent, version: &str, pkg: &str, into: &Path, done: &Path) -> Result<(), String> {
+fn install_package(
+    agent: &ureq::Agent,
+    version: &str,
+    pkg: &str,
+    into: &Path,
+    done: &Path,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<(), String> {
     let url = format!("{CDN}/{version}-{pkg}");
     let part_path = done.parent().unwrap_or(into).join(format!(".part-{pkg}"));
-    download_and_unpack_with_retry(agent, &url, &part_path, |file| {
+    download_and_unpack_with_retry(agent, &url, pkg, &part_path, progress, |file| {
         let zip = Zip::parse_file(file).map_err(|e| format!("{pkg}: {e}"))?;
         for e in &zip.entries {
             if e.name.ends_with(['/', '\\']) {
@@ -1077,7 +1319,7 @@ fn install_extras(agent: &ureq::Agent, version: &str, root: &Path, progress: &(d
     }
     if !has_view_selector(root) {
         progress("downloading Studio View Selector");
-        if let Err(e) = install_view_selector(agent, version, root) {
+        if let Err(e) = install_view_selector(agent, version, root, progress) {
             progress(&format!("couldn't download Studio's View Selector ({e}); the next start tries again"));
         }
     }
@@ -1332,6 +1574,7 @@ impl Zip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn refuses_escaping_paths() {
@@ -1342,5 +1585,451 @@ mod tests {
         assert!(write_file(&d, "\\sub\\ok.txt", b"x").is_ok());
         assert!(d.join("sub/ok.txt").is_file());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn build_stored_zip(entry_name: &str, content: &[u8]) -> Vec<u8> {
+        let mut crc = flate2::Crc::new();
+        crc.update(content);
+        let crc_val = crc.sum();
+        let name_bytes = entry_name.as_bytes();
+        let size = content.len() as u32;
+
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc_val.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(content);
+
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc_val.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+        let cd_len = (out.len() as u32) - cd_offset;
+
+        // End of central directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&req).into_owned()
+    }
+
+    fn extract_range_start(req: &str) -> Option<u64> {
+        for line in req.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("range:") {
+                let val = rest.trim();
+                if let Some(bytes_spec) = val.strip_prefix("bytes=") {
+                    if let Some((start, _)) = bytes_spec.split_once('-') {
+                        return start.trim().parse::<u64>().ok();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn test_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(5)))
+            .max_idle_connections_per_host(0)
+            .build()
+            .into()
+    }
+
+    fn unique_temp_part(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("rs-sc-{tag}-{}-{nanos}.part", std::process::id()))
+    }
+
+    #[test]
+    fn retry_backoff_schedule_is_exponential() {
+        assert_eq!(retry_backoff_base(1), Duration::from_secs(1));
+        assert_eq!(retry_backoff_base(2), Duration::from_secs(2));
+        assert_eq!(retry_backoff_base(3), Duration::from_secs(4));
+        assert_eq!(retry_backoff_base(4), Duration::from_secs(8));
+        assert_eq!(retry_backoff_base(5), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn transient_error_classification_matches_network_and_5xx() {
+        let peer_disc = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Peer disconnected",
+        ));
+        let reset = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ));
+        assert!(is_transient_ureq_error(&peer_disc));
+        assert!(is_transient_ureq_error(&reset));
+        assert!(is_transient_ureq_error(&ureq::Error::ConnectionFailed));
+        assert!(is_transient_ureq_error(&ureq::Error::HostNotFound));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(500)));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(502)));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(503)));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(408)));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(416)));
+        assert!(is_transient_ureq_error(&ureq::Error::StatusCode(429)));
+        assert!(!is_transient_ureq_error(&ureq::Error::StatusCode(404)));
+        assert!(!is_transient_ureq_error(&ureq::Error::StatusCode(403)));
+        assert!(!is_transient_ureq_error(&ureq::Error::StatusCode(400)));
+    }
+
+    #[test]
+    fn range_resume_recovers_from_mid_stream_peer_disconnect() {
+        let payload = b"hello rustudio mobile range resume payload!".repeat(256);
+        let zip_bytes = build_stored_zip("plugin.lua", &payload);
+        let total = zip_bytes.len();
+        let cut1 = total / 3;
+        let cut2 = (total * 2) / 3;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_zip = zip_bytes.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut ranges_seen = Vec::new();
+            for req_idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let range_start = extract_range_start(&req);
+                ranges_seen.push(range_start);
+                match req_idx {
+                    0 => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&server_zip[..cut1]);
+                        let _ = stream.flush();
+                        // Abruptly drop socket to simulate Peer disconnected mid-download
+                    }
+                    1 => {
+                        let start = range_start.unwrap() as usize;
+                        let rem = total - start;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {rem}\r\nConnection: close\r\n\r\n",
+                            total - 1
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&server_zip[start..cut2]);
+                        let _ = stream.flush();
+                        // Drop a second time mid-resume
+                    }
+                    2 => {
+                        let start = range_start.unwrap() as usize;
+                        let rem = total - start;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {rem}\r\nConnection: close\r\n\r\n",
+                            total - 1
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&server_zip[start..]);
+                        let _ = stream.flush();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            ranges_seen
+        });
+
+        let part_path = unique_temp_part("resume");
+        let url = format!("http://{addr}/BuiltInPlugins.zip");
+        let progress_msgs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut sleeps = Vec::new();
+        let mut unpacked = Vec::new();
+
+        let res = download_and_unpack_with_retry_impl(
+            &test_agent(),
+            &url,
+            "BuiltInPlugins.zip",
+            &part_path,
+            &|msg| progress_msgs.lock().unwrap().push(msg.to_string()),
+            |d| sleeps.push(d),
+            |file| {
+                let zip = Zip::parse_file(file)?;
+                assert_eq!(zip.entries.len(), 1);
+                unpacked = Zip::read_entry_file(file, &zip.entries[0])?;
+                Ok(())
+            },
+        );
+
+        let _ = std::fs::remove_file(&part_path);
+        let ranges_seen = handle.join().unwrap();
+
+        assert!(res.is_ok(), "expected resume to succeed, got: {res:?}");
+        assert_eq!(unpacked, payload);
+        assert_eq!(ranges_seen, vec![None, Some(cut1 as u64), Some(cut2 as u64)]);
+        assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+
+        let msgs = progress_msgs.lock().unwrap();
+        assert!(
+            msgs.iter().any(|m| m.starts_with("Retrying BuiltInPlugins.zip (2/5")),
+            "expected retry (2/5) status message, got: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.starts_with("Retrying BuiltInPlugins.zip (3/5")),
+            "expected retry (3/5) status message, got: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn range_resume_restarts_cleanly_on_200_ok() {
+        let payload = b"full restart payload when server ignores Range".repeat(64);
+        let zip_bytes = build_stored_zip("ok.txt", &payload);
+        let total = zip_bytes.len();
+        let cut = total / 2;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_zip = zip_bytes.clone();
+
+        let handle = std::thread::spawn(move || {
+            for req_idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                if req_idx == 0 {
+                    assert_eq!(extract_range_start(&req), None);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&server_zip[..cut]);
+                } else {
+                    // Client requests Range, server replies 200 OK with full file
+                    assert_eq!(extract_range_start(&req), Some(cut as u64));
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&server_zip);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let part_path = unique_temp_part("fallback200");
+        let url = format!("http://{addr}/pkg.zip");
+        let mut unpacked = Vec::new();
+        let res = download_and_unpack_with_retry_impl(
+            &test_agent(),
+            &url,
+            "pkg.zip",
+            &part_path,
+            &|_| {},
+            |_| {},
+            |file| {
+                let zip = Zip::parse_file(file)?;
+                unpacked = Zip::read_entry_file(file, &zip.entries[0])?;
+                Ok(())
+            },
+        );
+        let _ = std::fs::remove_file(&part_path);
+        handle.join().unwrap();
+
+        assert!(res.is_ok(), "expected 200 fallback to succeed, got: {res:?}");
+        assert_eq!(unpacked, payload);
+    }
+
+    #[test]
+    fn range_resume_resets_partial_on_416() {
+        let payload = b"recovered after 416 range not satisfiable".repeat(32);
+        let zip_bytes = build_stored_zip("fresh.txt", &payload);
+        let total = zip_bytes.len();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_zip = zip_bytes.clone();
+
+        let handle = std::thread::spawn(move || {
+            // Request 1: GET with stale Range -> 416
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                assert!(extract_range_start(&req).is_some());
+                let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }
+            // Request 2: HEAD check for content_length -> returns real smaller size
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                assert!(req.starts_with("HEAD "));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }
+            // Request 3: GET from byte 0 (no Range header) -> 200 OK with full zip
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                assert_eq!(extract_range_start(&req), None);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&server_zip);
+                let _ = stream.flush();
+            }
+        });
+
+        let part_path = unique_temp_part("reset416");
+        // Write oversized stale partial file so server rejects Range with 416
+        std::fs::write(&part_path, vec![0xAA; total + 500]).unwrap();
+
+        let url = format!("http://{addr}/stale.zip");
+        let mut unpacked = Vec::new();
+        let res = download_and_unpack_with_retry_impl(
+            &test_agent(),
+            &url,
+            "stale.zip",
+            &part_path,
+            &|_| {},
+            |_| {},
+            |file| {
+                let zip = Zip::parse_file(file)?;
+                unpacked = Zip::read_entry_file(file, &zip.entries[0])?;
+                Ok(())
+            },
+        );
+        let _ = std::fs::remove_file(&part_path);
+        handle.join().unwrap();
+
+        assert!(res.is_ok(), "expected 416 reset to succeed, got: {res:?}");
+        assert_eq!(unpacked, payload);
+    }
+
+    #[test]
+    fn retries_5xx_up_to_five_attempts_with_exponential_backoff() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let mut count = 0u32;
+            for _ in 0..MAX_PACKAGE_ATTEMPTS {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut stream);
+                count += 1;
+                let hdr = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }
+            count
+        });
+
+        let part_path = unique_temp_part("err503");
+        let url = format!("http://{addr}/down.zip");
+        let mut sleeps = Vec::new();
+        let res = download_and_unpack_with_retry_impl(
+            &test_agent(),
+            &url,
+            "down.zip",
+            &part_path,
+            &|_| {},
+            |d| sleeps.push(d),
+            |_| Ok(()),
+        );
+        let _ = std::fs::remove_file(&part_path);
+        let count = handle.join().unwrap();
+
+        assert!(res.is_err());
+        assert_eq!(count, 5);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+            ]
+        );
+    }
+
+    #[test]
+    fn fails_fast_on_non_retryable_404() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let part_path = unique_temp_part("err404");
+        let url = format!("http://{addr}/missing.zip");
+        let mut sleeps = Vec::new();
+        let res = download_and_unpack_with_retry_impl(
+            &test_agent(),
+            &url,
+            "missing.zip",
+            &part_path,
+            &|_| {},
+            |d| sleeps.push(d),
+            |_| Ok(()),
+        );
+        let _ = std::fs::remove_file(&part_path);
+        handle.join().unwrap();
+
+        assert!(res.is_err());
+        assert!(sleeps.is_empty(), "404 should not retry/sleep");
     }
 }

@@ -9,7 +9,6 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::app::{Editor, PendingAction, Tab, Tool};
 use rustudio_render::render::MeshKind;
 use crate::studio_ui::{menu_rect_key, menu_shortcuts, RunType, MENUS, M};
-use rustudio_engine::theme;
 
 /// Studio's File menu is 233 px wide (checks/ui/studio/menu-File.png);
 /// the account menu uses this width.
@@ -26,9 +25,9 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(r, 2.0, theme::HOVER_BG);
+        p.rect_filled(r, 2.0, crate::studio_ui::theme::current().hover);
     }
-    let c = if enabled { theme::TEXT } else { theme::TEXT_DIM };
+    let c = if enabled { crate::studio_ui::theme::current().text } else { crate::studio_ui::theme::current().text_dim };
     if checked == Some(true) {
         let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
         rustudio_engine::ti::paint(p, cr, "check", c);
@@ -45,7 +44,7 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
 /// A menu's shortcut column and width, from its longest label and shortcut.
 fn menu_metrics(ui: &egui::Ui, items: &[M]) -> (f32, f32) {
     let font = egui::FontId::proportional(13.0);
-    let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x);
+    let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), crate::studio_ui::theme::current().text).size().x);
     let (mut label, mut sc) = (0.0f32, 0.0f32);
     for m in items {
         match m {
@@ -90,6 +89,9 @@ impl Editor {
             }
             "export_project" => (edit, None),
             "export_obj" | "export_gltf" => (edit && !self.game.scene.parts.is_empty(), None),
+            "export_selection_obj" | "export_selection_glb" => {
+                (edit && !self.game.doc.selection.is_empty() && !self.game.scene.parts.is_empty(), None)
+            }
             "project_settings" => (edit, None),
             "manage_audience" => (self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some(), None),
             "auto_saves" => (edit, None),
@@ -152,6 +154,16 @@ impl Editor {
                 let prop = if a == "lock" { "Locked" } else { "Anchored" };
                 (edit && any, Some(any && self.selected_parts_all(prop)))
             }
+            "lock_tool" | "anchor_tool" => (edit && !self.selected_parts_shared().is_empty(), None),
+            "default_instance" => (edit && sel, None),
+            "format_document" | "format_selection" | "indent" | "unindent" => {
+                (edit && self.active_script_tab().is_some(), None)
+            }
+            "reload_script" => (self.active_script_tab().is_some(), None),
+            "script_back" | "script_fwd" => (self.scripts.bufs.len() > 1, None),
+            "csg_union" | "csg_intersect" => (edit && self.can_csg_combine(), None),
+            "csg_negate" => (edit && self.can_csg_negate(), None),
+            "csg_separate" => (edit && self.can_csg_separate(), None),
             "unlock_all" | "select_all" => (edit, None),
             "zoom_in" | "zoom_out" => (true, None),
             "full_screen" => (true, Some(self.game.fullscreen)),
@@ -198,10 +210,12 @@ impl Editor {
             ),
             "material_manager" => {
                 if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("MaterialManager", Some("Edit"), Some("MaterialManager"))
-                } else {
-                    (false, None)
+                    let s = self.builtin_button_state("MaterialManager", Some("Edit"), Some("MaterialManager"));
+                    if s.0 {
+                        return s;
+                    }
                 }
+                (true, None)
             }
             "clip_editor" => {
                 if self.builtin_tools.plugins_enabled {
@@ -224,6 +238,10 @@ impl Editor {
                     self.ui.anim.anim_open
                         && self.ui.anim.mode == crate::studio_panels::anim_editor::AnimViewMode::Graph,
                 ),
+            ),
+            "ru_animator" => (
+                true,
+                Some(self.ui.panels_open.contains("Animation Editor") || self.ui.anim.anim_open),
             ),
             "avatar_setup" => {
                 if self.builtin_tools.plugins_enabled {
@@ -280,10 +298,16 @@ impl Editor {
             "pivot" => {
                 if self.builtin_tools.plugins_enabled {
                     let (en, ck) = self.builtin_button_state("PivotEditor", Some("Pivot"), Some("EditPivot"));
-                    (edit && en, ck)
-                } else {
-                    (false, None)
+                    if en {
+                        return (edit && en, ck);
+                    }
                 }
+                let has_target = self.game.doc.selection.iter().any(|&r| {
+                    self.game.doc.class_of(r).is_some_and(|c| {
+                        rustudio_core::doc::is_a(&c, "BasePart") || c == "Model"
+                    })
+                });
+                (edit && has_target, None)
             }
             "pivot_reset" | "reset_pivot" => {
                 if self.builtin_tools.plugins_enabled {
@@ -305,28 +329,31 @@ impl Editor {
                         .iter()
                         .flatten()
                         .any(|(tb, _)| self.builtin_button_state("ConstraintTool", Some(tb), Some("Place")).0);
-                    let active = crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS
-                        .iter()
-                        .flatten()
-                        .any(|(tb, _)| self.builtin_button_state("ConstraintTool", Some(tb), Some("Place")).1 == Some(true));
-                    (edit && any, Some(active))
-                } else {
-                    (false, None)
+                    if any {
+                        let active = crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS
+                            .iter()
+                            .flatten()
+                            .any(|(tb, _)| self.builtin_button_state("ConstraintTool", Some(tb), Some("Place")).1 == Some(true));
+                        return (edit && any, Some(active));
+                    }
                 }
+                (edit && self.has_selected_parts(), None)
             }
             "constraint_menu" => (
-                edit && self.builtin_tools.plugins_enabled
-                    && self.builtin_plugin_button("ConstraintTool", None, None).is_some(),
+                edit && (self.has_selected_parts()
+                    || (self.builtin_tools.plugins_enabled
+                        && self.builtin_plugin_button("ConstraintTool", None, None).is_some())),
                 None,
             ),
             a if a.starts_with("constraint:") => {
                 if self.builtin_tools.plugins_enabled {
                     let tb = &a["constraint:".len()..];
                     let (en, ck) = self.builtin_button_state("ConstraintTool", Some(tb), Some("Place"));
-                    (edit && en, ck)
-                } else {
-                    (false, None)
+                    if en {
+                        return (edit && en, ck);
+                    }
                 }
+                (edit && self.has_selected_parts(), None)
             }
             "graphics_settings" => (true, Some(self.ui.graphics_settings)),
             "perf_overlay" => (true, Some(rustudio_core::rustudio_settings::perf_overlay_enabled())),
@@ -375,7 +402,12 @@ impl Editor {
             "task_scheduler" => (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::TaskScheduler))),
             "reset_layout" => (true, None),
             "dock_all" => (!self.ui.popped.is_empty() || !self.mobile_window_rects.is_empty(), None),
-            "documentation" | "tutorials" | "developer_forum" => (true, None),
+            "documentation" | "tutorials" | "developer_forum" | "studio_tour" => (true, None),
+            "perf_diagnostics" | "perf_summary" | "stats" => {
+                (true, Some(rustudio_core::rustudio_settings::perf_overlay_enabled()))
+            }
+            "render_stats" => (true, Some(self.ui.graphics_settings)),
+            "physics_stats" => (true, open("MicroProfiler")),
             "manage_plugins" => (true, Some(self.plugin_store.ui.open)),
             a if a.starts_with("manage_plugins:") => (true, None),
             "import_local_plugin" => (true, None),
@@ -399,7 +431,7 @@ impl Editor {
             }
             "part" | "part_block" | "part_sphere" | "part_wedge" | "part_corner" | "part_cylinder" => (edit, None),
             "gui" | "script" => (edit, None),
-            "effect" | "color" => (edit && self.has_selected_parts(), None),
+            "effect" | "color" | "texture_tool" => (edit && self.has_selected_parts(), None),
             "material" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker) {
                     let (en, ck) = self.promoted_button_state("MaterialPicker");
@@ -739,6 +771,8 @@ impl Editor {
             }
             "export_obj" => self.export_obj_dialog(),
             "export_gltf" => self.export_gltf_dialog(),
+            "export_selection_obj" => self.export_selection_obj(),
+            "export_selection_glb" => self.export_selection_glb(),
             "manage_audience" => {
                 let universe_id = self
                     .live_team_create_ids()
@@ -859,10 +893,23 @@ impl Editor {
                 let on = !self.all_parts("Locked");
                 self.set_on_parts("Lock", "Locked", on);
             }
+            "lock_tool" => self.set_on_parts("Lock", "Locked", true),
             "anchor" => {
                 let on = !self.all_parts("Anchored");
                 self.set_on_parts("Anchor", "Anchored", on);
             }
+            "anchor_tool" => self.set_on_parts("Anchor", "Anchored", true),
+            "default_instance" => self.save_default_instance(),
+            "format_document" | "format_selection" => self.format_active_script(),
+            "indent" => self.indent_active_script(false),
+            "unindent" => self.indent_active_script(true),
+            "reload_script" => self.reload_active_script(),
+            "script_back" => self.cycle_script_tab(false),
+            "script_fwd" => self.cycle_script_tab(true),
+            "csg_union" => self.csg_combine(false),
+            "csg_intersect" => self.csg_combine(true),
+            "csg_negate" => self.csg_negate(),
+            "csg_separate" => self.csg_separate(),
             "unlock_all" => {
                 let edits: Vec<_> = self.game
                     .doc
@@ -945,7 +992,14 @@ impl Editor {
                 );
             }
             "material_manager" => {
-                self.trigger_builtin_plugin_button("MaterialManager", Some("Edit"), Some("MaterialManager"));
+                if !self.builtin_tools.plugins_enabled
+                    || !self.trigger_builtin_plugin_button("MaterialManager", Some("Edit"), Some("MaterialManager"))
+                {
+                    let ms = self.service("MaterialService");
+                    self.select(vec![ms]);
+                    self.ui.panel_requests.push((Tab::Properties, Some(true)));
+                    self.info("Selected MaterialService in Properties");
+                }
             }
             "material" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker) {
@@ -974,6 +1028,12 @@ impl Editor {
                     Some(true)
                 };
                 self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Graph;
+                self.ui.panel_requests.push((Tab::AnimEditor, want));
+            }
+            "ru_animator" => {
+                let already_open = self.ui.panels_open.iter().any(|&p| p == "Animation Editor");
+                let want = Some(!already_open);
+                self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Clip;
                 self.ui.panel_requests.push((Tab::AnimEditor, want));
             }
             "avatar_setup" => {
@@ -1013,7 +1073,11 @@ impl Editor {
                 self.trigger_builtin_plugin_button("AudioDiscovery", Some("Audio Discovery"), Some("View Sounds"));
             }
             "pivot" => {
-                self.trigger_builtin_plugin_button("PivotEditor", Some("Pivot"), Some("EditPivot"));
+                if !self.builtin_tools.plugins_enabled
+                    || !self.trigger_builtin_plugin_button("PivotEditor", Some("Pivot"), Some("EditPivot"))
+                {
+                    self.center_selected_pivots();
+                }
             }
             "pivot_reset" | "reset_pivot" => {
                 if !self.builtin_tools.plugins_enabled
@@ -1025,7 +1089,11 @@ impl Editor {
             "constraint_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::CONSTRAINT_MENU_ID)),
             a if a.starts_with("constraint:") => {
                 let tb = &a["constraint:".len()..];
-                self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"));
+                if !self.builtin_tools.plugins_enabled
+                    || !self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"))
+                {
+                    self.insert_native_constraint(tb);
+                }
             }
             "show_grid" => self.show_grid = !self.show_grid,
             "align_dragged" => self.align_dragged = !self.align_dragged,
@@ -1091,6 +1159,13 @@ impl Editor {
             "documentation" => crate::browser::open_url(ctx, "https://create.roblox.com/docs"),
             "tutorials" => crate::browser::open_url(ctx, "https://create.roblox.com/docs/tutorials"),
             "developer_forum" => crate::browser::open_url(ctx, "https://devforum.roblox.com"),
+            "studio_tour" => crate::browser::open_url(ctx, "https://create.roblox.com/docs/studio/overview"),
+            "perf_diagnostics" | "perf_summary" | "stats" => {
+                let on = !rustudio_core::rustudio_settings::perf_overlay_enabled();
+                rustudio_core::rustudio_settings::set_perf_overlay_enabled(on);
+            }
+            "render_stats" => self.ui.graphics_settings = !self.ui.graphics_settings,
+            "physics_stats" => self.ui.panel_requests.push((Tab::Profiler, None)),
             "manage_plugins" => self.plugin_store.ui.open = !self.plugin_store.ui.open,
             // Harness: Manage Plugins on a page ("manage_plugins:find:WORDS",
             // "manage_plugins:perms:ID").
@@ -1357,7 +1432,7 @@ impl Editor {
                     }
                     None => String::new(),
                 };
-                let r = ui.label(RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title)).color(theme::TEXT_DIM));
+                let r = ui.label(RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title)).color(crate::studio_ui::theme::current().text_dim));
                 if let Some((u, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
                     r.on_hover_text(self.describe_team_create_status(*u, s));
                 }
@@ -1414,7 +1489,7 @@ impl Editor {
                                 if had_local {
                                     ui.separator();
                                 }
-                                ui.label(RichText::new("Roblox Places").small().strong().color(theme::TEXT_DIM));
+                                ui.label(RichText::new("Roblox Places").small().strong().color(crate::studio_ui::theme::current().text_dim));
                                 for r in cloud.into_iter().take(10) {
                                     let o = r.origin;
                                     let label = if !o.experience.is_empty() && o.experience != o.name {
@@ -1504,5 +1579,725 @@ impl Editor {
                 ui.label("Icons: Tabler Icons (MIT). See CREDITS.md.");
             });
         self.ui.about = open;
+    }
+}
+
+
+impl Editor {
+    fn selected_csg_parts(&self) -> Vec<Ref> {
+        self.game
+            .doc
+            .selection
+            .iter()
+            .copied()
+            .filter(|&r| {
+                self.game
+                    .doc
+                    .class_of(r)
+                    .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart") && c != "Terrain")
+            })
+            .collect()
+    }
+
+    pub(crate) fn can_csg_combine(&self) -> bool {
+        self.selected_csg_parts().len() >= 2
+    }
+
+    pub(crate) fn can_csg_negate(&self) -> bool {
+        self.selected_csg_parts().iter().any(|&r| {
+            self.game
+                .doc
+                .class_of(r)
+                .is_some_and(|c| c != "NegateOperation")
+        })
+    }
+
+    pub(crate) fn can_csg_separate(&self) -> bool {
+        self.game.doc.selection.iter().any(|&r| {
+            self.game
+                .doc
+                .class_of(r)
+                .is_some_and(|c| rustudio_core::doc::is_a(&c, "PartOperation"))
+                && matches!(
+                    self.game.doc.prop(r, "ChildData2"),
+                    Some(Variant::SharedString(s)) if !s.data().is_empty()
+                )
+        })
+    }
+
+    fn csg_part_polys(&self, r: Ref) -> Result<(Vec<rustudio_engine::runtime::domains::geometry::csg::Poly>, rustudio_core::math::Xform), String> {
+        use rustudio_engine::runtime::domains::geometry::csg;
+        let doc = &self.game.doc;
+        let class = doc.class_of(r).ok_or_else(|| "Unknown part".to_string())?;
+        let class = class.as_str();
+        let xf = rustudio_core::doc::xform_of(doc, r).ok_or_else(|| "Missing CFrame".to_string())?;
+        let size = rustudio_core::doc::vec3_of(doc.prop(r, "Size")).unwrap_or(glam::Vec3::ONE);
+        let color = match doc.prop(r, "Color") {
+            Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+            Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+            Some(Variant::BrickColor(b)) => {
+                let c = b.to_color3uint8();
+                [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]
+            }
+            _ => [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0],
+        };
+        let shape = if class == "WedgePart" {
+            csg::Shape::Wedge
+        } else if class == "CornerWedgePart" {
+            csg::Shape::CornerWedge
+        } else if rustudio_core::doc::is_a(class, "Part") {
+            match rustudio_core::doc::enum_u32(doc.prop(r, "Shape")) {
+                Some(0) => csg::Shape::Ball,
+                Some(2) => csg::Shape::Cylinder,
+                Some(3) => csg::Shape::Wedge,
+                Some(4) => csg::Shape::CornerWedge,
+                _ => csg::Shape::Block,
+            }
+        } else if class == "TrussPart" {
+            csg::Shape::Block
+        } else if class == "MeshPart" || rustudio_core::doc::is_a(class, "PartOperation") {
+            let mesh_id = if class == "MeshPart" {
+                rustudio_core::doc::content_string(doc.prop(r, "MeshId"))
+                    .or_else(|| rustudio_core::doc::content_string(doc.prop(r, "MeshContent")))
+            } else {
+                rustudio_core::mesh::union_mesh(doc, r).map(|m| m.id)
+            };
+            match mesh_id {
+                Some(id) => {
+                    let off = rustudio_core::mesh_bvh::union_offset(&id);
+                    match rustudio_core::assets::mesh_triangles(&id) {
+                        Some(t) => csg::Shape::Mesh(t, off),
+                        None => return Err("CSG source mesh not loaded yet".into()),
+                    }
+                }
+                None => csg::Shape::Block,
+            }
+        } else {
+            return Err(format!("Unsupported part type: {class}"));
+        };
+        Ok((csg::part_polys(&shape, &xf, size, color), xf))
+    }
+
+    fn build_csg_instance(
+        &self,
+        main: Ref,
+        class: &str,
+        name: &str,
+        piece: &rustudio_engine::runtime::domains::geometry::ops::Piece,
+        child_data: Vec<u8>,
+        negate_tint: bool,
+    ) -> rbx_dom_weak::InstanceBuilder {
+        const COPIED: &[&str] = &[
+            "Anchored", "Archivable", "CanCollide", "CanQuery", "CanTouch", "CastShadow",
+            "CollisionGroup", "CollisionGroupId", "Color", "CustomPhysicalProperties",
+            "EnableFluidForces", "Locked", "Massless", "Material", "MaterialVariant",
+            "MaterialVariantSerialized", "Reflectance", "RootPriority", "Transparency",
+            "BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface",
+        ];
+        let mut b = rbx_dom_weak::InstanceBuilder::new(class).with_name(name);
+        if let Some(inst) = self.game.doc.dom.get_by_ref(main) {
+            for k in COPIED {
+                if let Some(v) = inst.properties.get(&rbx_dom_weak::ustr(k)) {
+                    b = b.with_property(*k, v.clone());
+                }
+            }
+        }
+        let s = piece.size;
+        b = b
+            .with_property("CFrame", Variant::CFrame(piece.xf.to_cframe()))
+            .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
+            .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
+            .with_property("MeshData2", Variant::SharedString(rbx_dom_weak::types::SharedString::new(piece.blob.clone())))
+            .with_property("ChildData2", Variant::SharedString(rbx_dom_weak::types::SharedString::new(child_data)))
+            .with_property("UsePartColor", Variant::Bool(false))
+            .with_property("TriangleCount", Variant::Int32(piece.tris as i32))
+            .with_property("CollisionFidelity", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))
+            .with_property("RenderFidelity", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        if negate_tint {
+            b = b
+                .with_property("Transparency", Variant::Float32(0.25))
+                .with_property("Color", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(218, 70, 70)));
+        }
+        b
+    }
+
+    /// Real BSP-tree Solid Modeling: Union (subtracting any NegateOperations) or Intersect.
+    pub(crate) fn csg_combine(&mut self, intersect: bool) {
+        use rustudio_engine::runtime::domains::geometry::{csg, ops};
+        let parts = self.selected_csg_parts();
+        if parts.len() < 2 {
+            self.warn("Select at least 2 parts to Union or Intersect");
+            return;
+        }
+        let main = parts[0];
+        let parent = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(main)
+            .map(|i| i.parent())
+            .unwrap_or_else(|| self.game.doc.default_parent());
+        let (mut acc, xf) = match self.csg_part_polys(main) {
+            Ok(v) => v,
+            Err(e) => return self.error(format!("CSG failed: {e}")),
+        };
+        for &r in &parts[1..] {
+            let (p, _) = match self.csg_part_polys(r) {
+                Ok(v) => v,
+                Err(e) => return self.error(format!("CSG failed: {e}")),
+            };
+            let is_neg = self.game.doc.class_of(r).as_deref() == Some("NegateOperation");
+            acc = if intersect {
+                csg::intersect(acc, p)
+            } else if is_neg {
+                csg::subtract(acc, p)
+            } else {
+                csg::union(acc, p)
+            };
+        }
+        let tris = csg::triangles(&acc);
+        if tris.is_empty() {
+            self.warn("CSG result is empty");
+            return;
+        }
+        let piece = match ops::piece(&tris, xf.rot) {
+            Ok(p) => p,
+            Err(e) => return self.error(format!("CSG failed: {e}")),
+        };
+        let child_data = self.game.doc.encode(&parts, false).unwrap_or_default();
+        let (class, name) = if intersect {
+            ("IntersectOperation", "Intersection")
+        } else {
+            ("UnionOperation", "Union")
+        };
+        let builder = self.build_csg_instance(main, class, name, &piece, child_data, false);
+        let new_ref = self.game.doc.insert(parent, builder);
+        self.game.doc.remove(&parts);
+        self.select(vec![new_ref]);
+        self.info(format!("Created {name} ({} triangles)", piece.tris));
+    }
+
+    /// Real BSP-tree Solid Modeling: Negate selected part(s) into NegateOperation(s).
+    pub(crate) fn csg_negate(&mut self) {
+        use rustudio_engine::runtime::domains::geometry::{csg, ops};
+        let parts: Vec<Ref> = self
+            .selected_csg_parts()
+            .into_iter()
+            .filter(|&r| self.game.doc.class_of(r).as_deref() != Some("NegateOperation"))
+            .collect();
+        if parts.is_empty() {
+            self.warn("Select at least 1 part to Negate");
+            return;
+        }
+        let mut created = Vec::new();
+        let mut to_remove = Vec::new();
+        for r in parts {
+            let parent = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(r)
+                .map(|i| i.parent())
+                .unwrap_or_else(|| self.game.doc.default_parent());
+            let (polys, xf) = match self.csg_part_polys(r) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.error(format!("Negate failed: {e}"));
+                    continue;
+                }
+            };
+            let tris = csg::triangles(&polys);
+            let piece = match ops::piece(&tris, xf.rot) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.error(format!("Negate failed: {e}"));
+                    continue;
+                }
+            };
+            let child_data = self.game.doc.encode(&[r], false).unwrap_or_default();
+            let builder = self.build_csg_instance(r, "NegateOperation", "NegativePart", &piece, child_data, true);
+            let new_ref = self.game.doc.insert(parent, builder);
+            created.push(new_ref);
+            to_remove.push(r);
+        }
+        if !to_remove.is_empty() {
+            self.game.doc.remove(&to_remove);
+            self.select(created);
+        }
+    }
+
+    /// Real Solid Modeling: Separate PartOperation(s) back into their original source parts from ChildData2.
+    pub(crate) fn csg_separate(&mut self) {
+        let targets: Vec<(Ref, Ref, Vec<u8>)> = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .copied()
+            .filter_map(|r| {
+                let is_op = self
+                    .game
+                    .doc
+                    .class_of(r)
+                    .is_some_and(|c| rustudio_core::doc::is_a(&c, "PartOperation"));
+                if !is_op {
+                    return None;
+                }
+                let Variant::SharedString(ss) = self.game.doc.prop(r, "ChildData2")? else {
+                    return None;
+                };
+                if ss.data().is_empty() {
+                    return None;
+                }
+                let parent = self
+                    .game
+                    .doc
+                    .dom
+                    .get_by_ref(r)
+                    .map(|i| i.parent())
+                    .unwrap_or_else(|| self.game.doc.default_parent());
+                Some((r, parent, ss.data().to_vec()))
+            })
+            .collect();
+        if targets.is_empty() {
+            self.warn("Selected operation has no ChildData2 to separate");
+            return;
+        }
+        let mut restored = Vec::new();
+        let mut to_remove = Vec::new();
+        for (op_ref, parent, bytes) in targets {
+            let inserted = self.game.doc.paste(&bytes, parent, "Separate");
+            if !inserted.is_empty() {
+                restored.extend(inserted);
+                to_remove.push(op_ref);
+            }
+        }
+        if !to_remove.is_empty() {
+            self.game.doc.remove(&to_remove);
+            self.select(restored);
+        }
+    }
+
+    /// Native Constraint inserter (works when Roblox built-in ConstraintTool plugin is off).
+    fn insert_native_constraint(&mut self, class: &str) {
+        let parts = self.selected_parts();
+        let Some(&p0) = parts.first() else {
+            self.warn("Select at least one part to insert a constraint");
+            return;
+        };
+        let is_part_pair = matches!(class, "WeldConstraint" | "NoCollisionConstraint");
+        if is_part_pair {
+            let mut b = rbx_dom_weak::InstanceBuilder::new(class)
+                .with_name(class)
+                .with_property("Part0", Variant::Ref(p0));
+            if let Some(&p1) = parts.get(1) {
+                b = b.with_property("Part1", Variant::Ref(p1));
+            }
+            let c = self.game.doc.insert(p0, b);
+            self.select(vec![c]);
+            return;
+        }
+        let a0 = self.game.doc.insert(
+            p0,
+            rbx_dom_weak::InstanceBuilder::new("Attachment").with_name("Attachment0"),
+        );
+        let mut b = rbx_dom_weak::InstanceBuilder::new(class)
+            .with_name(class)
+            .with_property("Attachment0", Variant::Ref(a0));
+        if let Some(&p1) = parts.get(1) {
+            let a1 = self.game.doc.insert(
+                p1,
+                rbx_dom_weak::InstanceBuilder::new("Attachment").with_name("Attachment1"),
+            );
+            b = b.with_property("Attachment1", Variant::Ref(a1));
+        }
+        let c = self.game.doc.insert(p0, b);
+        self.select(vec![c]);
+    }
+
+    /// Centers WorldPivotData of selected Models to their bounding-box center (or resets PivotOffset on BaseParts).
+    fn center_selected_pivots(&mut self) {
+        let mut edits = Vec::new();
+        let identity = rustudio_core::math::Xform {
+            pos: glam::Vec3::ZERO,
+            rot: glam::Mat3::IDENTITY,
+        }
+        .to_cframe();
+        for &r in &self.game.doc.selection {
+            let Some(cls) = self.game.doc.class_of(r) else { continue };
+            if rustudio_core::doc::is_a(&cls, "BasePart") {
+                edits.push((r, rbx_dom_weak::ustr("PivotOffset"), Variant::CFrame(identity)));
+            } else if cls == "Model" {
+                let mut lo = glam::Vec3::splat(f32::MAX);
+                let mut hi = glam::Vec3::splat(f32::MIN);
+                let mut any = false;
+                for desc in self.game.doc.dom.descendants_of(r) {
+                    if rustudio_core::doc::is_a(desc.class.as_str(), "BasePart") {
+                        if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, desc.referent()) {
+                            let half = rustudio_core::doc::vec3_of(self.game.doc.prop(desc.referent(), "Size"))
+                                .unwrap_or(glam::Vec3::ONE)
+                                * 0.5;
+                            lo = lo.min(xf.pos - half);
+                            hi = hi.max(xf.pos + half);
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    let center = (lo + hi) * 0.5;
+                    let cf = rustudio_core::math::Xform {
+                        pos: center,
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe();
+                    edits.push((r, rbx_dom_weak::ustr("WorldPivotData"), Variant::OptionalCFrame(Some(cf))));
+                }
+            }
+        }
+        if !edits.is_empty() {
+            self.game.doc.set_props("Center Pivot", edits, None);
+            self.info("Centered pivot on selection");
+        }
+    }
+
+    /// Edit > Save as Default Instance: writes `<DefaultInstancesDir>/<ClassName>.rbxmx`.
+    fn save_default_instance(&mut self) {
+        let Some(&r) = self.game.doc.selection.first() else { return };
+        let Some(class) = self.game.doc.class_of(r) else { return };
+        let dir = match crate::studio_settings::get("Studio", "DefaultInstancesDir") {
+            Some(crate::studio_settings::Val::Str(s)) if !s.is_empty() => std::path::PathBuf::from(s),
+            _ => rustudio_core::paths::data().join("rustudio").join("DefaultInstances"),
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return self.error(format!("Save as Default Instance: {e}"));
+        }
+        let bytes = match self.game.doc.encode(&[r], true) {
+            Ok(b) => b,
+            Err(e) => return self.error(format!("Save as Default Instance: {e}")),
+        };
+        let path = dir.join(format!("{}.rbxmx", class.as_str()));
+        match std::fs::write(&path, bytes) {
+            Ok(()) => self.info(format!("Saved default {} to {}", class.as_str(), path.display())),
+            Err(e) => self.error(format!("Save as Default Instance: {e}")),
+        }
+    }
+
+    fn script_indent_unit() -> String {
+        let spaces = crate::studio_settings::flag("Studio", "Indent Using Spaces", false);
+        let width = (crate::studio_settings::num("Studio", "Tab Width", 4.0).round() as usize).clamp(1, 16);
+        if spaces {
+            " ".repeat(width)
+        } else {
+            "\t".to_string()
+        }
+    }
+
+    fn apply_script_source(&mut self, r: Ref, label: &str, new_src: String) {
+        if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+            if buf.text == new_src {
+                return;
+            }
+            buf.text = new_src.clone();
+        }
+        self.game.doc.set_props(
+            label,
+            vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(new_src))],
+            None,
+        );
+    }
+
+    fn format_active_script(&mut self) {
+        let Some(r) = self.active_script_tab() else { return };
+        let src = self
+            .scripts
+            .bufs
+            .get(&r)
+            .map(|b| b.text.clone())
+            .or_else(|| match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let formatted = format_luau_source(&src, &Self::script_indent_unit());
+        self.apply_script_source(r, "Format Document", formatted);
+    }
+
+    fn indent_active_script(&mut self, unindent: bool) {
+        let Some(r) = self.active_script_tab() else { return };
+        let src = self
+            .scripts
+            .bufs
+            .get(&r)
+            .map(|b| b.text.clone())
+            .or_else(|| match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let updated = indent_luau_source(&src, &Self::script_indent_unit(), unindent);
+        self.apply_script_source(r, if unindent { "Unindent" } else { "Indent" }, updated);
+    }
+
+    fn reload_active_script(&mut self) {
+        let Some(r) = self.active_script_tab() else { return };
+        let doc_src = match self.game.doc.prop(r, "Source") {
+            Some(Variant::String(s)) => s,
+            _ => String::new(),
+        };
+        if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+            buf.text = doc_src;
+            buf.error = None;
+        }
+        self.info("Reloaded script buffer from DataModel");
+    }
+
+    fn cycle_script_tab(&mut self, forward: bool) {
+        let mut refs: Vec<Ref> = self
+            .scripts
+            .bufs
+            .keys()
+            .copied()
+            .filter(|&r| self.game.doc.dom.get_by_ref(r).is_some())
+            .collect();
+        if refs.len() < 2 {
+            return;
+        }
+        refs.sort_by(|a, b| self.script_title(*a).cmp(&self.script_title(*b)));
+        let cur = self.active_script_tab();
+        let idx = cur.and_then(|c| refs.iter().position(|&x| x == c)).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % refs.len()
+        } else {
+            (idx + refs.len() - 1) % refs.len()
+        };
+        self.open_script.push(refs[next]);
+    }
+}
+
+/// Strips single-line `--` comments and quoted string contents from a Luau line
+/// so indentation keyword scanning is not fooled by words inside strings/comments.
+fn strip_luau_strings_and_comments(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            break;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            quote = Some(b);
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Formats Luau source code with consistent block indentation and clean trailing whitespace.
+pub fn format_luau_source(src: &str, indent_unit: &str) -> String {
+    let mut depth: usize = 0;
+    let mut out = Vec::new();
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let code = strip_luau_strings_and_comments(trimmed);
+        let tokens: Vec<&str> = code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let first_tok = tokens.first().copied().unwrap_or("");
+        let starts_close = matches!(first_tok, "end" | "until" | "else" | "elseif")
+            || trimmed.starts_with('}')
+            || trimmed.starts_with(')');
+
+        if starts_close {
+            depth = depth.saturating_sub(1);
+        }
+        let mut line_out = String::with_capacity(depth * indent_unit.len() + trimmed.len());
+        for _ in 0..depth {
+            line_out.push_str(indent_unit);
+        }
+        line_out.push_str(trimmed);
+        out.push(line_out);
+
+        // Count opens vs closes on this line (excluding the leading close already accounted for).
+        let mut opens: i32 = 0;
+        let mut closes: i32 = 0;
+        for (idx, &tok) in tokens.iter().enumerate() {
+            match tok {
+                "function" | "then" | "do" | "repeat" => opens += 1,
+                "else" => {
+                    if idx > 0 || starts_close {
+                        opens += 1;
+                    }
+                }
+                "end" | "until" => {
+                    if !(idx == 0 && starts_close) {
+                        closes += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Account for `{`/`}` and `(`/`)` net balance.
+        let mut brace_delta: i32 = 0;
+        let mut first_char_close_handled = trimmed.starts_with('}') || trimmed.starts_with(')');
+        for ch in code.chars() {
+            match ch {
+                '{' | '(' => brace_delta += 1,
+                '}' | ')' => {
+                    if first_char_close_handled {
+                        first_char_close_handled = false;
+                    } else {
+                        brace_delta -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let net = opens - closes + brace_delta;
+        if net > 0 {
+            depth = depth.saturating_add(net as usize);
+        } else if net < 0 {
+            depth = depth.saturating_sub((-net) as usize);
+        }
+    }
+    let mut joined = out.join("\n");
+    if src.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Indents or unindents every non-empty line in `src` by one `indent_unit`.
+pub fn indent_luau_source(src: &str, indent_unit: &str, unindent: bool) -> String {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if unindent {
+            if let Some(rest) = line.strip_prefix(indent_unit) {
+                out.push(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix('\t') {
+                out.push(rest.to_string());
+            } else {
+                let spaces = line.bytes().take_while(|&b| b == b' ').count().min(indent_unit.len().max(1));
+                out.push(line[spaces..].to_string());
+            }
+        } else {
+            out.push(format!("{indent_unit}{line}"));
+        }
+    }
+    let mut joined = out.join("\n");
+    if src.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn selection_export_stem(doc: &rustudio_core::doc::Document, sel: &[rbx_dom_weak::types::Ref]) -> String {
+    let raw = sel
+        .first()
+        .and_then(|&r| doc.dom.get_by_ref(r))
+        .map(|i| i.name.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("selection");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        "selection".to_string()
+    } else {
+        cleaned
+    }
+}
+
+impl Editor {
+    /// Opens a Save dialog to export only the currently selected instance(s)
+    /// and their descendants as a Wavefront `.obj` (+ `.mtl` + textures).
+    pub fn export_selection_obj(&mut self) {
+        use crate::file_dialog::{Kind, Purpose, Request};
+        let sel = self.game.doc.selection.clone();
+        if sel.is_empty() {
+            self.warn("Select one or more objects to export as .obj.");
+            return;
+        }
+        if !crate::export_3d::selection_has_parts(&self.game.doc, &self.game.scene, &sel) {
+            self.warn("Nothing to export (no 3D parts in selection)");
+            return;
+        }
+        let file = format!("{}.obj", selection_export_stem(&self.game.doc, &sel));
+        let req = Request::export_obj("Export Selection as .obj", &file);
+        self.dialogs.start(Purpose::ExportObj(sel), req, Kind::SaveFile);
+    }
+
+    /// Opens a Save dialog to export only the currently selected instance(s)
+    /// and their descendants as a glTF 2.0 `.glb` (or `.gltf`).
+    pub fn export_selection_glb(&mut self) {
+        use crate::file_dialog::{Kind, Purpose, Request};
+        let sel = self.game.doc.selection.clone();
+        if sel.is_empty() {
+            self.warn("Select one or more objects to export as .glb.");
+            return;
+        }
+        if !crate::export_3d::selection_has_parts(&self.game.doc, &self.game.scene, &sel) {
+            self.warn("Nothing to export (no 3D parts in selection)");
+            return;
+        }
+        let file = format!("{}.glb", selection_export_stem(&self.game.doc, &sel));
+        let req = Request::export_glb("Export Selection as .glb", &file);
+        self.dialogs.start(Purpose::ExportGltf(sel), req, Kind::SaveFile);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luau_formatter_indents_blocks_and_tables() {
+        let raw = "local function greet(name)\nif name then\nprint(\"end then\")\nelse\nprint(\"hi\")\nend\nend\n";
+        let expected = "local function greet(name)\n\tif name then\n\t\tprint(\"end then\")\n\telse\n\t\tprint(\"hi\")\n\tend\nend\n";
+        assert_eq!(format_luau_source(raw, "\t"), expected);
+    }
+
+    #[test]
+    fn luau_indent_and_unindent_roundtrip() {
+        let raw = "local x = 1\n\nprint(x)\n";
+        let indented = indent_luau_source(raw, "    ", false);
+        assert_eq!(indented, "    local x = 1\n\n    print(x)\n");
+        let unindented = indent_luau_source(&indented, "    ", true);
+        assert_eq!(unindented, raw);
     }
 }

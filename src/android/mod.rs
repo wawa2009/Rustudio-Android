@@ -489,8 +489,8 @@ pub fn gpu_watch(ed: &mut crate::app::Editor) -> bool {
 pub mod touch {
     /// The window width (points) the first-run zoom aims for: a small
     /// laptop's worth of editor.
-    pub const FIT_POINTS: f32 = 1100.0;
-    pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=1.6;
+    pub const FIT_POINTS: f32 = 1350.0;
+    pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.60..=0.70;
 
     /// (The 3D view's first-run quality is Automatic from the lowest
     /// level, in weak-GPU mode, at 75% 3D resolution: gpu_caps.rs

@@ -255,10 +255,24 @@ impl Store {
 
     pub fn open(root: PathBuf, plugins_dir: PathBuf, user_id: u64) -> Store {
         let mut s = Store { root, plugins_dir, user_id, meta: Metadata::default() };
-        s.meta = std::fs::read(s.metadata_path())
+        let meta_path = s.metadata_path();
+        let bak_path = s.metadata_backup_path();
+        let mut needs_save = false;
+        if let Some(m) = std::fs::read(&meta_path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| serde_json::from_slice::<Metadata>(&b).ok())
+        {
+            s.meta = m;
+        } else if let Some(m) = std::fs::read(&bak_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Metadata>(&b).ok())
+        {
+            s.meta = m;
+            needs_save = true;
+        }
+        if s.repair_disk_state() || needs_save {
+            let _ = s.save();
+        }
         s
     }
 
@@ -270,12 +284,110 @@ impl Store {
         self.installed_dir().join("PluginMetadata.json")
     }
 
+    pub fn metadata_backup_path(&self) -> PathBuf {
+        self.installed_dir().join("PluginMetadata.json.bak")
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let p = self.metadata_path();
-        std::fs::create_dir_all(p.parent().unwrap())?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.meta).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, p)
+        let bytes = serde_json::to_vec_pretty(&self.meta).map_err(std::io::Error::other)?;
+        atomic_write(&p, &bytes)?;
+        let _ = atomic_write(&self.metadata_backup_path(), &bytes);
+        Ok(())
+    }
+
+    /// Cleans up leftover temporary files from prior crashes, removes any
+    /// 0-byte or corrupt `Plugin.rbxm` payloads so they are never mistaken for
+    /// healthy installs, and re-indexes valid orphaned `.rbxm` payloads on disk
+    /// when `PluginMetadata.json` was truncated or lost.
+    ///
+    /// Returns `true` if `self.meta` was updated and should be persisted.
+    pub fn repair_disk_state(&mut self) -> bool {
+        let dir = self.installed_dir();
+        if !dir.is_dir() {
+            return false;
+        }
+        // Remove stray top-level temp files in InstalledPlugins/.
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(".tmp") || name.ends_with(".part") {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+        // Validate currently referenced installed payloads; delete corrupt/0-byte ones
+        // so `present` becomes false and PluginManager can automatically re-download.
+        for m in &self.meta.plugin_metadata {
+            if m.asset_version_id != 0 {
+                let f = self.version_file(m.plugin_asset_id, m.asset_version_id);
+                if f.exists() && verify_model_file(&f).is_err() {
+                    let _ = std::fs::remove_file(&f);
+                }
+            }
+        }
+        // Re-index any valid orphaned `<asset_id>/<version_id>/Plugin.rbxm` on disk
+        // not present in metadata (e.g., when PluginMetadata.json was lost/truncated).
+        let mut seen: std::collections::HashSet<u64> =
+            self.meta.plugin_metadata.iter().map(|m| m.plugin_asset_id).collect();
+        let mut asset_dirs: Vec<u64> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
+            .filter(|id| *id != 0)
+            .collect();
+        asset_dirs.sort_unstable();
+        let mut changed = false;
+        for asset_id in asset_dirs {
+            let adir = dir.join(asset_id.to_string());
+            let mut valid_versions = Vec::new();
+            for ventry in std::fs::read_dir(&adir).into_iter().flatten().flatten() {
+                let vp = ventry.path();
+                if !vp.is_dir() {
+                    continue;
+                }
+                // Clean stray temp files inside version directories.
+                for fe in std::fs::read_dir(&vp).into_iter().flatten().flatten() {
+                    let fp = fe.path();
+                    if fp.is_file() {
+                        if let Some(name) = fp.file_name().and_then(|n| n.to_str()) {
+                            if name.ends_with(".tmp") || name.ends_with(".part") {
+                                let _ = std::fs::remove_file(&fp);
+                            }
+                        }
+                    }
+                }
+                let Some(vid) = ventry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let rbxm = vp.join("Plugin.rbxm");
+                if rbxm.exists() {
+                    if verify_model_file(&rbxm).is_ok() {
+                        valid_versions.push(vid);
+                    } else {
+                        let _ = std::fs::remove_file(&rbxm);
+                    }
+                }
+            }
+            if !seen.contains(&asset_id) && !self.meta.uninstalled.contains(&asset_id) {
+                if let Some(best_vid) = valid_versions.into_iter().max() {
+                    self.meta.plugin_metadata.push(InstalledMeta {
+                        plugin_asset_id: asset_id,
+                        asset_version_id: best_vid,
+                        enabled: true,
+                        plugin_name: format!("Plugin {asset_id}"),
+                        local_only: true,
+                        ..Default::default()
+                    });
+                    seen.insert(asset_id);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Creates the local Plugins folder (Plugins Folder button).
@@ -289,11 +401,12 @@ impl Store {
         self.installed_dir().join(asset_id.to_string()).join(version_id.to_string()).join("Plugin.rbxm")
     }
 
-    /// The installed file to load: the metadata's version if present, else
-    /// the highest version folder holding a Plugin.rbxm.
+    /// The installed file to load: the metadata's version if present and valid,
+    /// else (when `version_id == 0`) the highest version folder holding a valid
+    /// `Plugin.rbxm`.
     pub fn installed_file(&self, asset_id: u64, version_id: u64) -> (PathBuf, Option<u64>, bool) {
         let want = self.version_file(asset_id, version_id);
-        if version_id != 0 && want.is_file() {
+        if version_id != 0 && is_valid_model_file(&want) {
             return (want, Some(version_id), true);
         }
         let dir = self.installed_dir().join(asset_id.to_string());
@@ -302,12 +415,18 @@ impl Store {
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()))
-            .filter(|v| self.version_file(asset_id, *v).is_file())
+            .filter(|v| is_valid_model_file(&self.version_file(asset_id, *v)))
             .max();
         match best {
             Some(v) if version_id == 0 => (self.version_file(asset_id, v), Some(v), true),
             _ => (want, (version_id != 0).then_some(version_id), false),
         }
+    }
+
+    /// True only when `asset_id` is installed AND its `.rbxm` payload exists on
+    /// disk and is non-empty with a valid Roblox model header.
+    pub fn is_installed(&self, asset_id: u64) -> bool {
+        self.get(&cloud_id(asset_id)).is_some_and(|p| p.present)
     }
 
     /// All plugins in Studio's load order: local, then installed.
@@ -447,11 +566,8 @@ impl Store {
         }
         check_model_bytes(bytes)?;
         let f = self.version_file(meta.plugin_asset_id, meta.asset_version_id);
-        std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
+        atomic_write(&f, bytes).map_err(|e| e.to_string())?;
         self.meta.uninstalled.remove(&meta.plugin_asset_id);
-        let tmp = f.with_extension("rbxm.part");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &f).map_err(|e| e.to_string())?;
         match self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == meta.plugin_asset_id) {
             Some(m) => {
                 m.asset_version_id = meta.asset_version_id;
@@ -576,6 +692,74 @@ impl Store {
         let clean = if clean.trim().is_empty() { "Plugin".to_string() } else { clean.trim().to_string() };
         self.plugins_dir.join(format!("{clean}.{ext}"))
     }
+}
+
+/// Crash-safe atomic write: writes to a hidden sibling temp file, calls
+/// `sync_all()` on the file, renames it over `path`, and best-effort syncs the
+/// parent directory so sudden app kills or power loss cannot leave 0-byte or
+/// half-written files.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Fast integrity check for an installed `.rbxm` payload on disk: verifies it
+/// is a regular file of non-trivial size starting with a Roblox model magic
+/// header (`<roblox!` or `<roblox`). Safe to call during UI/list scans.
+pub fn is_valid_model_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 16 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 8];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    hdr.starts_with(b"<roblox")
+}
+
+/// Full integrity check for a model file on disk: reads and decodes the Roblox
+/// binary or XML model to reject truncated or corrupted payloads.
+pub fn verify_model_file(path: &Path) -> Result<usize, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("{}: empty plugin file", path.display()));
+    }
+    check_model_bytes(&bytes)
 }
 
 /// Checks bytes are a Roblox model (binary or XML) that decodes.
@@ -767,5 +951,113 @@ pub(crate) mod tests {
         let reopened = Store::open(root, dir, 0);
         assert!(!reopened.meta.local.contains_key("user_my_tool.lua"));
         assert!(reopened.get("user_my_tool.lua").is_none());
+    }
+
+    #[test]
+    fn atomic_save_and_backup_recovery_survive_manifest_truncation() {
+        let root = tmp("atomic-backup");
+        let dir = root.join("Plugins");
+        let mut s = Store::open(root.clone(), dir.clone(), 77);
+        s.install_bytes(
+            InstalledMeta {
+                plugin_asset_id: 501,
+                asset_version_id: 5010,
+                plugin_name: "Emitter2D".into(),
+                enabled: true,
+                local_only: true,
+                ..Default::default()
+            },
+            &tiny_rbxm(),
+        )
+        .unwrap();
+        assert!(s.is_installed(501));
+        assert!(s.metadata_path().is_file());
+        assert!(s.metadata_backup_path().is_file());
+        // No stray .tmp files left behind in InstalledPlugins/.
+        let tmp_count = std::fs::read_dir(s.installed_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // Simulate sudden shutdown truncating PluginMetadata.json to 0 bytes.
+        std::fs::write(s.metadata_path(), b"").unwrap();
+        let recovered = Store::open(root.clone(), dir, 77);
+        assert!(recovered.is_installed(501));
+        assert_eq!(recovered.get("cloud_501").unwrap().name, "Emitter2D");
+        // Recovery persisted a valid PluginMetadata.json again.
+        let disk: Metadata = serde_json::from_slice(&std::fs::read(recovered.metadata_path()).unwrap()).unwrap();
+        assert_eq!(disk.plugin_metadata.len(), 1);
+        assert_eq!(disk.plugin_metadata[0].plugin_name, "Emitter2D");
+    }
+
+    #[test]
+    fn zero_byte_and_corrupt_rbxm_are_not_installed_and_get_cleaned() {
+        let root = tmp("corrupt-rbxm");
+        let dir = root.join("Plugins");
+        let mut s = Store::open(root.clone(), dir.clone(), 88);
+        let p = s
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 601,
+                    asset_version_id: 6010,
+                    plugin_name: "Emitter2D".into(),
+                    enabled: true,
+                    local_only: true,
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+        assert!(s.is_installed(601));
+
+        // 0-byte payload (simulating unsynced write lost on sudden shutoff).
+        std::fs::write(&p.path, b"").unwrap();
+        assert!(!s.is_installed(601), "0-byte rbxm must not report installed");
+        assert!(!s.get("cloud_601").unwrap().present);
+        assert!(s.enabled().is_empty());
+
+        // Reopen cleans up the 0-byte payload so repair knows it's missing.
+        let s2 = Store::open(root.clone(), dir.clone(), 88);
+        assert!(!p.path.exists());
+        assert!(!s2.is_installed(601));
+
+        // Truncated file with valid-looking magic header but broken body.
+        std::fs::write(&p.path, b"<roblox!truncated-corrupt-body").unwrap();
+        assert!(verify_model_file(&p.path).is_err());
+        let s3 = Store::open(root, dir, 88);
+        assert!(!p.path.exists(), "corrupt rbxm should be purged on open");
+        assert!(!s3.is_installed(601));
+    }
+
+    #[test]
+    fn orphaned_rbxm_recovered_when_manifest_and_backup_are_lost() {
+        let root = tmp("orphan-recover");
+        let dir = root.join("Plugins");
+        let s = Store::open(root.clone(), dir.clone(), 99);
+        let rbxm = s.version_file(707, 7070);
+        std::fs::create_dir_all(rbxm.parent().unwrap()).unwrap();
+        std::fs::write(&rbxm, tiny_rbxm()).unwrap();
+        // Also drop a corrupt newer version and a stray .part file.
+        let bad_rbxm = s.version_file(707, 7071);
+        std::fs::create_dir_all(bad_rbxm.parent().unwrap()).unwrap();
+        std::fs::write(&bad_rbxm, b"").unwrap();
+        let stray_part = rbxm.with_extension("rbxm.part");
+        std::fs::write(&stray_part, b"partial").unwrap();
+        // Corrupt primary manifest and ensure no backup exists.
+        std::fs::write(s.metadata_path(), b"{truncated").unwrap();
+        let _ = std::fs::remove_file(s.metadata_backup_path());
+
+        let recovered = Store::open(root, dir, 99);
+        assert!(recovered.is_installed(707));
+        let p = recovered.get("cloud_707").unwrap();
+        assert_eq!(p.version, Some(7070), "must pick highest valid version");
+        assert!(p.enabled);
+        assert!(!bad_rbxm.exists(), "corrupt version file should be removed");
+        assert!(!stray_part.exists(), "stray .part file should be cleaned");
+        // Manifest was re-persisted cleanly.
+        let disk: Metadata = serde_json::from_slice(&std::fs::read(recovered.metadata_path()).unwrap()).unwrap();
+        assert!(disk.plugin_metadata.iter().any(|m| m.plugin_asset_id == 707 && m.asset_version_id == 7070));
     }
 }

@@ -542,7 +542,7 @@ function ACP.GetAnimationsAsync(self, user)
     end)
 end
 ACP.GetAnimations = ACP.GetAnimationsAsync
-local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync }
+local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync, GetKeyframeSequenceAsync = ACP.GetAnimationClipAsync }
 
 ------------------------------------------------------------- Animator
 local ANIM = {}
@@ -981,7 +981,7 @@ end
 -- Yielding members go straight into __rs_lua_methods (anim.rs LUA_METHODS),
 -- dispatched here by class.
 local YIELDING = { "PlayEmote", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
-    "GetAnimations", "GetAnimationsAsync" }
+    "GetKeyframeSequenceAsync", "GetAnimations", "GetAnimationsAsync" }
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]
     __rs_lua_methods[name] = function(self, ...)

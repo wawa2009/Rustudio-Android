@@ -1638,6 +1638,38 @@ fn delta_u32s(r: &mut Reader) -> Result<Vec<u32>, String> {
 /// Polygons are fan-triangulated; corners without a normal get the flat face
 /// normal, corners without a texture coordinate get (0,0). OBJ v points up, so
 /// it is flipped to `1 - v`.
+/// Strips a leading UTF-8 BOM and joins OBJ/MTL backslash-continued lines,
+/// preserving the 1-based starting line number of each logical line.
+fn obj_logical_lines(text: &str) -> Vec<(usize, String)> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    let mut start_line = 0usize;
+    for (idx, raw) in clean.lines().enumerate() {
+        let trimmed_cr = raw.strip_suffix('\r').unwrap_or(raw);
+        if acc.is_empty() {
+            start_line = idx + 1;
+        }
+        if let Some(prefix) = trimmed_cr.strip_suffix('\\') {
+            acc.push_str(prefix);
+            acc.push(' ');
+        } else if acc.is_empty() {
+            out.push((idx + 1, trimmed_cr.to_string()));
+        } else {
+            acc.push_str(trimmed_cr);
+            out.push((start_line, std::mem::take(&mut acc)));
+        }
+    }
+    if !acc.is_empty() {
+        out.push((start_line, acc));
+    }
+    out
+}
+
+fn sanitize_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
@@ -1647,14 +1679,17 @@ fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
     let mut vtex: Vec<Vec2> = Vec::new();
     let mut out = TriBuilder::with_capacity(0);
 
-    for (lineno, raw) in text.lines().enumerate() {
+    for (lineno, raw) in obj_logical_lines(&text) {
         let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
-        let err = |msg: &str| format!("obj line {}: {msg}", lineno + 1);
+        let err = |msg: &str| format!("obj line {lineno}: {msg}");
         match it.next() {
             Some("v") => {
                 verts.push(obj_vec3(&mut it).ok_or_else(|| err("bad vertex"))?);
-                let rest: Vec<f32> = it.map_while(|s| s.parse::<f32>().ok()).collect();
+                let rest: Vec<f32> = it
+                    .map_while(|s| s.parse::<f32>().ok())
+                    .map(sanitize_f32)
+                    .collect();
                 vcols.push(match rest.as_slice() {
                     [r, g, b, a, ..] => glam::Vec4::new(*r, *g, *b, *a),
                     [r, g, b] => glam::Vec4::new(*r, *g, *b, 1.0),
@@ -1665,13 +1700,15 @@ fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
             Some("vn") => vnorms.push(obj_vec3(&mut it).ok_or_else(|| err("bad normal"))?),
             Some("vt") => {
                 let mut f = || it.next().map(str::parse::<f32>);
-                let u = f()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| err("bad texture coordinate"))?;
+                let u = sanitize_f32(
+                    f().and_then(Result::ok)
+                        .ok_or_else(|| err("bad texture coordinate"))?,
+                );
                 // v is optional in OBJ (1D textures); default 0.
-                let v = f()
-                    .unwrap_or(Ok(0.0))
-                    .map_err(|_| err("bad texture coordinate"))?;
+                let v = sanitize_f32(
+                    f().unwrap_or(Ok(0.0))
+                        .map_err(|_| err("bad texture coordinate"))?,
+                );
                 vtex.push(Vec2::new(u, 1.0 - v));
             }
             Some("f") => {
@@ -1720,7 +1757,7 @@ fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
 
 /// Reads the first three floats of a `v`/`vn` record (extra values ignored).
 fn obj_vec3<'a>(it: &mut impl Iterator<Item = &'a str>) -> Option<Vec3> {
-    let mut f = || it.next()?.parse::<f32>().ok();
+    let mut f = || it.next()?.parse::<f32>().ok().map(sanitize_f32);
     Some(Vec3::new(f()?, f()?, f()?))
 }
 
@@ -1797,13 +1834,72 @@ fn safe_obj_rel_path(base_dir: &std::path::Path, raw: &str) -> Option<std::path:
     Some(joined)
 }
 
+fn find_obj_file_case_insensitive(
+    dir: &std::path::Path,
+    basename: &str,
+) -> Option<std::path::PathBuf> {
+    let exact = dir.join(basename);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if s.eq_ignore_ascii_case(basename) {
+                let p = entry.path();
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_mtl_texture(base_dir: Option<&std::path::Path>, raw: &str) -> Option<Vec<u8>> {
     let dir = base_dir?;
     let tex_path = mtl_texture_path(raw)?;
+    let canon_base = dir.canonicalize().ok();
+    let try_read = |candidate: std::path::PathBuf| -> Option<Vec<u8>> {
+        if !candidate.is_file() {
+            return None;
+        }
+        if let (Some(cb), Ok(ct)) = (&canon_base, candidate.canonicalize()) {
+            if !ct.starts_with(cb) {
+                return None;
+            }
+        }
+        let bytes = std::fs::read(&candidate).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    };
+
+    // 1. Direct safe relative path (handles spaces & Windows backslashes).
     if let Some(p) = safe_obj_rel_path(dir, tex_path) {
-        if let Ok(bytes) = std::fs::read(&p) {
-            if !bytes.is_empty() {
-                return Some(bytes);
+        if let Some(bytes) = try_read(p) {
+            return Some(bytes);
+        }
+    }
+
+    // 2. Basename fallback (handles Windows absolute paths like C:\Users\...\tex.png
+    //    or relocated sibling texture folders, including case-insensitive filenames).
+    let normalized = tex_path.trim().trim_matches('"').trim_matches('\'').replace('\\', "/");
+    let basename = normalized.rsplit('/').next().filter(|s| !s.is_empty())?;
+    if basename == "." || basename == ".." || basename.contains('/') {
+        return None;
+    }
+    if let Some(cand) = find_obj_file_case_insensitive(dir, basename) {
+        if let Some(bytes) = try_read(cand) {
+            return Some(bytes);
+        }
+    }
+    for sub in ["textures", "Textures", "tex", "maps", "images", "Images"] {
+        let sub_dir = dir.join(sub);
+        if sub_dir.is_dir() {
+            if let Some(cand) = find_obj_file_case_insensitive(&sub_dir, basename) {
+                if let Some(bytes) = try_read(cand) {
+                    return Some(bytes);
+                }
             }
         }
     }
@@ -1870,7 +1966,7 @@ fn parse_mtl_file(
     let mtl_dir = path.parent();
     let mut current_name: Option<String> = None;
 
-    for raw in text.lines() {
+    for (_, raw) in obj_logical_lines(&text) {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -1933,17 +2029,24 @@ fn parse_mtl_file(
                     def.diffuse_texture = Some(b);
                 }
             }
-            "map_bump" | "bump" | "norm" => {
+            "map_ka" => {
+                if def.diffuse_texture.is_none() {
+                    if let Some(b) = load_mtl_texture(mtl_dir, rest) {
+                        def.diffuse_texture = Some(b);
+                    }
+                }
+            }
+            "map_bump" | "bump" | "norm" | "map_kn" => {
                 if let Some(b) = load_mtl_texture(mtl_dir, rest) {
                     def.normal_texture = Some(b);
                 }
             }
-            "map_pr" | "map_ns" => {
+            "map_pr" | "map_ns" | "map_roughness" => {
                 if let Some(b) = load_mtl_texture(mtl_dir, rest) {
                     def.roughness_texture = Some(b);
                 }
             }
-            "map_pm" => {
+            "map_pm" | "map_metallic" => {
                 if let Some(b) = load_mtl_texture(mtl_dir, rest) {
                     def.metalness_texture = Some(b);
                 }
@@ -1978,17 +2081,20 @@ pub fn parse_obj_scene(
     let mut bucket_map: std::collections::HashMap<(String, Option<String>), usize> =
         std::collections::HashMap::new();
 
-    for (lineno, raw) in text.lines().enumerate() {
+    for (lineno, raw) in obj_logical_lines(&text) {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         let mut it = line.split_whitespace();
-        let err = |msg: &str| format!("obj line {}: {msg}", lineno + 1);
+        let err = |msg: &str| format!("obj line {lineno}: {msg}");
         match it.next() {
             Some("v") => {
                 verts.push(obj_vec3(&mut it).ok_or_else(|| err("bad vertex"))?);
-                let rest: Vec<f32> = it.map_while(|s| s.parse::<f32>().ok()).collect();
+                let rest: Vec<f32> = it
+                    .map_while(|s| s.parse::<f32>().ok())
+                    .map(sanitize_f32)
+                    .collect();
                 vcols.push(
                     match rest.as_slice() {
                         [r, g, b, a, ..] => glam::Vec4::new(*r, *g, *b, *a),
@@ -1998,16 +2104,17 @@ pub fn parse_obj_scene(
                     .clamp(glam::Vec4::ZERO, glam::Vec4::ONE),
                 );
             }
-            Some("vn") => vnorms.push(obj_vec3(&mut it).ok_or_else(|| err("bad normal"))?),
+            Some("vn") => {
+                if let Some(n) = obj_vec3(&mut it) {
+                    vnorms.push(n);
+                }
+            }
             Some("vt") => {
                 let mut f = || it.next().map(str::parse::<f32>);
-                let u = f()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| err("bad texture coordinate"))?;
-                let v = f()
-                    .unwrap_or(Ok(0.0))
-                    .map_err(|_| err("bad texture coordinate"))?;
-                vtex.push(Vec2::new(u, 1.0 - v));
+                if let Some(Ok(u)) = f() {
+                    let v = f().and_then(Result::ok).unwrap_or(0.0);
+                    vtex.push(Vec2::new(sanitize_f32(u), 1.0 - sanitize_f32(v)));
+                }
             }
             Some("o") | Some("g") => {
                 let name = line[1..].trim();
@@ -2018,8 +2125,31 @@ pub fn parse_obj_scene(
             Some("mtllib") => {
                 if let Some(dir) = base_dir {
                     let lib_rel = line["mtllib".len()..].trim();
+                    let mut loaded_any = false;
                     if let Some(mtl_path) = safe_obj_rel_path(dir, lib_rel) {
-                        parse_mtl_file(&mtl_path, &mut materials);
+                        if mtl_path.is_file() {
+                            parse_mtl_file(&mtl_path, &mut materials);
+                            loaded_any = true;
+                        }
+                    }
+                    if !loaded_any {
+                        // Try basename fallback (Windows absolute path) or multiple whitespace-separated .mtl files.
+                        let norm = lib_rel.trim_matches('"').trim_matches('\'').replace('\\', "/");
+                        if let Some(base) = norm.rsplit('/').next().filter(|s| !s.is_empty()) {
+                            if let Some(cand) = find_obj_file_case_insensitive(dir, base) {
+                                parse_mtl_file(&cand, &mut materials);
+                                loaded_any = true;
+                            }
+                        }
+                        if !loaded_any && lib_rel.contains(char::is_whitespace) {
+                            for tok in lib_rel.split_whitespace() {
+                                if let Some(mtl_path) = safe_obj_rel_path(dir, tok) {
+                                    if mtl_path.is_file() {
+                                        parse_mtl_file(&mtl_path, &mut materials);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2029,32 +2159,25 @@ pub fn parse_obj_scene(
             }
             Some("f") => {
                 let mut corners: Vec<(Vec3, Option<Vec3>, Vec2, glam::Vec4)> = Vec::new();
+                let mut bad_face = false;
                 for tok in it {
                     let mut parts = tok.split('/');
                     let vi = parts.next().unwrap_or("");
                     let vt = parts.next().filter(|s| !s.is_empty());
                     let vn = parts.next().filter(|s| !s.is_empty());
-                    let pi = obj_index(vi, verts.len())
-                        .ok_or_else(|| err(&format!("bad vertex index {tok:?}")))?;
+                    let Some(pi) = obj_index(vi, verts.len()) else {
+                        bad_face = true;
+                        break;
+                    };
                     let (p, col) = (verts[pi], vcols[pi]);
-                    let n = match vn {
-                        Some(s) => Some(
-                            obj_index(s, vnorms.len())
-                                .map(|i| vnorms[i])
-                                .ok_or_else(|| err(&format!("bad normal index {tok:?}")))?,
-                        ),
-                        None => None,
-                    };
-                    let t = match vt {
-                        Some(s) => obj_index(s, vtex.len())
-                            .map(|i| vtex[i])
-                            .ok_or_else(|| err(&format!("bad texture index {tok:?}")))?,
-                        None => Vec2::ZERO,
-                    };
+                    let n = vn.and_then(|s| obj_index(s, vnorms.len()).map(|i| vnorms[i]));
+                    let t = vt
+                        .and_then(|s| obj_index(s, vtex.len()).map(|i| vtex[i]))
+                        .unwrap_or(Vec2::ZERO);
                     corners.push((p, n, t, col));
                 }
-                if corners.len() < 3 {
-                    return Err(err("face with fewer than 3 vertices"));
+                if bad_face || corners.len() < 3 {
+                    continue;
                 }
                 let key = (current_group.clone(), current_mtl.clone());
                 let b_idx = *bucket_map.entry(key.clone()).or_insert_with(|| {
@@ -3400,6 +3523,74 @@ f 4 5 6
         assert_eq!(parts[1].color, Some([0.1, 0.2, 0.9]));
         assert!((parts[1].transparency - 0.5).abs() < 1e-5);
         assert!(parts[1].diffuse_texture.is_none());
+    }
+
+    #[test]
+    fn obj_bom_crlf_negative_indices_ngon_vcolors_and_missing_mtl() {
+        let obj = "\u{feff}mtllib nonexistent_materials.mtl\r\n\
+            o Pentagon\r\n\
+            usemtl MissingMat\r\n\
+            v 0 0 0 1 0 0\r\n\
+            v 2 0 0 0 1 0\r\n\
+            v 3 1 0 0 0 1\r\n\
+            v 1 2 0 1 1 0\r\n\
+            v -1 1 0 1 0 1\r\n\
+            f -5 -4 -3 -2 -1\r\n\
+            f 1 2\r\n";
+
+        // Both parse() and parse_obj_scene() handle BOM, CRLF, negative indices, n-gon, vertex colors, and missing MTL.
+        let parts = parse_obj_scene(obj.as_bytes(), Some(std::path::Path::new("/tmp")))
+            .expect("missing .mtl and stray 2-vertex face must not fail OBJ scene import");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "Pentagon");
+        assert_eq!(parts[0].mesh.positions.len(), 9, "pentagon -> 3 triangles (9 corners)");
+        assert!(parts[0].mesh.colors_tint);
+        assert_eq!(parts[0].mesh.colors[0], glam::Vec4::new(1.0, 0.0, 0.0, 1.0));
+        assert!(
+            parts[0]
+                .mesh
+                .normals
+                .iter()
+                .all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4),
+            "missing normals must be auto-computed"
+        );
+        assert!(parts[0].diffuse_texture.is_none());
+        assert!(parts[0].color.is_none());
+    }
+
+    #[test]
+    fn obj_mtl_bom_spaces_windows_backslashes_and_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio_obj_mtl_win_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Textures")).unwrap();
+        let diff_bytes = b"\x89PNG\r\n\x1a\nSPACED_DIFF".to_vec();
+        let norm_bytes = b"\x89PNG\r\n\x1a\nWIN_ABS_NORM".to_vec();
+        std::fs::write(dir.join("Textures/My Wood Diffuse.png"), &diff_bytes).unwrap();
+        std::fs::write(dir.join("Textures/Wood_Normal.png"), &norm_bytes).unwrap();
+
+        let mtl = "\u{feff}newmtl WoodMat\r\n\
+            Kd 0.9 0.8 0.7\r\n\
+            map_Kd -s 1 1 1 -o 0 0 0 Textures\\My Wood Diffuse.png\r\n\
+            map_Bump -bm 1.5 C:\\Users\\Artist\\Assets\\wood_normal.PNG\r\n";
+        std::fs::write(dir.join("my scene.mtl"), mtl).unwrap();
+
+        let obj = "\u{feff}mtllib my scene.mtl\r\n\
+            v 0 0 0\r\n\
+            v 1 0 0\r\n\
+            v 0 1 0\r\n\
+            usemtl WoodMat\r\n\
+            f 1/99/99 2/99/99 3/99/99\r\n";
+        let parts = parse_obj_scene(obj.as_bytes(), Some(&dir))
+            .expect("OBJ with BOM, spaced MTL, Windows texture paths, and bad vt/vn must import cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].diffuse_texture.as_deref(), Some(diff_bytes.as_slice()));
+        assert_eq!(parts[0].normal_texture.as_deref(), Some(norm_bytes.as_slice()));
+        assert!(parts[0].mesh.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4));
     }
 }
 

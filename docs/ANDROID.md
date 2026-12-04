@@ -12,8 +12,11 @@ workspace's crates like the rest of the engine: `touch_input.rs` and
 `device_sensors.rs` in rustudio-engine (the sensors behind a `Source` the
 Android entry point installs), `touch_gestures.rs` in rustudio-player.
 Targets:
-`aarch64-linux-android` (arm64-v8a, every phone and tablet) and
-`x86_64-linux-android` (the emulator).
+`aarch64-linux-android` (arm64-v8a, every current phone and tablet),
+`armv7-linux-androideabi` (armeabi-v7a, 32-bit ARM devices),
+`x86_64-linux-android` (the emulator) and `i686-linux-android` (x86,
+32-bit emulator images and devices). See "32-bit ABIs" below for what
+differs on the two 32-bit targets.
 
 ## Building
 
@@ -103,6 +106,67 @@ xbuild quirks worth knowing (commit e67b501):
   `XBUILD_SYSROOT=0` skips the step) and prints which; nothing is added
   to the APK. A stub in `libs/arm64-v8a/` would be shipped and would
   shadow the real library in the driver's namespace — don't.
+
+## 32-bit ABIs (`armeabi-v7a`, `x86`)
+
+The two 32-bit targets, `armv7-linux-androideabi` and `i686-linux-android`,
+build the same `librustudio_android.so` as the 64-bit ones, but not through
+xbuild: xbuild (commit e67b501) takes `--arch arm64` and `--arch x64` only.
+`tools/android/build-32bit.sh` runs `cargo build -p rustudio-android
+--target <triple>` with the NDK's clang as compiler and linker
+(`ANDROID_NDK_HOME`, NDK r25 or newer, API 26 like the manifest's
+`min_sdk_version`) and leaves the libraries in
+`target/android-32bit/<abi>/`. The manifest is the same for every ABI, so a
+32-bit library only has to sit at `lib/<abi>/librustudio_android.so` in the
+APK that xbuild built for arm64:
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk
+APK=target/x/release/android/rustudio-android.apk \
+  tools/android/build-32bit.sh armeabi-v7a x86
+zipalign -p -f 4 target/x/release/android/rustudio-android-multiabi-unsigned.apk app.apk
+apksigner sign --ks my.keystore app.apk
+```
+
+`tools/android/add_abi_libs.py IN.apk OUT.apk ABI=path ...` is the step that
+adds the libraries (it drops the old signature, stores the `.so` files
+uncompressed). CI does the same in the `build-32bit` and `universal-apk`
+jobs of `.github/workflows/android-apk.yml`, and the universal APK check
+fails if either 32-bit library is missing.
+
+What differs from the 64-bit builds:
+
+- **No Luau native code.** Luau's code generator exists for x86_64 and
+  AArch64 only. `vendor/luau0-src` builds `luau/CodeGen/stub/
+  lcodegen_unsupported.cpp` instead of the generator for any other
+  architecture: `luau_codegen_supported()` answers 0, so mlua never creates
+  or calls it and `--!native` / `@native` code runs in the interpreter, as
+  it does with `RUSTUDIO_NO_NATIVE=1`. The four `luau_codegen_*` symbols
+  stay defined, so `-Wl,--no-undefined` is still satisfied.
+- **No Turnip / PanVK.** The Mesa drivers and libadrenotools ship for
+  arm64-v8a only (`src/android/turnip.rs` stops at `cfg!(not(target_arch =
+  "aarch64"))`); a 32-bit device uses its own Vulkan or OpenGL ES driver.
+- **No Discord Social SDK library.** The private SDK has arm64-v8a and
+  x86_64 builds; on the 32-bit ABIs `libdiscord_partner_sdk.so` isn't
+  found and Rich Presence stays off (`discord_rpc.rs` logs it and goes on).
+- **Luau's userdata header.** `Udata` puts its data at offset 16 on
+  arm64, x86_64 and armv7, but at 12 on i686 (a `double` inside a struct is
+  4-aligned there). `ltypes.rs probe_cframe_header` reads the tag and length
+  at fixed offsets before the data, so it is skipped on `x86` and CFrames
+  are read through the stack, the fallback it already had.
+- **Address space.** A 32-bit process has 3 GB or less to itself, so large
+  places and big texture sets hit the limit long before a 64-bit build
+  would; `memory.rs` logs the resident size the same way.
+- **Floating point.** The armv7 target has no NEON by default (Rust's
+  `armv7-linux-androideabi` baseline is VFPv3-D16, matching the NDK's
+  `armeabi-v7a`), so glam and rapier use their scalar paths there.
+
+Status: the 32-bit targets were added by reading the code for 32-bit
+assumptions, with no NDK in the authoring environment. The first CI run of
+`build-32bit`, and a run on a 32-bit device or an x86 emulator image, are
+the checks that count; a link error there, or a crash at
+`NativeActivity.onCreate`, is the place to look (`adb logcat -s rustudio
+RustStdoutStderr`).
 
 ## What is where
 

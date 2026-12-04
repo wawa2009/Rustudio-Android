@@ -18,3 +18,5 @@
 # phone's "cannot locate symbol".
 CXXSTDLIB_aarch64_linux_android = "c++_static"
 CXXSTDLIB_x86_64_linux_android = "c++_static"
+CXXSTDLIB_armv7_linux_androideabi = "c++_static"
+CXXSTDLIB_i686_linux_android = "c++_static"

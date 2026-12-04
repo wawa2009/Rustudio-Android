@@ -22,3 +22,14 @@ Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug
 name), `lua_getinfoscript` (lua_getinfo as scripts see it: engine
 `=rustudio.*` closures read as C functions), and `getfenv` never handing a
 script the host's own globals table (`lbaselib.cpp`).
+
+## Code generator stub on 32-bit targets
+
+`src/lib.rs`, `luau/CodeGen/stub/lcodegen_unsupported.cpp`: Luau's code
+generator targets x86_64 and AArch64 only. For any other target
+architecture (armv7 and i686 Android) the `luaucodegen` library is built
+from the stub, whose `luau_codegen_supported()` returns 0 and whose
+`luau_codegen_create` / `compile` / `compile_native` do nothing, instead
+of from `luau/CodeGen/src`. mlua only calls the generator after
+`luau_codegen_supported()` answers non-zero, so `--!native` code runs
+interpreted.

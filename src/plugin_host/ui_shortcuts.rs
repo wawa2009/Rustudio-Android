@@ -28,7 +28,7 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 use rbx_dom_weak::types::Ref;
 
 use crate::app::Editor;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 #[derive(Default)]
 pub struct Shortcuts {
@@ -246,7 +246,8 @@ impl Editor {
             .default_size([700.0, 500.0])
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Keyboard").color(theme::TEXT_DIM));
+                let pal = theme::current();
+                ui.label(egui::RichText::new("Keyboard").color(pal.text_dim));
                 ui.add(egui::TextEdit::singleline(&mut self.plugin_bar.shortcuts.search).hint_text("Search Actions").desired_width(f32::INFINITY));
                 let q = self.plugin_bar.shortcuts.search.to_lowercase();
                 egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
@@ -267,7 +268,7 @@ impl Editor {
                                     }
                                 }
                                 None => {
-                                    ui.label(egui::RichText::new(&r.shortcut).color(theme::TEXT_DIM));
+                                    ui.label(egui::RichText::new(&r.shortcut).color(pal.text_dim));
                                 }
                             }
                             ui.label(&r.description);

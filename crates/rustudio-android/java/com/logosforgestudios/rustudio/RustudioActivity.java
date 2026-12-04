@@ -25,7 +25,11 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.webkit.MimeTypeMap;
@@ -87,7 +91,9 @@ public class RustudioActivity extends NativeActivity {
     private final java.util.HashSet<Integer> activeShortcutKeys = new java.util.HashSet<Integer>();
     private View captureView = null;
     private boolean pointerCaptureListenerInstalled = false;
+    private boolean pointerCaptured = false;
     private boolean hardwareMouseActive = false;
+    private ColorDrawable darkBgDrawable = null;
     private InputManager inputManager = null;
     private InputManager.InputDeviceListener inputDeviceListener = null;
     private boolean imeOpen = false;
@@ -97,6 +103,12 @@ public class RustudioActivity extends NativeActivity {
     private float lastUncapturedMouseY = Float.NaN;
     private float lastTouchpadX = Float.NaN;
     private float lastTouchpadY = Float.NaN;
+    private ConnectivityManager discordConnectivityManager = null;
+    private ConnectivityManager.NetworkCallback discordNetworkCallback = null;
+    private volatile boolean discordHadInitialNetwork = false;
+    private volatile int discordLastTransportMask = -1;
+    private volatile long discordLastNetworkNotifyMs = 0L;
+    private volatile boolean discordServiceRunning = false;
 
     static {
         // Register librustudio_android.so with this ClassLoader so ART resolves
@@ -119,6 +131,7 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeOnTrimMemory(int level);
     static native void nativeOnSafDocumentCreated(String uri);
     static native void nativeOnSafDocumentOpened(String uri);
+    static native void nativeOnNetworkChanged();
 
     private void applyDarkFullscreenWindow() {
         Window w = getWindow();
@@ -136,7 +149,10 @@ public class RustudioActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT >= 30) {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
-        w.setBackgroundDrawable(new ColorDrawable(darkBg));
+        if (darkBgDrawable == null) {
+            darkBgDrawable = new ColorDrawable(darkBg);
+        }
+        w.setBackgroundDrawable(darkBgDrawable);
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -423,6 +439,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onPointerCaptureChanged(boolean hasCapture) {
         super.onPointerCaptureChanged(hasCapture);
+        pointerCaptured = hasCapture;
         lastUncapturedMouseX = Float.NaN;
         lastUncapturedMouseY = Float.NaN;
         lastTouchpadX = Float.NaN;
@@ -677,8 +694,16 @@ public class RustudioActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
-        harvestHistoricalExitReasons();
-        applyDarkFullscreenWindow();
+        // Run ApplicationExitInfo + MediaStore crash harvesting on a low-priority
+        // background thread so cold startup never blocks the UI thread on eMMC/IPC I/O.
+        Thread exitHarvester = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                harvestHistoricalExitReasons();
+            }
+        }, "rustudio-exit-harvester");
+        exitHarvester.setPriority(Thread.MIN_PRIORITY);
+        exitHarvester.start();
         super.onCreate(savedInstanceState);
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
@@ -696,6 +721,7 @@ public class RustudioActivity extends NativeActivity {
         addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
         installCapturedPointerListenerIfNeeded(captureView);
         initDiscordSocialSdk();
+        registerDiscordNetworkCallback();
     }
 
     private void initDiscordSocialSdk() {
@@ -706,6 +732,118 @@ public class RustudioActivity extends NativeActivity {
         } catch (Throwable t) {
             android.util.Log.w("RustudioDiscord", "DiscordSocialSdkInit failed", t);
         }
+    }
+
+    /**
+     * Called from Rust JNI (src/discord_rpc.rs) when Discord Rich Presence becomes
+     * active or is disabled/disconnected, so the lightweight foreground keepalive
+     * service runs only while needed.
+     */
+    public void setDiscordPresenceServiceActive(final boolean active) {
+        if (discordServiceRunning == active) {
+            return;
+        }
+        discordServiceRunning = active;
+        try {
+            Intent intent = new Intent(this, DiscordPresenceService.class);
+            if (active) {
+                intent.setAction(DiscordPresenceService.ACTION_START);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+            } else {
+                intent.setAction(DiscordPresenceService.ACTION_STOP);
+                stopService(intent);
+            }
+        } catch (Throwable t) {
+            discordServiceRunning = false;
+            android.util.Log.w("RustudioDiscord", "Failed to update DiscordPresenceService (active=" + active + ")", t);
+        }
+    }
+
+    private static int discordTransportMask(NetworkCapabilities caps) {
+        if (caps == null) {
+            return 0;
+        }
+        int mask = 0;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            mask |= 1;
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            mask |= 2;
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            mask |= 4;
+        }
+        return mask;
+    }
+
+    private void notifyDiscordNetworkChanged() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - discordLastNetworkNotifyMs < 350L) {
+            return;
+        }
+        discordLastNetworkNotifyMs = now;
+        try {
+            nativeOnNetworkChanged();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerDiscordNetworkCallback() {
+        if (discordNetworkCallback != null) {
+            return;
+        }
+        try {
+            discordConnectivityManager =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (discordConnectivityManager == null) {
+                return;
+            }
+            discordHadInitialNetwork = false;
+            discordLastTransportMask = -1;
+            discordNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (!discordHadInitialNetwork) {
+                        discordHadInitialNetwork = true;
+                        return;
+                    }
+                    notifyDiscordNetworkChanged();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    notifyDiscordNetworkChanged();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    int mask = discordTransportMask(caps);
+                    int prev = discordLastTransportMask;
+                    discordLastTransportMask = mask;
+                    if (prev != -1 && prev != mask) {
+                        notifyDiscordNetworkChanged();
+                    }
+                }
+            };
+            discordConnectivityManager.registerDefaultNetworkCallback(discordNetworkCallback);
+        } catch (Throwable t) {
+            android.util.Log.w("RustudioDiscord", "Failed to register NetworkCallback", t);
+            discordNetworkCallback = null;
+        }
+    }
+
+    private void unregisterDiscordNetworkCallback() {
+        if (discordConnectivityManager != null && discordNetworkCallback != null) {
+            try {
+                discordConnectivityManager.unregisterNetworkCallback(discordNetworkCallback);
+            } catch (Throwable ignored) {
+            }
+        }
+        discordNetworkCallback = null;
     }
 
     private boolean hasAnyPhysicalHardwareMouse() {
@@ -854,7 +992,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
             nativeOnTrimMemory(level);
         }
     }
@@ -905,8 +1043,9 @@ public class RustudioActivity extends NativeActivity {
                     pickedRoot.mkdirs();
                     pruneOldPickedDirs(pickedRoot, 60);
                     String batchTag = String.valueOf(System.currentTimeMillis());
+                    String[] copyError = new String[1];
                     for (int i = 0; i < uris.size(); i++) {
-                        File copied = copyUriToPickedCache(uris.get(i), pickedRoot, batchTag, i);
+                        File copied = copyUriToPickedCache(uris.get(i), pickedRoot, batchTag, i, copyError);
                         if (copied != null) {
                             if (joined.length() > 0) {
                                 joined.append('\n');
@@ -914,18 +1053,31 @@ public class RustudioActivity extends NativeActivity {
                             joined.append(copied.getAbsolutePath());
                         }
                     }
-                    nativeOnSafDocumentOpened(joined.toString());
+                    if (joined.length() == 0 && copyError[0] != null) {
+                        String cleanErr = copyError[0].replace('\n', ' ').replace('\r', ' ');
+                        nativeOnSafDocumentOpened("ERR:" + cleanErr);
+                    } else if (joined.length() == 0) {
+                        nativeOnSafDocumentOpened("ERR:Failed to copy selected document");
+                    } else {
+                        nativeOnSafDocumentOpened(joined.toString());
+                    }
                 }
             }, "rustudio-saf-copy").start();
         }
     }
 
-    private File copyUriToPickedCache(Uri uri, File pickedRoot, String batchTag, int index) {
+    private File copyUriToPickedCache(Uri uri, File pickedRoot, String batchTag, int index, String[] errorOut) {
         if (uri == null) {
+            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
+                errorOut[0] = "Selected document URI is null";
+            }
             return null;
         }
         ContentResolver resolver = getContentResolver();
         if (resolver == null) {
+            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
+                errorOut[0] = "ContentResolver unavailable";
+            }
             return null;
         }
         String fileName = queryDisplayName(resolver, uri);
@@ -965,6 +1117,13 @@ public class RustudioActivity extends NativeActivity {
         try (InputStream in = resolver.openInputStream(uri);
              FileOutputStream out = new FileOutputStream(dest)) {
             if (in == null) {
+                if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
+                    errorOut[0] = "Unable to open input stream for selected document";
+                }
+                try {
+                    dest.delete();
+                } catch (Throwable ignored) {
+                }
                 return null;
             }
             byte[] buf = new byte[65536];
@@ -974,10 +1133,15 @@ public class RustudioActivity extends NativeActivity {
             }
             out.flush();
             return dest;
-        } catch (Throwable t) {
+        } catch (Throwable e) {
             try {
                 dest.delete();
             } catch (Throwable ignored) {
+            }
+            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
+                errorOut[0] = (e.getMessage() != null && !e.getMessage().isEmpty())
+                        ? e.getMessage()
+                        : e.getClass().getSimpleName();
             }
             return null;
         }
@@ -1151,6 +1315,10 @@ public class RustudioActivity extends NativeActivity {
             }
             installReceiver = null;
         }
+        unregisterDiscordNetworkCallback();
+        if (isFinishing()) {
+            setDiscordPresenceServiceActive(false);
+        }
         super.onDestroy();
     }
 
@@ -1294,6 +1462,7 @@ public class RustudioActivity extends NativeActivity {
      * running C/C++ atexit destructors while background threads are still alive.
      */
     public void exitApp() {
+        setDiscordPresenceServiceActive(false);
         try {
             if (Build.VERSION.SDK_INT >= 21) {
                 finishAndRemoveTask();
@@ -1349,7 +1518,7 @@ public class RustudioActivity extends NativeActivity {
                 forwardUncapturedMouseEvent(ev);
             }
             return true;
-        } else if (isRealFingerTouchEvent(ev)) {
+        } else if ((hardwareMouseActive || pointerCaptured) && isRealFingerTouchEvent(ev)) {
             releaseHardwareMouseCapture(true);
         }
         return super.dispatchTouchEvent(ev);

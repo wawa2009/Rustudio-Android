@@ -430,8 +430,10 @@ impl Game {
                     s.physics.teleport_humanoid(model, &xf);
                     ch.last_root = Some(xf);
                 }
+                ch.spawn_hold_until = None;
             } else if let Some((xf, side)) = script_root {
                 Self::hum_server_root(ch, &mut s.physics, xf, side);
+                ch.spawn_hold_until = None;
             }
             // An Anchored root (either side) or a root rigidly welded to an
             // Anchored part (e.g. Motor6D to a moving anchored craft) holds the
@@ -445,6 +447,45 @@ impl Game {
             let client_root = s.map.s2c.get(&root).copied();
             let client_held = client_root
                 .is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| anchored(cd, c)));
+            // Spawn hold: right after spawn/respawn, keep the character anchored
+            // until solid, non-pending ground is ready beneath the spawn column
+            // (or until the timeout expires). Clear immediately once ground is solid
+            // so later streamed-out floors still let the character fall.
+            let mut spawn_held = false;
+            if let Some(until) = ch.spawn_hold_until {
+                if s.time >= until {
+                    ch.spawn_hold_until = None;
+                } else {
+                    let hold_xf = s
+                        .physics
+                        .humanoid_root(model)
+                        .map(|(xf, _, _)| xf)
+                        .or(ch.last_root)
+                        .or(server_now);
+                    if let Some(xf) = hold_xf {
+                        let own: HashSet<Ref> = self
+                            .doc
+                            .dom
+                            .descendants_of(model)
+                            .filter(|i| doc::is_a(&i.class, "BasePart"))
+                            .map(|i| i.referent())
+                            .collect();
+                        let max_drop = 64.0;
+                        let pending = s.physics.has_pending_mesh_in_column(xf.pos, max_drop)
+                            || s.client_sim
+                                .physics()
+                                .is_some_and(|cp| cp.has_pending_mesh_in_column(xf.pos, max_drop));
+                        let has_floor = s.physics.has_solid_floor_below(xf.pos, max_drop, &own);
+                        let unstreamed_below =
+                            !has_floor && s.physics.has_unstreamed_floor_below(xf.pos, max_drop);
+                        if pending || unstreamed_below {
+                            spawn_held = true;
+                        } else {
+                            ch.spawn_hold_until = None;
+                        }
+                    }
+                }
+            }
             let at = if client_held {
                 client_root
                     .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, c)))
@@ -452,6 +493,12 @@ impl Game {
                     .or(ch.last_root)
             } else if server_held {
                 rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
+            } else if spawn_held {
+                s.physics
+                    .humanoid_root(model)
+                    .map(|(xf, _, _)| xf)
+                    .or(ch.last_root)
+                    .or(server_now)
             } else {
                 None
             };
@@ -692,10 +739,13 @@ impl Game {
         };
         let anchored = is_anchored(&self.doc, root)
             || self.play.as_ref().is_some_and(|s| {
-                s.map
-                    .s2c
-                    .get(&root)
-                    .is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| is_anchored(cd, *c)))
+                s.character
+                    .as_ref()
+                    .is_some_and(|ch| ch.spawn_hold_until.is_some())
+                    || s.map
+                        .s2c
+                        .get(&root)
+                        .is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| is_anchored(cd, *c)))
             });
         let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
         let legs = if rig_type == RigType::R6 {

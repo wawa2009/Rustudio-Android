@@ -41,13 +41,7 @@ pub enum AssetDownloadError {
 
 impl AssetDownloadError {
     pub(crate) fn from_ureq(asset_id: u64, stage: &str, err: ureq::Error) -> Self {
-        let transient = matches!(
-            err,
-            ureq::Error::Timeout(_)
-                | ureq::Error::Io(_)
-                | ureq::Error::ConnectionFailed
-                | ureq::Error::HostNotFound
-        );
+        let transient = crate::http::is_transient_ureq_error(&err);
         let wrapped = Error(format!("asset {asset_id}: {stage}: {err}"));
         if transient {
             Self::Transient { status: 0, retry_after: None, error: wrapped }
@@ -62,7 +56,7 @@ impl AssetDownloadError {
         response: &ureq::http::Response<ureq::Body>,
     ) -> Option<Self> {
         let status = response.status().as_u16();
-        if !matches!(status, 429 | 502 | 503) {
+        if !crate::http::is_transient_status(status) {
             return None;
         }
         let retry_after = response.headers().get("retry-after").cloned();
@@ -119,14 +113,19 @@ pub fn public_asset_typed(asset_id: u64) -> std::result::Result<Vec<u8>, AssetDo
 /// neither a redirect nor a refusal) the v2 descriptor's first location.
 fn public_asset_location(a: &ureq::Agent, asset_id: u64) -> std::result::Result<String, AssetDownloadError> {
     let url = format!("{PUBLIC_ASSET_V1_URL}?id={asset_id}");
-    let mut r = a
-        .get(&url)
-        .config()
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .build()
-        .call()
-        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "public asset delivery", e))?;
+    let mut r = crate::http::retry_idempotent(
+        None,
+        |_| {
+            a.get(&url)
+                .config()
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .build()
+                .call()
+        },
+        |_| None,
+    )
+    .map_err(|e| AssetDownloadError::from_ureq(asset_id, "public asset delivery", e))?;
     if let Some(error) = AssetDownloadError::transient_response(asset_id, "public asset delivery", &r) {
         return Err(error);
     }
@@ -156,12 +155,23 @@ fn refusal(text: &str) -> Option<String> {
 /// The v2 descriptor's first location (`locations[0].location`).
 fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Result<String, AssetDownloadError> {
     let url = format!("{PUBLIC_ASSET_DELIVERY_URL}/{asset_id}");
-    let mut r = a.get(&url).call().map_err(Error::from)?;
-    if let Some(error) = AssetDownloadError::transient_response(asset_id, "public asset delivery", &r) {
+    let (status, text, transient_err) = crate::http::retry_idempotent(
+        None,
+        |_| {
+            let mut r = a.get(&url).call()?;
+            if let Some(error) = AssetDownloadError::transient_response(asset_id, "public asset delivery", &r) {
+                return Ok((r.status().as_u16(), String::new(), Some(error)));
+            }
+            let status = r.status().as_u16();
+            let text = r.body_mut().read_to_string()?;
+            Ok((status, text, None))
+        },
+        |_| None,
+    )
+    .map_err(|e| AssetDownloadError::from_ureq(asset_id, "public asset delivery", e))?;
+    if let Some(error) = transient_err {
         return Err(error);
     }
-    let status = r.status().as_u16();
-    let text = r.body_mut().read_to_string().map_err(Error::from)?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
         Error(format!(
             "asset {asset_id}: public asset delivery returned HTTP {status}"
@@ -191,32 +201,45 @@ fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Resu
 
 /// An asset's bytes from its CDN location; gzip bodies are inflated.
 fn download_location(a: &ureq::Agent, asset_id: u64, location: &str) -> std::result::Result<Vec<u8>, AssetDownloadError> {
-    let mut r = a.get(location)
-        .header("Accept-Encoding", "gzip")
-        .call()
-        .map_err(Error::from)?;
-    if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &r) {
+    let (status, bytes, transient_err) = crate::http::retry_idempotent(
+        None,
+        |_| {
+            let mut r = a.get(location)
+                .header("Accept-Encoding", "gzip")
+                .call()?;
+            if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &r) {
+                return Ok((r.status().as_u16(), Vec::new(), Some(error)));
+            }
+            let status = r.status().as_u16();
+            if !r.status().is_success() {
+                return Ok((status, Vec::new(), None));
+            }
+            let mut bytes = Vec::new();
+            r.body_mut()
+                .with_config()
+                .limit(256 << 20)
+                .reader()
+                .read_to_end(&mut bytes)
+                .map_err(ureq::Error::Io)?;
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_end(&mut out)
+                    .map_err(ureq::Error::Io)?;
+                bytes = out;
+            }
+            Ok((status, bytes, None))
+        },
+        |_| None,
+    )
+    .map_err(|e| AssetDownloadError::from_ureq(asset_id, "download", e))?;
+    if let Some(error) = transient_err {
         return Err(error);
     }
-    if !r.status().is_success() {
+    if !(200..300).contains(&status) {
         return Err(Error(format!(
-            "asset {asset_id}: download returned HTTP {}",
-            r.status().as_u16()
+            "asset {asset_id}: download returned HTTP {status}"
         )).into());
-    }
-    let mut bytes = Vec::new();
-    r.body_mut()
-        .with_config()
-        .limit(256 << 20)
-        .reader()
-        .read_to_end(&mut bytes)
-        .map_err(Error::from)?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(&bytes[..])
-            .read_to_end(&mut out)
-            .map_err(Error::from)?;
-        bytes = out;
     }
     Ok(bytes)
 }
@@ -270,11 +293,11 @@ pub fn agent() -> ureq::Agent {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_resolve(Some(std::time::Duration::from_secs(15)))
-            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_connect(Some(crate::http::CONNECT_TIMEOUT))
             .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
             .timeout_per_read(Some(std::time::Duration::from_secs(60)))
-            .max_idle_connections_per_host(8)
-            .max_idle_connections(24)
+            .max_idle_connections_per_host(crate::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+            .max_idle_connections(crate::http::MAX_IDLE_CONNECTIONS)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build();
         crate::http::agent(config)
@@ -625,7 +648,16 @@ pub fn headshots(user_ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
         "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={}&size=150x150&format=Png&isCircular=false",
         ids.join(",")
     );
-    let text = agent.get(&url).call()?.body_mut().read_to_string()?;
+    let (_, text) = crate::http::retry_idempotent(
+        None,
+        |_| {
+            let mut r = agent.get(&url).call()?;
+            let status = r.status().as_u16();
+            let text = r.body_mut().read_to_string()?;
+            Ok((status, text))
+        },
+        |(status, _)| Some(*status),
+    )?;
     let v: serde_json::Value = serde_json::from_str(&text)?;
     let mut out = Vec::new();
     for t in v.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
@@ -635,12 +667,20 @@ pub fn headshots(user_ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
         ) else {
             continue;
         };
-        if let Ok(mut r) = agent.get(img).call() {
-            if r.status().as_u16() == 200 {
-                if let Ok(bytes) = r.body_mut().with_config().limit(4 << 20).read_to_vec() {
-                    out.push((id, bytes));
+        if let Ok((200, bytes)) = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let mut r = agent.get(img).call()?;
+                let status = r.status().as_u16();
+                if status != 200 {
+                    return Ok((status, Vec::new()));
                 }
-            }
+                let bytes = r.body_mut().with_config().limit(4 << 20).read_to_vec()?;
+                Ok((status, bytes))
+            },
+            |(status, _)| Some(*status),
+        ) {
+            out.push((id, bytes));
         }
     }
     Ok(out)

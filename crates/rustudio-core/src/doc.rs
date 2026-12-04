@@ -1322,18 +1322,22 @@ impl Document {
     /// Decodes a Roblox XML place/model (`.rbxlx` / `.rbxmx`) with automatic
     /// fallback sanitization for malformed entities, unescaped `&`/`<`, illegal
     /// XML 1.0 control characters, non-UTF-8 bytes, malformed comments, trailing
-    /// junk, and sparse/reordered composite property tags.
+    /// junk, sparse/reordered composite property tags, and newer/unknown properties.
     pub fn decode_xml(bytes: &[u8]) -> Result<WeakDom, String> {
-        let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let trimmed = trimmed
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .map_or(&trimmed[trimmed.len()..], |i| &trimmed[i..]);
+        let trimmed = strip_bom_and_leading_ws(bytes);
+        let read_unknown_opts = || {
+            rbx_xml::DecodeOptions::new()
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown)
+        };
         match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
             Ok(dom) => Ok(dom),
             Err(first_err) => {
+                if let Ok(dom) = rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
+                    return Ok(dom);
+                }
                 if let Some(fixed) = normalize_roblox_xml(trimmed) {
-                    rbx_xml::from_reader_default(Cursor::new(fixed))
+                    rbx_xml::from_reader_default(Cursor::new(&fixed))
+                        .or_else(|_| rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts()))
                         .map_err(|e| e.to_string())
                 } else {
                     Err(first_err.to_string())
@@ -1343,11 +1347,7 @@ impl Document {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<WeakDom, String> {
-        let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let trimmed = trimmed
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .map_or(&trimmed[trimmed.len()..], |i| &trimmed[i..]);
+        let trimmed = strip_bom_and_leading_ws(bytes);
         let xml = !trimmed.starts_with(b"<roblox!")
             && (trimmed.starts_with(b"<roblox")
                 || trimmed.starts_with(b"<?xml")
@@ -1355,17 +1355,46 @@ impl Document {
         if xml {
             Self::decode_xml(trimmed)
         } else {
-            rbx_binary::from_reader(Cursor::new(bytes)).map_err(|e| e.to_string())
+            let bin_slice = trimmed;
+            match rbx_binary::from_reader(Cursor::new(bin_slice)) {
+                Ok(dom) => Ok(dom),
+                Err(first_err) => {
+                    if let Some(salvaged) = salvage_binary_chunks(bin_slice) {
+                        if let Ok(dom) = rbx_binary::from_reader(Cursor::new(&salvaged.bytes)) {
+                            log::warn!(
+                                "Binary decode salvage succeeded (skipped {} unknown chunk(s), {} unsupported PROP chunk(s){})",
+                                salvaged.skipped_unknown,
+                                salvaged.skipped_props,
+                                if salvaged.synthesized_end { ", synthesized END chunk" } else { "" }
+                            );
+                            return Ok(dom);
+                        }
+                    }
+                    Err(first_err.to_string())
+                }
+            }
         }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        let (kind, _) = Self::kind_for(path)
-            .ok_or("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)")?;
+        let kind_from_ext = Self::kind_for(path).map(|(k, _)| k);
+        if kind_from_ext.is_none() {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut head = [0u8; 256];
+            let n = file
+                .read(&mut head)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if sniff_roblox_magic(&head[..n]).is_none() {
+                return Err("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)".into());
+            }
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
         let dom = Self::decode(&bytes)?;
         crate::load_trace::mark("place parsed");
+        let kind = kind_from_ext.unwrap_or_else(|| infer_doc_kind(&dom));
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -6039,6 +6068,519 @@ mod studio_defaults_tests {
         assert_eq!(studio_default("Model", "Scale"), Some(Variant::Float32(1.0)));
         assert_eq!(studio_default("Tool", "Scale"), Some(Variant::Float32(1.0)));
     }
+
+    #[test]
+    fn binary_decode_strips_bom_and_whitespace() {
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = src.root_ref();
+        let part = src.insert(root, InstanceBuilder::new("Part").with_name("BomPart"));
+        let mut raw = Vec::new();
+        rbx_binary::to_writer(&mut raw, &src, &[part]).expect("serialize binary");
+
+        let mut prefixed = Vec::new();
+        prefixed.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        prefixed.extend_from_slice(b"  \r\n");
+        prefixed.extend_from_slice(&raw);
+
+        let decoded = Document::decode(&prefixed).expect("BOM-prefixed binary should decode");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.name, "BomPart");
+    }
+
+    #[test]
+    fn binary_decode_salvages_unknown_chunks_unsupported_props_and_missing_end() {
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = src.root_ref();
+        let part = src.insert(root, InstanceBuilder::new("Part").with_name("SalvagedPart"));
+        let mut raw = Vec::new();
+        rbx_binary::to_writer(&mut raw, &src, &[part]).expect("serialize binary");
+
+        // Locate the END\0 chunk near the end so we can inject unknown & unsupported chunks before it and drop END\0.
+        let end_pos = raw
+            .windows(4)
+            .rposition(|w| w == b"END\0")
+            .expect("END chunk present");
+        let mut mutated = raw[..end_pos].to_vec();
+
+        // 1. Inject an unknown SIGN chunk
+        let sign_payload = b"signature-bytes";
+        mutated.extend_from_slice(b"SIGN");
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(&(sign_payload.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(sign_payload);
+
+        // 2. Inject an uncompressed PROP chunk with unsupported prop_type = 0x25 (37)
+        let mut bad_prop_raw = Vec::new();
+        bad_prop_raw.extend_from_slice(&0u32.to_le_bytes()); // class_id 0
+        bad_prop_raw.extend_from_slice(&(10u32).to_le_bytes()); // name_len
+        bad_prop_raw.extend_from_slice(b"FutureProp");
+        bad_prop_raw.push(0x25); // unsupported type > 0x22
+        bad_prop_raw.extend_from_slice(&[1, 2, 3, 4]);
+        mutated.extend_from_slice(b"PROP");
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(&(bad_prop_raw.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(&bad_prop_raw);
+
+        // 3. Inject an LZ4-compressed PROP chunk with unsupported prop_type = 0x1D
+        let mut bad_prop_lz4_src = Vec::new();
+        bad_prop_lz4_src.extend_from_slice(&0u32.to_le_bytes());
+        bad_prop_lz4_src.extend_from_slice(&(8u32).to_le_bytes());
+        bad_prop_lz4_src.extend_from_slice(b"ByteProp");
+        bad_prop_lz4_src.push(0x1D); // unsupported gap type
+        let bad_prop_lz4 = lz4_flex::block::compress(&bad_prop_lz4_src);
+        mutated.extend_from_slice(b"PROP");
+        mutated.extend_from_slice(&(bad_prop_lz4.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&(bad_prop_lz4_src.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(&bad_prop_lz4);
+
+        // 4. Inject a Zstd-compressed PROP chunk with unsupported prop_type = 0x00
+        let mut bad_prop_zstd_src = Vec::new();
+        bad_prop_zstd_src.extend_from_slice(&0u32.to_le_bytes());
+        bad_prop_zstd_src.extend_from_slice(&(8u32).to_le_bytes());
+        bad_prop_zstd_src.extend_from_slice(b"ZeroProp");
+        bad_prop_zstd_src.push(0x00);
+        let bad_prop_zstd = zstd::bulk::compress(&bad_prop_zstd_src, 0).unwrap();
+        mutated.extend_from_slice(b"PROP");
+        mutated.extend_from_slice(&(bad_prop_zstd.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&(bad_prop_zstd_src.len() as u32).to_le_bytes());
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+        mutated.extend_from_slice(&bad_prop_zstd);
+
+        // Intentionally omit END\0 to test END synthesis as well.
+        assert!(rbx_binary::from_reader(Cursor::new(&mutated)).is_err());
+
+        let decoded = Document::decode(&mutated).expect("salvage should recover binary model");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "SalvagedPart");
+    }
+
+    #[test]
+    fn xml_decode_reads_unknown_properties_fallback() {
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <string name="Name">ModernXmlPart</string>
+                    <string name="BrandNewFutureProperty">hello</string>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode_xml(xml.as_bytes()).expect("XML with newer property should decode");
+        let inst = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(inst.name, "ModernXmlPart");
+    }
+
+    #[test]
+    fn open_sniffs_magic_bytes_for_extensionless_files() {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1. Extensionless binary model (like Android SAF cache file)
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = src.root_ref();
+        let part = src.insert(root, InstanceBuilder::new("Part").with_name("SafBinPart"));
+        let mut bin_bytes = Vec::new();
+        rbx_binary::to_writer(&mut bin_bytes, &src, &[part]).unwrap();
+        let bin_path = tmp_dir.join(format!("rustudio_saf_bin_{pid}"));
+        std::fs::write(&bin_path, &bin_bytes).unwrap();
+        let bin_doc = Document::open(&bin_path).expect("extensionless binary should open");
+        assert_eq!(bin_doc.kind, DocKind::Model);
+        let _ = std::fs::remove_file(&bin_path);
+
+        // 2. Extensionless XML model
+        let xml_bytes = br#"<?xml version="1.0"?><roblox version="4"><Item class="Part" referent="RBX0"><Properties><string name="Name">SafXmlPart</string></Properties></Item></roblox>"#;
+        let xml_path = tmp_dir.join(format!("rustudio_saf_xml_{pid}"));
+        std::fs::write(&xml_path, xml_bytes).unwrap();
+        let xml_doc = Document::open(&xml_path).expect("extensionless XML should open");
+        assert_eq!(xml_doc.kind, DocKind::Model);
+        let _ = std::fs::remove_file(&xml_path);
+
+        // 3. Extensionless non-Roblox file is still rejected
+        let bad_path = tmp_dir.join(format!("rustudio_saf_bad_{pid}"));
+        std::fs::write(&bad_path, b"not a roblox file at all").unwrap();
+        let err = Document::open(&bad_path).err().expect("non-roblox file should fail");
+        assert!(err.contains("unsupported file type"), "got: {err}");
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    fn make_single_part_rbxm(name: &str) -> Vec<u8> {
+        let mut src = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = src.root_ref();
+        let part = src.insert(root, InstanceBuilder::new("Part").with_name(name));
+        let mut raw = Vec::new();
+        rbx_binary::to_writer(&mut raw, &src, &[part]).expect("serialize binary part");
+        raw
+    }
+
+    fn append_raw_chunk(buf: &mut Vec<u8>, tag: &[u8; 4], comp_len: u32, uncomp_len: u32, payload: &[u8]) {
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&comp_len.to_le_bytes());
+        buf.extend_from_slice(&uncomp_len.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn rbxm_with_sign_and_hash_chunks_decodes_cleanly() {
+        let raw = make_single_part_rbxm("SignedPart");
+        let end_pos = raw.windows(4).rposition(|w| w == b"END\0").expect("END chunk");
+        let mut mutated = raw[..end_pos].to_vec();
+        let sign_payload = b"detached-signature-v1";
+        append_raw_chunk(&mut mutated, b"SIGN", 0, sign_payload.len() as u32, sign_payload);
+        let hash_payload = [0xABu8; 32];
+        append_raw_chunk(&mut mutated, b"HASH", 0, hash_payload.len() as u32, &hash_payload);
+        mutated.extend_from_slice(&raw[end_pos..]);
+
+        let salvage = salvage_binary_chunks(&mutated).expect("salvage should strip SIGN and HASH");
+        assert_eq!(salvage.skipped_unknown, 2);
+        assert_eq!(salvage.skipped_props, 0);
+        assert!(!salvage.synthesized_end);
+
+        let decoded = Document::decode(&mutated).expect("rbxm with SIGN/HASH should decode cleanly");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "SignedPart");
+    }
+
+    #[test]
+    fn rbxm_with_unknown_prop_type_99_decodes_cleanly() {
+        let raw = make_single_part_rbxm("Prop99Part");
+        let end_pos = raw.windows(4).rposition(|w| w == b"END\0").expect("END chunk");
+        let mut mutated = raw[..end_pos].to_vec();
+
+        // Uncompressed PROP with unknown type byte 99 (0x63)
+        let mut prop99 = Vec::new();
+        prop99.extend_from_slice(&0u32.to_le_bytes()); // class_id
+        prop99.extend_from_slice(&(11u32).to_le_bytes()); // name_len
+        prop99.extend_from_slice(b"UnknownType");
+        prop99.push(99u8);
+        prop99.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        append_raw_chunk(&mut mutated, b"PROP", 0, prop99.len() as u32, &prop99);
+
+        // Zstd-compressed PROP with unknown type byte 99 (0x63)
+        let prop99_zstd = zstd::bulk::compress(&prop99, 0).expect("compress zstd");
+        append_raw_chunk(
+            &mut mutated,
+            b"PROP",
+            prop99_zstd.len() as u32,
+            prop99.len() as u32,
+            &prop99_zstd,
+        );
+
+        mutated.extend_from_slice(&raw[end_pos..]);
+
+        let salvage = salvage_binary_chunks(&mutated).expect("salvage should drop type-99 PROP chunks");
+        assert_eq!(salvage.skipped_props, 2);
+        let salvaged_dom =
+            rbx_binary::from_reader(Cursor::new(&salvage.bytes)).expect("salvaged bytes should decode");
+        assert_eq!(salvaged_dom.root().children().len(), 1);
+
+        let decoded = Document::decode(&mutated).expect("rbxm with PROP type 99 should decode cleanly");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "Prop99Part");
+    }
+
+    #[test]
+    fn rbxm_with_leading_utf8_bom_decodes_cleanly() {
+        let raw = make_single_part_rbxm("Utf8BomPart");
+        let mut with_bom = Vec::with_capacity(3 + raw.len());
+        with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        with_bom.extend_from_slice(&raw);
+
+        let decoded = Document::decode(&with_bom).expect("rbxm with leading UTF-8 BOM should decode");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "Utf8BomPart");
+    }
+
+    #[test]
+    fn rbxmx_with_unknown_xml_property_decodes_via_read_unknown() {
+        // Use an unknown property on Part with a non-canonical type so strict
+        // default decoding falls back to DecodePropertyBehavior::ReadUnknown.
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <string name="Name">ReadUnknownPart</string>
+                    <int name="UnrecognizedFutureIntProp">42</int>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let decoded = Document::decode(xml.as_bytes()).expect("rbxmx with unknown XML property should decode");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "ReadUnknownPart");
+    }
+
+    #[test]
+    fn extensionless_binary_rbxm_opened_via_document_open() {
+        let raw = make_single_part_rbxm("MagicSniffPart");
+        let unique = format!(
+            "rustudio_extless_rbxm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, &raw).expect("write extensionless rbxm");
+
+        let doc = Document::open(&path).expect("Document::open should sniff binary magic bytes");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(doc.kind, DocKind::Model);
+        assert_eq!(doc.dom.root().children().len(), 1);
+        let inst = doc.dom.get_by_ref(doc.dom.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "MagicSniffPart");
+    }
+
+    #[test]
+    fn salvage_handles_malformed_lengths_and_decompression_bombs_safely() {
+        // 1. prop_type_from_decompressed with overflowing name_len = u32::MAX
+        let mut overflow_prop = Vec::new();
+        overflow_prop.extend_from_slice(&0u32.to_le_bytes());
+        overflow_prop.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_prop.push(0x01);
+        assert_eq!(prop_type_from_decompressed(&overflow_prop), None);
+
+        // 2. inspect_prop_chunk_type rejects uncomp_len > MAX_SALVAGE_CHUNK_UNCOMP without OOM
+        assert_eq!(
+            inspect_prop_chunk_type(16, (MAX_SALVAGE_CHUNK_UNCOMP as u32) + 1, &[0u8; 16]),
+            None
+        );
+
+        // 3. Tiny LZ4 payload claiming 64 MiB uncomp_len is rejected without pre-allocating
+        assert_eq!(
+            inspect_prop_chunk_type(4, MAX_SALVAGE_CHUNK_UNCOMP as u32, &[0x10, 0x00, 0x00, 0x00]),
+            None
+        );
+
+        // 4. Tiny Zstd payload claiming 64 MiB uncomp_len is rejected without pre-allocating
+        let fake_zstd = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            inspect_prop_chunk_type(fake_zstd.len() as u32, MAX_SALVAGE_CHUNK_UNCOMP as u32, &fake_zstd),
+            None
+        );
+
+        // 5. Malformed chunk header with comp_len = u32::MAX stops cleanly and salvages prior valid Part
+        let raw = make_single_part_rbxm("SurvivesMalformedTail");
+        let end_pos = raw.windows(4).rposition(|w| w == b"END\0").expect("END chunk");
+        let mut mutated = raw[..end_pos].to_vec();
+        // Inject corrupt PROP with huge uncomp_len (skipped) followed by truncated chunk with comp_len = u32::MAX
+        append_raw_chunk(&mut mutated, b"PROP", fake_zstd.len() as u32, MAX_SALVAGE_CHUNK_UNCOMP as u32, &fake_zstd);
+        mutated.extend_from_slice(b"PROP");
+        mutated.extend_from_slice(&u32::MAX.to_le_bytes());
+        mutated.extend_from_slice(&u32::MAX.to_le_bytes());
+        mutated.extend_from_slice(&0u32.to_le_bytes());
+
+        let decoded = Document::decode(&mutated).expect("should salvage valid Part before malformed tail");
+        assert_eq!(decoded.root().children().len(), 1);
+        let inst = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(inst.class, "Part");
+        assert_eq!(inst.name, "SurvivesMalformedTail");
+    }
+}
+
+
+/// Strips an optional UTF-8 BOM (`0xEF 0xBB 0xBF`) and leading ASCII whitespace.
+fn strip_bom_and_leading_ws(bytes: &[u8]) -> &[u8] {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&trimmed[trimmed.len()..], |i| &trimmed[i..])
+}
+
+/// Sniffs the leading bytes of an extensionless file (e.g. an Android SAF cache
+/// copy) for Roblox binary (`<roblox!`) or XML (`<roblox` / `<?xml` / `<!--`) magic.
+/// Returns `Some(false)` for binary, `Some(true)` for XML, or `None` if unrecognized.
+fn sniff_roblox_magic(head: &[u8]) -> Option<bool> {
+    let trimmed = strip_bom_and_leading_ws(head);
+    let prefix = &trimmed[..trimmed.len().min(16)];
+    if prefix.starts_with(b"<roblox!") {
+        Some(false)
+    } else if prefix.starts_with(b"<roblox")
+        || prefix.starts_with(b"<?xml")
+        || prefix.starts_with(b"<!--")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Infers whether a decoded DOM without a file extension represents a Place or a Model.
+fn infer_doc_kind(dom: &WeakDom) -> DocKind {
+    let has_place_service = dom.root().children().iter().any(|&r| {
+        dom.get_by_ref(r).is_some_and(|inst| {
+            matches!(
+                inst.class.as_str(),
+                "Workspace" | "Lighting" | "ReplicatedStorage" | "ServerScriptService"
+            )
+        })
+    });
+    if has_place_service {
+        DocKind::Place
+    } else {
+        DocKind::Model
+    }
+}
+
+const ROBLOX_BIN_MAGIC: &[u8; 14] = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a";
+const ZSTD_MAGIC: &[u8; 4] = &[0x28, 0xB5, 0x2F, 0xFD];
+const MAX_SALVAGE_CHUNK_UNCOMP: usize = 64 * 1024 * 1024;
+
+struct BinarySalvage {
+    bytes: Vec<u8>,
+    skipped_unknown: usize,
+    skipped_props: usize,
+    synthesized_end: bool,
+}
+
+/// Property type tags supported by `rbx_binary 3.0.1`.
+fn is_supported_binary_prop_type(ty: u8) -> bool {
+    matches!(ty, 0x01..=0x0E | 0x10 | 0x12..=0x1C | 0x1E..=0x22)
+}
+
+fn prop_type_from_decompressed(data: &[u8]) -> Option<u8> {
+    if data.len() < 9 {
+        return None;
+    }
+    let name_len = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    let type_idx = 8usize.checked_add(name_len)?;
+    data.get(type_idx).copied()
+}
+
+fn inspect_prop_chunk_type(comp_len: u32, uncomp_len: u32, payload: &[u8]) -> Option<u8> {
+    let uncomp = uncomp_len as usize;
+    if uncomp < 9 || uncomp > MAX_SALVAGE_CHUNK_UNCOMP {
+        return None;
+    }
+    if comp_len == 0 {
+        if payload.len() != uncomp {
+            return None;
+        }
+        return prop_type_from_decompressed(payload);
+    }
+    let decompressed = if payload.len() >= 4 && &payload[..4] == ZSTD_MAGIC {
+        use std::io::Read;
+        let decoder = zstd::stream::read::Decoder::new(payload).ok()?;
+        let mut buf = Vec::with_capacity(uncomp.min(64 * 1024));
+        let limit = (uncomp as u64).saturating_add(1);
+        decoder.take(limit).read_to_end(&mut buf).ok()?;
+        buf
+    } else {
+        // An LZ4 block cannot legitimately expand beyond ~255x its compressed
+        // length; reject inflated headers before pre-allocating `uncomp` bytes.
+        let max_lz4_uncomp = payload.len().saturating_mul(256).saturating_add(64);
+        if uncomp > max_lz4_uncomp {
+            return None;
+        }
+        lz4_flex::block::decompress(payload, uncomp).ok()?
+    };
+    if decompressed.len() != uncomp {
+        return None;
+    }
+    prop_type_from_decompressed(&decompressed)
+}
+
+/// Clean-room Roblox binary chunk salvage pass: strips unknown/non-DOM chunks
+/// (e.g. `SIGN`, `HASH`), drops individual `PROP` chunks that fail to decompress
+/// or use property type IDs unsupported by `rbx_binary 3.0.1`, and ensures a
+/// valid `END\0` terminator is present.
+fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
+    if bin_slice.len() < 32 || !bin_slice.starts_with(ROBLOX_BIN_MAGIC) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bin_slice.len().saturating_add(25));
+    out.extend_from_slice(&bin_slice[..32]);
+
+    let mut pos: usize = 32;
+    let mut skipped_unknown: usize = 0;
+    let mut skipped_props: usize = 0;
+    let mut saw_end = false;
+
+    while pos < bin_slice.len() {
+        let Some(payload_start) = pos.checked_add(16) else {
+            break;
+        };
+        if payload_start > bin_slice.len() {
+            break;
+        }
+        let tag = &bin_slice[pos..pos + 4];
+        let comp_len = u32::from_le_bytes(bin_slice[pos + 4..pos + 8].try_into().ok()?);
+        let uncomp_len = u32::from_le_bytes(bin_slice[pos + 8..pos + 12].try_into().ok()?);
+        let raw_len = if comp_len > 0 {
+            comp_len as usize
+        } else {
+            uncomp_len as usize
+        };
+        let Some(chunk_end) = payload_start.checked_add(raw_len) else {
+            break;
+        };
+        if chunk_end > bin_slice.len() {
+            break;
+        }
+
+        let chunk_raw = &bin_slice[pos..chunk_end];
+        let payload = &bin_slice[payload_start..chunk_end];
+        pos = chunk_end;
+
+        match tag {
+            b"META" | b"SSTR" | b"INST" | b"PRNT" => {
+                out.extend_from_slice(chunk_raw);
+            }
+            b"END\0" => {
+                out.extend_from_slice(chunk_raw);
+                saw_end = true;
+                break;
+            }
+            b"PROP" => {
+                if inspect_prop_chunk_type(comp_len, uncomp_len, payload)
+                    .is_some_and(is_supported_binary_prop_type)
+                {
+                    out.extend_from_slice(chunk_raw);
+                } else {
+                    skipped_props += 1;
+                }
+            }
+            _ => {
+                skipped_unknown += 1;
+            }
+        }
+    }
+
+    let mut synthesized_end = false;
+    if !saw_end {
+        out.extend_from_slice(b"END\0");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"</roblox>");
+        synthesized_end = true;
+    }
+
+    if skipped_unknown == 0 && skipped_props == 0 && !synthesized_end && out.len() == bin_slice.len()
+    {
+        return None;
+    }
+
+    Some(BinarySalvage {
+        bytes: out,
+        skipped_unknown,
+        skipped_props,
+        synthesized_end,
+    })
 }
 
 /// A new ScriptGuid in Studio's form (`{8-4-4-4-12}` upper-case hex, v4).

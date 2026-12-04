@@ -617,9 +617,10 @@ struct LocalPreviewState {
 // ---------------------------------------------------------------------------
 
 fn paint_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
+    let pal = crate::studio_ui::theme::current();
     let clipped = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-    let c0 = Color32::from_rgb(28, 30, 36);
-    let c1 = Color32::from_rgb(38, 41, 49);
+    let c0 = pal.panel_alt;
+    let c1 = pal.card_hover;
     clipped.rect_filled(rect, 4.0, c0);
     let cols = (rect.width() / cell).ceil() as i32;
     let rows = (rect.height() / cell).ceil() as i32;
@@ -636,7 +637,8 @@ fn paint_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
 }
 
 fn paint_audio_waveform(painter: &egui::Painter, rect: Rect, accent: Color32) {
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(27, 32, 42));
+    let pal = crate::studio_ui::theme::current();
+    painter.rect_filled(rect, 6.0, pal.panel_alt);
     let heights: [f32; 9] = [0.22, 0.45, 0.72, 0.42, 0.88, 0.56, 0.76, 0.38, 0.24];
     let n = heights.len() as f32;
     let inner = rect.shrink2(Vec2::new(rect.width() * 0.16, rect.height() * 0.20));
@@ -674,6 +676,7 @@ fn paint_thumb_box(
     is_audio: bool,
     empty_label: &str,
 ) {
+    let pal = crate::studio_ui::theme::current();
     let painter = ui.painter();
     match entry {
         Some(ThumbEntry::Ready(tex)) => {
@@ -681,72 +684,72 @@ fn paint_thumb_box(
             paint_fitted_texture(painter, rect, tex);
             painter.rect_stroke(
                 rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(56, 61, 74)),
+                6.0,
+                Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
             );
         }
         Some(ThumbEntry::Loading) => {
             if is_audio {
-                paint_audio_waveform(painter, rect, Color32::from_rgb(76, 130, 210));
+                paint_audio_waveform(painter, rect, pal.accent);
             } else {
                 // Subtle animated shimmer box while thumbnail loads
                 let t = ui.input(|i| i.time) as f32;
-                let pulse = ((t * 3.0).sin() * 0.5 + 0.5) * 14.0;
-                let base = 32 + pulse as u8;
-                painter.rect_filled(rect, 4.0, Color32::from_rgb(base, base + 2, base + 8));
+                let pulse = (t * 3.0).sin() * 0.5 + 0.5;
+                let bg = pal.panel_alt.lerp_to_gamma(pal.card_hover, pulse);
+                painter.rect_filled(rect, 6.0, bg);
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "...",
                     FontId::proportional(13.0),
-                    Color32::from_rgb(130, 138, 156),
+                    pal.text_muted,
                 );
             }
             painter.rect_stroke(
                 rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(52, 56, 68)),
+                6.0,
+                Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
             );
         }
         Some(ThumbEntry::Failed) => {
             if is_audio {
-                paint_audio_waveform(painter, rect, Color32::from_rgb(86, 156, 245));
+                paint_audio_waveform(painter, rect, pal.accent);
             } else {
-                painter.rect_filled(rect, 4.0, Color32::from_rgb(30, 32, 39));
+                painter.rect_filled(rect, 6.0, pal.panel_alt);
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     empty_label,
                     FontId::proportional(11.0),
-                    Color32::from_rgb(120, 126, 142),
+                    pal.text_muted,
                 );
             }
             painter.rect_stroke(
                 rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(52, 56, 68)),
+                6.0,
+                Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
             );
         }
         None => {
             if is_audio {
-                paint_audio_waveform(painter, rect, Color32::from_rgb(86, 156, 245));
+                paint_audio_waveform(painter, rect, pal.accent);
             } else {
-                painter.rect_filled(rect, 4.0, Color32::from_rgb(28, 30, 36));
+                painter.rect_filled(rect, 6.0, pal.panel_alt);
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     empty_label,
                     FontId::proportional(11.0),
-                    Color32::from_rgb(112, 118, 134),
+                    pal.text_dim,
                 );
             }
             painter.rect_stroke(
                 rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(50, 54, 66)),
+                6.0,
+                Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
             );
         }
@@ -1473,9 +1476,12 @@ impl AssetPicker {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Apply").strong().color(Color32::WHITE),
+                                            RichText::new("Apply")
+                                                .strong()
+                                                .color(crate::studio_ui::theme::current().text_on_accent),
                                         )
-                                        .fill(Color32::from_rgb(38, 108, 224)),
+                                        .fill(crate::studio_ui::theme::current().accent)
+                                        .corner_radius(5.0),
                                     )
                                     .clicked()
                                 {
@@ -1497,7 +1503,7 @@ impl AssetPicker {
                                 ui.label(
                                     RichText::new(msg)
                                         .small()
-                                        .color(Color32::from_rgb(230, 185, 80)),
+                                        .color(crate::studio_ui::theme::current().warning),
                                 );
                             }
                         };
@@ -1508,10 +1514,11 @@ impl AssetPicker {
                              debouncing: bool,
                              thumbs: &ThumbCache,
                              is_audio: bool| {
+                                let pal = crate::studio_ui::theme::current();
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(32, 35, 43))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(54, 58, 70)))
-                                    .corner_radius(6.0)
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(8.0)
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.vertical_centered(|ui| {
@@ -1634,7 +1641,7 @@ impl AssetPicker {
                         if session.is_none() {
                             ui.label(
                                 RichText::new("Sign in to Roblox first to upload assets.")
-                                    .color(Color32::from_rgb(235, 175, 70)),
+                                    .color(crate::studio_ui::theme::current().warning),
                             );
                             ui.add_space(6.0);
                         }
@@ -1665,9 +1672,10 @@ impl AssetPicker {
                                 .map(|s| s.to_ascii_uppercase())
                                 .unwrap_or_else(|| "FILE".into());
 
+                            let pal = crate::studio_ui::theme::current();
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(33, 36, 44))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 61, 74)))
+                                .fill(pal.card)
+                                .stroke(Stroke::new(1.0, pal.border))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
@@ -1692,51 +1700,45 @@ impl AssetPicker {
                                                         painter.rect_stroke(
                                                             rect,
                                                             5.0,
-                                                            Stroke::new(
-                                                                1.0,
-                                                                Color32::from_rgb(64, 70, 84),
-                                                            ),
+                                                            Stroke::new(1.0, pal.border),
                                                             StrokeKind::Inside,
                                                         );
                                                     } else if lp.loading {
                                                         painter.rect_filled(
                                                             rect,
-                                                            5.0,
-                                                            Color32::from_rgb(28, 30, 37),
+                                                            6.0,
+                                                            pal.panel_alt,
                                                         );
                                                         painter.text(
                                                             rect.center(),
                                                             Align2::CENTER_CENTER,
                                                             "Loading...",
                                                             FontId::proportional(12.0),
-                                                            Color32::from_rgb(150, 158, 174),
+                                                            pal.text_muted,
                                                         );
                                                     } else if self.category == PickerCategory::Audio {
                                                         paint_audio_waveform(
                                                             painter,
                                                             rect,
-                                                            Color32::from_rgb(86, 156, 245),
+                                                            pal.accent,
                                                         );
                                                     } else {
                                                         painter.rect_filled(
                                                             rect,
-                                                            5.0,
-                                                            Color32::from_rgb(28, 30, 37),
+                                                            6.0,
+                                                            pal.panel_alt,
                                                         );
                                                         painter.text(
                                                             rect.center(),
                                                             Align2::CENTER_CENTER,
                                                             &ext_upper,
                                                             FontId::proportional(16.0),
-                                                            Color32::from_rgb(138, 166, 212),
+                                                            pal.accent,
                                                         );
                                                         painter.rect_stroke(
                                                             rect,
-                                                            5.0,
-                                                            Stroke::new(
-                                                                1.0,
-                                                                Color32::from_rgb(56, 61, 74),
-                                                            ),
+                                                            6.0,
+                                                            Stroke::new(1.0, pal.border),
                                                             StrokeKind::Inside,
                                                         );
                                                     }
@@ -1769,9 +1771,7 @@ impl AssetPicker {
                                                             RichText::new(meta_parts.join("  •  "))
                                                                 .small()
                                                                 .monospace()
-                                                                .color(Color32::from_rgb(
-                                                                    165, 178, 200,
-                                                                )),
+                                                                .color(pal.text_muted),
                                                         );
                                                     }
                                                     if let Some(note) = &lp.note {
@@ -1799,9 +1799,10 @@ impl AssetPicker {
                                                             egui::Button::new(
                                                                 RichText::new("Upload & Apply")
                                                                     .strong()
-                                                                    .color(Color32::WHITE),
+                                                                    .color(pal.text_on_accent),
                                                             )
-                                                            .fill(Color32::from_rgb(38, 108, 224)),
+                                                            .fill(pal.accent)
+                                                            .corner_radius(5.0),
                                                         )
                                                         .clicked()
                                                     {
@@ -1817,9 +1818,10 @@ impl AssetPicker {
                                 });
                         } else {
                             // Empty drop/choose prompt card
+                            let pal = crate::studio_ui::theme::current();
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(30, 32, 39))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 54, 66)))
+                                .fill(pal.panel_alt)
+                                .stroke(Stroke::new(1.0, pal.border))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::same(16))
                                 .show(ui, |ui| {
@@ -1837,7 +1839,7 @@ impl AssetPicker {
 
                         if let Some(err) = &self.upload_error {
                             ui.add_space(8.0);
-                            ui.label(RichText::new(err).color(Color32::from_rgb(235, 95, 95)));
+                            ui.label(RichText::new(err).color(crate::studio_ui::theme::current().danger));
                         }
                             });
                     }
@@ -1940,7 +1942,7 @@ impl AssetPicker {
                             });
                         }
                         if let Some(err) = &self.browse_error {
-                            ui.label(RichText::new(err).color(Color32::from_rgb(235, 110, 110)));
+                            ui.label(RichText::new(err).color(crate::studio_ui::theme::current().danger));
                         }
 
                         let selected_item = self
@@ -1983,21 +1985,16 @@ impl AssetPicker {
                                                 for item in row {
                                                     let is_selected =
                                                         self.selected_browse_id == Some(item.id);
+                                                    let pal = crate::studio_ui::theme::current();
                                                     let fill = if is_selected {
-                                                        Color32::from_rgb(42, 54, 76)
+                                                        pal.selection
                                                     } else {
-                                                        Color32::from_rgb(34, 37, 45)
+                                                        pal.card
                                                     };
                                                     let border = if is_selected {
-                                                        Stroke::new(
-                                                            1.5,
-                                                            Color32::from_rgb(76, 148, 255),
-                                                        )
+                                                        Stroke::new(1.5, pal.accent)
                                                     } else {
-                                                        Stroke::new(
-                                                            1.0,
-                                                            Color32::from_rgb(52, 56, 68),
-                                                        )
+                                                        Stroke::new(1.0, pal.border)
                                                     };
 
                                                     ui.allocate_ui_with_layout(
@@ -2098,11 +2095,10 @@ impl AssetPicker {
                                                                                     RichText::new("Use")
                                                                                         .size(11.0)
                                                                                         .strong()
-                                                                                        .color(Color32::WHITE),
+                                                                                        .color(pal.text_on_accent),
                                                                                 )
-                                                                                .fill(Color32::from_rgb(
-                                                                                    38, 108, 224,
-                                                                                )),
+                                                                                .fill(pal.accent)
+                                                                                .corner_radius(4.0),
                                                                             )
                                                                             .clicked()
                                                                         {
@@ -2148,15 +2144,16 @@ impl AssetPicker {
                                         for item in &self.browse_items {
                                             let is_selected =
                                                 self.selected_browse_id == Some(item.id);
+                                            let pal = crate::studio_ui::theme::current();
                                             let fill = if is_selected {
-                                                Color32::from_rgb(42, 54, 76)
+                                                pal.selection
                                             } else {
-                                                Color32::from_rgb(36, 39, 47)
+                                                pal.card
                                             };
                                             let border = if is_selected {
-                                                Stroke::new(1.5, Color32::from_rgb(76, 148, 255))
+                                                Stroke::new(1.5, pal.accent)
                                             } else {
-                                                Stroke::new(1.0, Color32::from_rgb(50, 54, 66))
+                                                Stroke::new(1.0, pal.border)
                                             };
 
                                             egui::Frame::new()
@@ -2261,12 +2258,11 @@ impl AssetPicker {
                                                                             RichText::new("Use")
                                                                                 .strong()
                                                                                 .color(
-                                                                                    Color32::WHITE,
+                                                                                    pal.text_on_accent,
                                                                                 ),
                                                                         )
-                                                                        .fill(Color32::from_rgb(
-                                                                            38, 108, 224,
-                                                                        )),
+                                                                        .fill(pal.accent)
+                                                                        .corner_radius(4.0),
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -2288,10 +2284,11 @@ impl AssetPicker {
                         // Crisp bottom preview / action bar for the currently selected asset
                         if let Some(sel) = selected_item {
                             ui.add_space(6.0);
+                            let pal = crate::studio_ui::theme::current();
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(30, 34, 44))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(70, 120, 210)))
-                                .corner_radius(6.0)
+                                .fill(pal.card)
+                                .stroke(Stroke::new(1.5, pal.accent))
+                                .corner_radius(8.0)
                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -2346,9 +2343,10 @@ impl AssetPicker {
                                                         egui::Button::new(
                                                             RichText::new("Apply Asset")
                                                                 .strong()
-                                                                .color(Color32::WHITE),
+                                                                .color(pal.text_on_accent),
                                                         )
-                                                        .fill(Color32::from_rgb(38, 108, 224)),
+                                                        .fill(pal.accent)
+                                                        .corner_radius(5.0),
                                                     )
                                                     .clicked()
                                                 {
