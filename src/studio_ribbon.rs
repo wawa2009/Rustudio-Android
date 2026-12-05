@@ -25,8 +25,10 @@ fn divider(ui: &mut egui::Ui) {
 pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, enabled: bool) -> egui::Response {
     let pal = theme::current();
     let font = egui::FontId::proportional(11.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), pal.text).size().x);
-    let w = (tw + 10.0).max(48.0);
+    let col = if !enabled { pal.text_dim } else { pal.text };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, col);
+    let gsz = galley.size();
+    let w = (gsz.x + 10.0).max(48.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), sense);
     let p = ui.painter();
@@ -38,15 +40,10 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
     } else if enabled && resp.hovered() {
         p.rect_filled(pill_r, 6.0, pal.hover);
     }
-    let col = if !enabled {
-        pal.text_dim
-    } else {
-        pal.text
-    };
     let icon_color = ribbon_icon_color(icon, &pal);
     let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
     rustudio_engine::ti::paint(p, icon_r, icon, icon_color);
-    p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
+    p.galley(egui::pos2(r.center().x - gsz.x * 0.5, r.max.y - 7.0 - gsz.y * 0.5), galley, col);
     resp
 }
 
@@ -247,7 +244,7 @@ impl Editor {
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
         let pal = theme::current();
         let mode = self.game.play.as_ref().map(|p| p.mode);
-        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 24.0), Sense::hover());
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 30.0), Sense::hover());
         let full = row_rect;
         let compact_right = full.width() < 980.0;
 
@@ -285,7 +282,7 @@ impl Editor {
 
         let collab_w = if compact_right { 28.0 } else { width_cache.collab_w };
 
-        // 3 icon buttons (share, users-group, bell: 28 each) + avatar (24) + 6 gaps + 4px margin.
+        // 3 icon buttons (share, users-group, bell: 28 each) + avatar (24) + 7 gaps + 4px margin.
         let raw_right_w = sync_w + mcp_w + collab_w + 28.0 * 3.0 + 24.0 + right_spacing * 6.0 + 4.0;
         let (left_max_rect, right_rect) = top_bar_right_and_left_bounds(full, raw_right_w, 8.0);
         let left_limit_x = left_max_rect.max.x;
@@ -309,20 +306,26 @@ impl Editor {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
                 let mut picked = None;
                 let combo_w = if compact_right { 68.0 } else { 80.0 };
-                let resp = egui::ComboBox::from_id_salt("run_type")
-                    .width(combo_w)
-                    .selected_text(self.ui.run_type.label())
-                    .show_ui(ui, |ui| {
-                        for t in RunType::ALL {
-                            let b = egui::Button::selectable(self.ui.run_type == t, t.label());
-                            let r = ui.add_enabled(t.available(), b);
-                            self.ui_rects.insert(run_type_key(t), r.rect);
-                            if r.clicked() {
-                                picked = Some(t);
-                            }
-                        }
+                let resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
+                        egui::ComboBox::from_id_salt("run_type")
+                            .width(combo_w)
+                            .selected_text(self.ui.run_type.label())
+                            .show_ui(ui, |ui| {
+                                for t in RunType::ALL {
+                                    let b = egui::Button::selectable(self.ui.run_type == t, t.label());
+                                    let r = ui.add_enabled(t.available(), b);
+                                    self.ui_rects.insert(run_type_key(t), r.rect);
+                                    if r.clicked() {
+                                        picked = Some(t);
+                                    }
+                                }
+                            })
+                            .response
                     })
-                    .response;
+                    .inner;
                 self.ui_rects.insert("test.type", resp.rect);
                 if let Some(t) = picked {
                     self.ui.run_type = t;
@@ -540,6 +543,7 @@ impl Editor {
                                 top_act(ui, ed, "hanger", "Accessory", "accessory_editor");
                                 top_act(ui, ed, "shirt", "Adaptive", "adaptive");
                                 top_act(ui, ed, "checklist", "UGC Validation", "ugc_validation");
+                                top_act(ui, ed, "link", "Smart Bones", "smart_bones");
                             }
                             RibbonTab::Ui => {
                                 top_act(ui, ed, "app-window", "Insert ScreenGui", "gui");
@@ -564,6 +568,7 @@ impl Editor {
                                 {
                                     ed.plugin_mode = !ed.plugin_mode;
                                 }
+                                top_act(ui, ed, "link", "Smart Bones", "smart_bones");
                                 top_act(ui, ed, "settings", "Manage Plugins", "manage_plugins");
                             }
                         }
@@ -692,7 +697,9 @@ impl Editor {
                     self.game.account.open = !self.game.account.open;
                     self.game.account.adding = false;
                 }
-                top_icon(ui, "bell", pal.text, false).on_hover_text("Notifications: not in rustudio yet");
+                if !compact_right {
+                    top_icon(ui, "bell", pal.text, false).on_hover_text("Notifications: not in rustudio yet");
+                }
                 let tc = match (&self.game.doc.cloud, &self.cloud.status) {
                     (Some(o), Some((u, s))) if *u == o.universe_id => {
                         self.describe_team_create_status(*u, s)
@@ -716,14 +723,7 @@ impl Editor {
                         self.cloud.live_collaborators_open = true;
                     }
                 }
-                if compact_right {
-                    if top_icon(ui, "user-plus", pal.text, true)
-                        .on_hover_text("Collaborate")
-                        .clicked()
-                    {
-                        self.cloud.live_collaborators_open = true;
-                    }
-                } else {
+                if !compact_right {
                     let collab_btn = egui::Button::new(egui::RichText::new("Collaborate").size(12.5).color(pal.text))
                         .fill(pal.pill_bg)
                         .stroke(egui::Stroke::new(1.0, pal.border))
@@ -861,6 +861,8 @@ impl Editor {
                     self.rb(ui, "shirt", "Adaptive…", "adaptive", adap_on, a);
                     let ugc_on = self.action_state("ugc_validation").1 == Some(true);
                     self.rb(ui, "checklist", "UGC Validati…", "ugc_validation", ugc_on, a);
+                    let sb_on = self.action_state("smart_bones").1 == Some(true);
+                    self.rb(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                     divider(ui);
                     let clip_on = self.action_state("clip_editor").1 == Some(true);
                     self.rb(ui, "movie", "Clip Editor", "clip_editor", clip_on, a);
@@ -927,6 +929,8 @@ impl Editor {
                     if pm_enabled && pm_resp.clicked() {
                         self.plugin_mode = !self.plugin_mode;
                     }
+                    let sb_on = self.action_state("smart_bones").1 == Some(true);
+                    self.rb(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                     divider(ui);
                     self.plugins_ribbon(ui);
                 }
@@ -2050,7 +2054,7 @@ impl Editor {
         // ── 1. Top-Left `[Icon] <ActiveTab> ▾` Mode-Switcher Pill ─────────────
         let top_bar_pos = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
         let top_bar_resp = egui::Area::new(egui::Id::new("collapsed_vp_top_bar"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Background)
             .fixed_pos(top_bar_pos)
             .show(ctx, |ui| {
                 pill_frame
@@ -2167,7 +2171,7 @@ impl Editor {
             let left_needs_scroll =
                 Self::rail_content_height(left_icons, left_dividers) > left_avail_inner + 0.5;
             let left_resp = egui::Area::new(egui::Id::new("collapsed_vp_left_rail"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Background)
                 .fixed_pos(egui::pos2(rect.min.x + 8.0, left_top))
                 .show(ctx, |ui| {
                     pill_frame.show(ui, |ui| {
@@ -2249,7 +2253,7 @@ impl Editor {
             let (right_icons, right_dividers) = match self.ui.tab {
                 RibbonTab::Home => (8, 1),
                 RibbonTab::Model => (7, 1),
-                RibbonTab::Avatar => (3, 0),
+                RibbonTab::Avatar => (4, 0),
                 RibbonTab::Ui => (4, 1),
                 RibbonTab::Script => (7, 1),
                 RibbonTab::Plugins => (3, 0),
@@ -2258,7 +2262,7 @@ impl Editor {
             let right_needs_scroll =
                 Self::rail_content_height(right_icons, right_dividers) > right_avail_inner + 0.5;
             let right_resp = egui::Area::new(egui::Id::new("collapsed_vp_right_rail"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Background)
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(egui::pos2(rect.max.x - 8.0, right_top))
                 .show(ctx, |ui| {
@@ -2306,6 +2310,8 @@ impl Editor {
                                             ed.rail_action(ui, "chart-line", "Graph Editor", "graph_editor", graph_on, a);
                                             let ruanim_on = ed.action_state("ru_animator").1 == Some(true);
                                             ed.rail_action(ui, "sparkles", "RuANIMATOR", "ru_animator", ruanim_on, a);
+                                            let sb_on = ed.action_state("smart_bones").1 == Some(true);
+                                            ed.rail_action(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                                         }
                                         RibbonTab::Ui => {
                                             ed.rail_ui_anchor_button(ui);

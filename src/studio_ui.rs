@@ -114,6 +114,7 @@ pub struct UiState {
     pub minimized_tabs: Vec<Tab>,
     pub minimize_requests: Vec<Tab>,
     pub restore_requests: Vec<Tab>,
+    pub expand_toggle_requests: Vec<Tab>,
     pub minimized_tray_collapsed: bool,
     /// The panel windows last frame: key and tabs (menus and the self-test).
     pub popped: Vec<(String, Vec<Tab>)>,
@@ -140,6 +141,7 @@ pub struct UiState {
     pub insert_popup: Option<InsertPopup>,
     pub tools: crate::studio_panels::studio_tools_panels::StudioToolsState,
     pub anim: crate::studio_panels::anim_editor::AnimEditorState,
+    pub smart_bones: crate::smart_bones::SmartBonesState,
     pub recent: Vec<PathBuf>,
 }
 
@@ -157,6 +159,7 @@ impl Default for UiState {
             minimized_tabs: Vec::new(),
             minimize_requests: Vec::new(),
             restore_requests: Vec::new(),
+            expand_toggle_requests: Vec::new(),
             minimized_tray_collapsed: false,
             popped: Vec::new(),
             viewport_group: Vec::new(),
@@ -177,6 +180,7 @@ impl Default for UiState {
             insert_popup: None,
             tools: Default::default(),
             anim: Default::default(),
+            smart_bones: Default::default(),
             recent: load_recent(),
         }
     }

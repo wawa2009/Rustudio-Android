@@ -183,8 +183,17 @@ impl Document {
             Some(rec) => &mut rec.changes,
             None => &mut self.history.pending,
         };
-        if let Some(c) = list.iter_mut().rev().find(|c| matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } if *x == r)) {
-            *c = Change::Destroy { r };
+        let last_idx = list
+            .iter()
+            .rposition(|c| matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } if *x == r));
+        if let Some(idx) = last_idx {
+            list[idx] = Change::Destroy { r };
+            let mut i = 0usize;
+            list.retain(|c| {
+                let keep = i == idx || !matches!(c, Change::Parent { r: x, .. } | Change::Enter { r: x, .. } | Change::Create { r: x, .. } if *x == r);
+                i += 1;
+                keep
+            });
         }
     }
 
@@ -305,7 +314,6 @@ impl Document {
             }
         }
         self.prune_selection();
-        self.gc_limbo();
         self.revision += 1;
         true
     }
@@ -550,6 +558,7 @@ impl Document {
                     self.apply(c, false);
                     reverted.push(c.clone());
                 }
+                self.gc_limbo();
                 self.revision += 1;
             }
             FinishOp::Append => match self.undo.last_mut() {

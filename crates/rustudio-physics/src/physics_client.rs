@@ -56,9 +56,6 @@ pub struct ClientSim {
     /// it's held, since the hand moving their held end is no contact or write that
     /// would wake them (a hanging lantern stayed hanging where it fell asleep).
     keep_awake: Vec<Ref>,
-    /// Bumped whenever a client-owned static (anchored) part is built so
-    /// `link_client_statics` mirrors newly cloned floor parts on the next tick.
-    pub(super) static_rev: u64,
 }
 
 impl ClientSim {
@@ -172,7 +169,6 @@ impl ClientSim {
         // A new body of the client's gets its neighbourhood before it moves
         // (arriving later, a neighbour can appear inside it and kick it).
         let mut new_body = false;
-        let mut new_static = false;
         // Parts built since last frame: replicated ones not near go back out;
         // a client part welded to a replicated one is the server's assembly.
         let fresh = p.fresh.replace(Vec::new()).unwrap_or_default();
@@ -188,8 +184,6 @@ impl ClientSim {
                 } else if p.external.insert(r) {
                     requeue.push(r);
                 }
-            } else if pb.asm.is_none() && !p.external.contains(&r) {
-                new_static = true;
             } else if pb.asm.is_some() && !p.external.contains(&r) {
                 let mut group = vec![r];
                 let mut seen: HashSet<Ref> = [r].into_iter().collect();
@@ -211,9 +205,6 @@ impl ClientSim {
                     }
                 }
             }
-        }
-        if new_static {
-            self.static_rev = self.static_rev.wrapping_add(1);
         }
         // The neighbourhood of the client's own bodies.
         if self.frame % NEAR_EVERY == 1 || !requeue.is_empty() || new_body {

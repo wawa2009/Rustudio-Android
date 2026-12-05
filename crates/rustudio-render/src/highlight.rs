@@ -87,7 +87,7 @@ fn fs_mask() -> @location(0) vec4<f32> {
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let x = f32(i32(i & 1u) * 4 - 1);
     let y = f32(i32(i >> 1u) * 4 - 1);
-    return vec4<f32>(x, y, 0.5, 1.0);
+    return vec4<f32>(x, y, 0.0, 1.0);
 }
 
 fn inside(q: vec2<i32>) -> bool {

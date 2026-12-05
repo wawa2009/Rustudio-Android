@@ -54,6 +54,7 @@ pub struct Class {
     pub order: Vec<String>,
     pub creatable: bool,
     pub service: bool,
+    pub not_replicated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +214,7 @@ fn build_api(raw: RawDump) -> Option<Api> {
             superclass: c.superclass.filter(|s| s != "<<<ROOT>>>"),
             creatable: !has_tag(&c.tags, "NotCreatable") && !has_tag(&c.tags, "Service"),
             service: has_tag(&c.tags, "Service"),
+            not_replicated: has_tag(&c.tags, "NotReplicated"),
             ..Default::default()
         };
         for m in c.members {

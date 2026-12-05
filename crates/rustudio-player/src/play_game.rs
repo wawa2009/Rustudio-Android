@@ -1057,12 +1057,7 @@ impl Game {
         // Also handle Backspace directly from hotbar_taps when running without the UI viewport.
         if !drop_requested {
             if let Some(s) = self.play.as_mut() {
-                let backpack_on = s
-                    .client
-                    .as_ref()
-                    .and_then(|c| c.world.as_ref())
-                    .is_none_or(|w| !w.core_gui_off.contains("Backpack"));
-                if !s.game.menu_open && !s.game.core_scripts_active && backpack_on {
+                if !s.game.menu_open {
                     if let Some(pos) = s.game.hotbar_taps.iter().position(|k| *k == egui::Key::Backspace) {
                         s.game.hotbar_taps.remove(pos);
                         drop_requested = true;
@@ -1174,17 +1169,6 @@ impl Game {
         let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
             return;
         };
-        let Some(client_model) = self.character_model().and_then(|m| self.client_of(m)) else {
-            return;
-        };
-        let in_client_char = self
-            .play
-            .as_ref()
-            .and_then(|s| s.other_doc.as_ref())
-            .is_some_and(|cd| cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(client_model));
-        if !in_client_char {
-            return;
-        }
         let Some(s) = self.play.as_mut() else { return };
         let mouse = s
             .client
@@ -1416,27 +1400,20 @@ impl Game {
         }
         let requires_handle = !matches!(self.doc.prop(tool, "RequiresHandle"), Some(Variant::Bool(false)));
         let handle = tool_handle(&self.doc, tool);
-        let in_char = self.doc.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
-        let in_client_char = self.client_of(tool).zip(self.client_of(model)).is_some_and(|(ct, cm)| {
-            self.play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .is_some_and(|cd| cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm))
-        });
-        if requires_handle && handle.is_none() && !in_char && !in_client_char {
-            // Skip equipping on hotbar click while the tool is still in Backpack.
-            // If already parented under Character (via Humanoid:EquipTool or script
-            // `tool.Parent = character`), keep it in Character without a RightGrip weld.
-            return;
-        }
-        if self.play.as_ref().and_then(|s| s.game.equipped.as_ref()).is_some_and(|e| e.tool == tool) {
+        if requires_handle && handle.is_none() {
+            // EquipTool's immediate Lua hook (`equip_now`) may have already
+            // reparented this tool into the character; return it to Backpack.
+            if self.doc.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model) {
+                if let Some(bp) = self.backpack() {
+                    self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, bp));
+                }
+            }
+            self.check_equipped_tool();
             return;
         }
         self.unequip_tool();
         self.unequip_client_tool(true);
-        if !in_char {
-            self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
-        }
+        self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
         let parts: Vec<Ref> = self
             .doc
             .dom
@@ -1468,31 +1445,35 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(tool, "Equipped", vec![Value::Nil])
         });
-        self.follow_server_tool_parts();
     }
 
     /// Equips a Tool only the client has (client ref): into the client's character, its
     /// parts out of the client's world while they follow the hand (`client_tool_pose`).
     fn equip_client_tool(&mut self, tool: Ref) {
         let Some(model) = self.character_model().and_then(|m| self.client_of(m)) else { return };
-        let Some((is_item, requires_handle, has_handle, in_hand)) = self
-            .play
-            .as_ref()
-            .and_then(|s| s.other_doc.as_ref())
-            .map(|cd| {
-                let is_item = cd.class_of(tool).is_some_and(|c| doc::is_a(&c, "BackpackItem"));
-                let requires_handle = !matches!(cd.prop(tool, "RequiresHandle"), Some(Variant::Bool(false)));
-                let has_handle = tool_handle(cd, tool).is_some();
-                let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
-                (is_item, requires_handle, has_handle, in_hand)
-            })
-        else {
-            return;
-        };
-        if !is_item || (requires_handle && !has_handle && !in_hand) {
-            return;
-        }
-        if self.play.as_ref().and_then(|s| s.game.client_tool.as_ref()).is_some_and(|e| e.tool == tool) {
+        let allowed = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| {
+            if !cd.class_of(tool).is_some_and(|c| doc::is_a(&c, "BackpackItem")) {
+                return false;
+            }
+            let requires_handle = !matches!(cd.prop(tool, "RequiresHandle"), Some(Variant::Bool(false)));
+            !requires_handle || tool_handle(cd, tool).is_some()
+        });
+        if !allowed {
+            let in_hand = self
+                .play
+                .as_ref()
+                .and_then(|s| s.other_doc.as_ref())
+                .is_some_and(|cd| cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model));
+            if in_hand {
+                let player = self.play.as_ref().map(|s| s.player);
+                let bp = player
+                    .and_then(|p| self.client_of(p))
+                    .and_then(|cp| self.play.as_ref()?.other_doc.as_ref()?.find_child(cp, "Backpack"));
+                if let Some(bp) = bp {
+                    self.with_side(Side::Client, |rt, _, _| rt.apply_parent(tool, bp));
+                }
+            }
+            self.check_client_tool();
             return;
         }
         self.unequip_tool();
@@ -1628,139 +1609,38 @@ impl Game {
         self.unequip_client_tool(false);
     }
 
-    /// Keeps `s.physics.skip` and handle-relative offsets in sync with any BaseParts
-    /// newly added/welded to (or removed from) the currently equipped server Tool,
-    /// preventing unanchored parts added during `Equipped` from falling below
-    /// `FallenPartsDestroyHeight`.
-    fn follow_server_tool_parts(&mut self) {
-        let Some(tool) = self.play.as_ref().and_then(|s| s.game.equipped.as_ref().map(|e| e.tool)) else {
-            return;
-        };
-        let in_tool: HashSet<Ref> = self
-            .doc
-            .dom
-            .descendants_of(tool)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
-        let handle = tool_handle(&self.doc, tool);
-        let hx = handle.and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
-        let Some(s) = self.play.as_mut() else { return };
-        let Some(e) = s.game.equipped.as_mut() else { return };
-        let mut added: Vec<Ref> = Vec::new();
-        for &r in &in_tool {
-            if !e.parts.contains(&r) {
-                e.parts.push(r);
-                added.push(r);
-            }
-        }
-        let gone: Vec<Ref> = e.parts.iter().copied().filter(|r| !in_tool.contains(r)).collect();
-        if !gone.is_empty() {
-            e.parts.retain(|r| in_tool.contains(r));
-        }
-        e.offsets.retain(|(r, _)| in_tool.contains(r));
-        if let Some(hx) = hx {
-            let known: HashSet<Ref> = e.offsets.iter().map(|(r, _)| *r).collect();
-            let inv = rustudio_engine::ltypes::cf_inv(&hx);
-            for &r in &in_tool {
-                if !known.contains(&r) {
-                    if let Some(x) = rustudio_render::scene::xform_of(&self.doc, r) {
-                        e.offsets.push((r, rustudio_engine::ltypes::cf_mul(&inv, &x)));
-                    }
-                }
-            }
-        }
-        if !added.is_empty() {
-            s.physics.skip.extend(added.iter().copied());
-            s.physics.refresh(added);
-        }
-        if !gone.is_empty() {
-            s.physics.skip.retain(|r| !gone.contains(r));
-            s.physics.refresh(gone);
-        }
-    }
-
     /// Once a frame: a server Tool a script moved out of the character (or
-    /// destroyed) isn't held any more; a Tool parented directly into the
-    /// character (`tool.Parent = character`) is adopted and tracked; newly
-    /// added/welded BaseParts on an equipped Tool are kept in `physics.skip`.
+    /// destroyed) isn't held any more.
     pub(super) fn check_equipped_tool(&mut self) {
-        let model = self.character_model();
-        let tracked = self.play.as_ref().and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
-        if let Some(tool) = tracked {
-            let held = model.is_some_and(|m| self.doc.dom.get_by_ref(tool).map(|i| i.parent()) == Some(m));
-            if !held {
-                let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
-                    return;
-                };
-                if let Some(s) = self.play.as_mut() {
-                    s.physics.skip.retain(|r| !e.parts.contains(r));
-                    s.physics.refresh(e.parts);
-                }
-                if self.doc.exists(e.tool) {
-                    self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
-                    if e.client_told {
-                        if let Some(ct) = self.client_of(e.tool) {
-                            self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
-                        }
-                    }
-                }
-            } else {
-                self.follow_server_tool_parts();
+        let Some(s) = self.play.as_ref() else { return };
+        let Some(e) = s.game.equipped.as_ref() else { return };
+        let model = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
+        let held = model.is_some_and(|m| self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m));
+        if !held {
+            let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
+                return;
+            };
+            if let Some(s) = self.play.as_mut() {
+                s.physics.skip.retain(|r| !e.parts.contains(r));
+                s.physics.refresh(e.parts);
             }
-        }
-
-        let Some(model) = model else { return };
-        let current = self.play.as_ref().and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
-        if current.is_some() && self.backpack().is_none() {
-            return;
-        }
-        let untracked = self.doc.dom.get_by_ref(model).and_then(|m| {
-            m.children().iter().copied().find(|&c| {
-                Some(c) != current
-                    && self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
-            })
-        });
-        if let Some(tool) = untracked {
-            self.equip_tool(tool);
-            self.tell_client_equipped();
+            if self.doc.exists(e.tool) {
+                self.fire_both(e.tool, "Unequipped");
+            }
         }
     }
 
     /// Once a frame: a client-only Tool a script moved out of the character (or
-    /// destroyed) isn't held any more; a client-only Tool parented directly
-    /// into the character (`tool.Parent = character`) is adopted and tracked.
+    /// destroyed) isn't held any more.
     pub(super) fn check_client_tool(&mut self) {
-        let model = self.character_model().and_then(|m| self.client_of(m));
-        let tracked = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool));
-        if let Some(tool) = tracked {
-            let held = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(m)));
-            if !held {
-                self.unequip_client_tool(false);
-            } else {
-                self.follow_client_tool_welds();
-            }
-        }
-
-        let Some(model) = model else { return };
-        let current = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool));
-        let has_client_bp = self.backpack().and_then(|bp| self.client_of(bp)).is_some();
-        if current.is_some() && !has_client_bp {
-            return;
-        }
-        let untracked = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
-            cd.dom.get_by_ref(model)?.children().iter().copied().find(|&c| {
-                Some(c) != current
-                    && self.server_of(c).is_none()
-                    && cd.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
-            })
-        });
-        if let Some(tool) = untracked {
-            self.equip_client_tool(tool);
+        let Some(s) = self.play.as_ref() else { return };
+        let Some(e) = s.game.client_tool.as_ref() else { return };
+        let model = s.character.as_ref().filter(|c| !c.dead).and_then(|c| s.map.s2c.get(&c.model).copied());
+        let held = s.other_doc.as_ref().is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)));
+        if !held {
+            self.unequip_client_tool(false);
+        } else {
+            self.follow_client_tool_welds();
         }
     }
 
@@ -1822,12 +1702,7 @@ impl Game {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
-        self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
-        if e.client_told {
-            if let Some(ct) = self.client_of(e.tool) {
-                self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
-            }
-        }
+        self.fire_both(e.tool, "Unequipped");
     }
 
     /// Drops the currently equipped Tool into Workspace in front of the character
@@ -1867,12 +1742,7 @@ impl Game {
                 s.physics.skip.retain(|r| !e.parts.contains(r));
                 s.physics.refresh(e.parts);
             }
-            self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
-            if e.client_told {
-                if let Some(ct) = self.client_of(e.tool) {
-                    self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
-                }
-            }
+            self.fire_both(e.tool, "Unequipped");
             return;
         }
         if let Some(ct) = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool)) {
@@ -2906,16 +2776,6 @@ impl Game {
                 }
             });
         }
-        // StarterGui:SetCoreGuiEnabled(Chat, false) hides Roblox's chat.
-        let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
-        let core_gui_on = |name: &str| self.play.as_ref()
-            .and_then(|s| s.client.as_ref())
-            .and_then(|c| c.world.as_ref())
-            .is_none_or(|w| !w.core_gui_off.contains(name));
-        let presentation = self.play.as_ref().and_then(|s| s.presentation.as_ref());
-        let chat_on = presentation.map_or_else(|| core_gui_on("Chat"), |view| view.chat_on);
-        let backpack_on = presentation.map_or_else(|| core_gui_on("Backpack"), |view| view.backpack_on);
-
         // Number keys pick hotbar slots; "." toggles the emote wheel.
         // (Chat focus hotkey is handled natively on the CoreGui TextBox path
         // by players_chat_ui.luau via UserInputService + KeyboardKeyCode.)
@@ -2927,24 +2787,33 @@ impl Game {
             .unwrap_or_default();
         if !ctx.egui_wants_keyboard_input() && self.gui.focus.is_none() {
             use egui::Key::*;
-            if !core_scripts && backpack_on {
-                for (n, k) in [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9]
-                    .iter()
-                    .enumerate()
-                {
-                    if taps.contains(k) {
-                        slots.push(n);
-                    }
+            for (n, k) in [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9]
+                .iter()
+                .enumerate()
+            {
+                if taps.contains(k) {
+                    slots.push(n);
                 }
-                // Backspace drops the currently equipped Tool when CanBeDropped is true.
-                if taps.contains(&Backspace) {
-                    slots.push(DROP_TOOL_SLOT);
-                }
+            }
+            // Backspace drops the currently equipped Tool when CanBeDropped is true.
+            if taps.contains(&Backspace) {
+                slots.push(DROP_TOOL_SLOT);
             }
             // "." opens the emote wheel (Roblox's Emotes menu key).
             if taps.contains(&Period) {
                 crate::emote_wheel::toggle();
             }
+        }
+        // StarterGui:SetCoreGuiEnabled(Chat, false) hides Roblox's chat.
+        let core_gui_on = |name: &str| self.play.as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .is_none_or(|w| !w.core_gui_off.contains(name));
+        let presentation = self.play.as_ref().and_then(|s| s.presentation.as_ref());
+        let chat_on = presentation.map_or_else(|| core_gui_on("Chat"), |view| view.chat_on);
+        let backpack_on = presentation.map_or_else(|| core_gui_on("Backpack"), |view| view.backpack_on);
+        if !backpack_on {
+            slots.clear();
         }
         // The open menu has the mouse and keys: none of it reaches the game
         // (SettingsHub's Modal shield and RbxSettingsHubStopCharacter).
@@ -3012,6 +2881,8 @@ impl Game {
                 );
             }
         }
+
+        let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
 
         // Hotbar (native fallback only when CoreScripts aren't running).
         let info = self.play_hotbar();
@@ -3303,296 +3174,8 @@ mod tool_tests {
         assert_eq!(tool_handle(&d, tool), Some(handle));
         assert_eq!(tool_handle(&d, Ref::new()), None);
     }
-
-    /// Builds a headless `Game` with a `PlaySession`, `LocalPlayer`, `Backpack`,
-    /// spawned character in `Workspace`, live `Physics`, and a client `other_doc`
-    /// mirror (without requiring Luau CoreScripts/runtime boot).
-    fn game_with_character_and_client() -> (Game, Ref, Ref, Ref, Ref) {
-        let mut game = Game::new(None);
-        let ws = game.doc.workspace().expect("workspace");
-        game.doc.set_prop_live(ws, "FallenPartsDestroyHeight".into(), (-50.0f32).into());
-        game.doc.dom.insert(
-            ws,
-            InstanceBuilder::new("Part")
-                .with_name("Floor")
-                .with_property("Anchored", true)
-                .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
-                .with_property(
-                    "CFrame",
-                    rbx_dom_weak::types::CFrame::new(
-                        rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0),
-                        rbx_dom_weak::types::Matrix3::identity(),
-                    ),
-                ),
-        );
-        let root = game.doc.dom.root_ref();
-        let players = game
-            .doc
-            .find_child(root, "Players")
-            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("Players")));
-        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
-        let bp = game.doc.dom.insert(player, InstanceBuilder::new("Backpack"));
-
-        let mut client_doc = Document::new_place();
-        let c_root = client_doc.dom.root_ref();
-        let c_ws = client_doc.workspace().expect("client workspace");
-        let c_players = client_doc
-            .find_child(c_root, "Players")
-            .unwrap_or_else(|| client_doc.dom.insert(c_root, InstanceBuilder::new("Players")));
-        let c_player = client_doc.dom.insert(c_players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
-        let c_bp = client_doc.dom.insert(c_player, InstanceBuilder::new("Backpack"));
-        let c_char = client_doc.dom.insert(c_ws, InstanceBuilder::new("Model").with_name("LocalPlayer"));
-
-        let mut session = super::PlaySession::new(
-            RunMode::Play,
-            Document::new_place(),
-            Camera::default(),
-            Vec::new(),
-        );
-        session.player = player;
-        session.physics = super::PlayPhysics(Some(Box::new(rustudio_physics::physics::Physics::new(&mut game.doc))));
-        session.other_doc = Some(client_doc);
-        game.play = Some(session);
-        game.spawn_character();
-
-        let char_model = game.character_model().expect("spawned character model");
-        if let Some(s) = game.play.as_mut() {
-            s.map.s2c.insert(player, c_player);
-            s.map.s2c.insert(bp, c_bp);
-            s.map.s2c.insert(char_model, c_char);
-        }
-        (game, bp, char_model, c_bp, c_char)
-    }
-
-    #[test]
-    fn tool_equip_preserves_value_children_and_does_not_evict_from_character() {
-        let (mut game, bp, char_model, _c_bp, _c_char) = game_with_character_and_client();
-
-        // 1. A handle-less RequiresHandle=true Tool still in Backpack is skipped by equip_tool.
-        let bp_handleless = game.doc.dom.insert(
-            bp,
-            InstanceBuilder::new("Tool")
-                .with_name("NoHandleInBackpack")
-                .with_property("RequiresHandle", true),
-        );
-        game.equip_tool(bp_handleless);
-        assert!(game.play.as_ref().unwrap().game.equipped.is_none());
-        assert_eq!(game.doc.dom.get_by_ref(bp_handleless).unwrap().parent(), bp);
-
-        // 2. A handle-less RequiresHandle=true Tool already parented under Workspace.<Character>
-        //    is adopted and NEVER evicted back to Backpack, and preserves its value children.
-        let badge = game.doc.dom.insert(
-            char_model,
-            InstanceBuilder::new("Tool")
-                .with_name("Badge")
-                .with_property("RequiresHandle", true),
-        );
-        let ammo = game.doc.dom.insert(
-            badge,
-            InstanceBuilder::new("IntValue")
-                .with_name("Ammo")
-                .with_property("Value", 42i64),
-        );
-        let mode = game.doc.dom.insert(
-            badge,
-            InstanceBuilder::new("StringValue")
-                .with_name("Mode")
-                .with_property("Value", "Heavy".to_string()),
-        );
-
-        game.check_equipped_tool();
-
-        assert_eq!(
-            game.play.as_ref().unwrap().game.equipped.as_ref().map(|e| e.tool),
-            Some(badge),
-            "handle-less Tool already in Character should be adopted"
-        );
-        assert_eq!(
-            game.doc.dom.get_by_ref(badge).unwrap().parent(),
-            char_model,
-            "Tool in Workspace.<Character> must NOT be evicted back to Backpack"
-        );
-        assert_eq!(game.doc.dom.get_by_ref(ammo).unwrap().parent(), badge);
-        assert_eq!(game.doc.dom.get_by_ref(mode).unwrap().parent(), badge);
-        assert_eq!(game.doc.prop(ammo, "Value"), Some(Variant::Int64(42)));
-        assert_eq!(game.doc.prop(mode, "Value"), Some(Variant::String("Heavy".into())));
-
-        // 3. Unequipping clears tracked equipped state cleanly without stripping value children.
-        game.unequip_tool();
-        assert!(game.play.as_ref().unwrap().game.equipped.is_none());
-        assert_eq!(game.doc.prop(ammo, "Value"), Some(Variant::Int64(42)));
-        assert_eq!(game.doc.prop(mode, "Value"), Some(Variant::String("Heavy".into())));
-    }
-
-    #[test]
-    fn direct_tool_parent_to_character_adopts_prevents_fallen_cull_and_gates_client_equipped() {
-        let (mut game, bp, char_model, c_bp, c_char) = game_with_character_and_client();
-
-        // Create a Tool with unanchored Handle + IntValue + StringValue and parent it
-        // directly under Workspace.<Character> (`tool.Parent = character`).
-        let tool = game.doc.dom.insert(char_model, InstanceBuilder::new("Tool").with_name("Lantern"));
-        let handle = game.doc.dom.insert(
-            tool,
-            InstanceBuilder::new("Part")
-                .with_name("Handle")
-                .with_property("Anchored", false)
-                .with_property("CanCollide", false)
-                .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
-                .with_property(
-                    "CFrame",
-                    rbx_dom_weak::types::CFrame::new(
-                        rbx_dom_weak::types::Vector3::new(0.0, 10.0, 0.0),
-                        rbx_dom_weak::types::Matrix3::identity(),
-                    ),
-                ),
-        );
-        let fuel = game.doc.dom.insert(
-            tool,
-            InstanceBuilder::new("IntValue")
-                .with_name("Fuel")
-                .with_property("Value", 7i64),
-        );
-        let kind = game.doc.dom.insert(
-            tool,
-            InstanceBuilder::new("StringValue")
-                .with_name("Kind")
-                .with_property("Value", "Oil".to_string()),
-        );
-
-        // Client replica starts in client Backpack (replication to Character hasn't landed yet).
-        let c_tool = {
-            let s = game.play.as_mut().unwrap();
-            let cd = s.other_doc.as_mut().unwrap();
-            let ct = cd.dom.insert(c_bp, InstanceBuilder::new("Tool").with_name("Lantern"));
-            s.map.s2c.insert(tool, ct);
-            ct
-        };
-
-        // Direct adoption in check_equipped_tool(): tracks tool, puts Handle in physics.skip,
-        // and leaves client_told=false while c_tool is still in client Backpack.
-        game.check_equipped_tool();
-        {
-            let s = game.play.as_ref().unwrap();
-            let eq = s.game.equipped.as_ref().expect("Tool should be adopted");
-            assert_eq!(eq.tool, tool);
-            assert!(!eq.client_told, "tell_client_equipped must wait until c_tool is in client Character");
-            assert!(s.physics.skip.contains(&handle), "unanchored Handle must be in physics.skip");
-        }
-
-        // Calling tell_client_equipped() again before replication still keeps client_told=false.
-        game.tell_client_equipped();
-        assert!(!game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().client_told);
-
-        // Once replication moves c_tool under client Character, tell_client_equipped() marks it told.
-        game.play.as_mut().unwrap().other_doc.as_mut().unwrap().dom.transfer_within(c_tool, c_char);
-        game.tell_client_equipped();
-        assert!(
-            game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().client_told,
-            "tell_client_equipped must fire once c_tool lands in client Character"
-        );
-
-        // Add a newly welded unanchored Part ("Bulb") to the already-equipped Tool.
-        let bulb = game.doc.dom.insert(
-            tool,
-            InstanceBuilder::new("Part")
-                .with_name("Bulb")
-                .with_property("Anchored", false)
-                .with_property("CanCollide", false)
-                .with_property("Size", rbx_dom_weak::types::Vector3::new(0.5, 0.5, 0.5))
-                .with_property(
-                    "CFrame",
-                    rbx_dom_weak::types::CFrame::new(
-                        rbx_dom_weak::types::Vector3::new(0.0, 11.0, 0.0),
-                        rbx_dom_weak::types::Matrix3::identity(),
-                    ),
-                ),
-        );
-        game.doc.dom.insert(
-            bulb,
-            InstanceBuilder::new("WeldConstraint")
-                .with_property("Part0", Variant::Ref(handle))
-                .with_property("Part1", Variant::Ref(bulb)),
-        );
-
-        // Next frame's check_equipped_tool() syncs newly welded Bulb into physics.skip.
-        game.check_equipped_tool();
-        assert!(
-            game.play.as_ref().unwrap().physics.skip.contains(&bulb),
-            "newly welded unanchored Bulb must be added to physics.skip"
-        );
-
-        // Step physics for 3 seconds (180 frames) with FallenPartsDestroyHeight = -50.
-        // Neither Handle nor Bulb may fall or be culled.
-        for _ in 0..180 {
-            let mut phys = game.play.as_mut().unwrap().physics.0.take().unwrap();
-            let res = phys.step(&mut game.doc, 1.0 / 60.0);
-            game.play.as_mut().unwrap().physics.0 = Some(phys);
-            assert!(
-                !res.fallen.contains(&handle) && !res.fallen.contains(&bulb),
-                "adopted Tool parts must not fall below FallenPartsDestroyHeight"
-            );
-        }
-        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), char_model);
-        assert_eq!(game.doc.dom.get_by_ref(handle).unwrap().parent(), tool);
-        assert_eq!(game.doc.dom.get_by_ref(bulb).unwrap().parent(), tool);
-        assert_eq!(game.doc.prop(fuel, "Value"), Some(Variant::Int64(7)));
-        assert_eq!(game.doc.prop(kind, "Value"), Some(Variant::String("Oil".into())));
-
-        // Moving tool back to Backpack releases parts from physics.skip on next check_equipped_tool().
-        game.doc.dom.transfer_within(tool, bp);
-        game.check_equipped_tool();
-        let s = game.play.as_ref().unwrap();
-        assert!(s.game.equipped.is_none());
-        assert!(!s.physics.skip.contains(&handle));
-        assert!(!s.physics.skip.contains(&bulb));
-    }
-
-    #[test]
-    fn hotbar_backspace_is_gated_on_core_scripts_active() {
-        let (mut game, _bp, char_model, _c_bp, _c_char) = game_with_character_and_client();
-        let tool = game.doc.dom.insert(
-            char_model,
-            InstanceBuilder::new("Tool")
-                .with_name("Dropper")
-                .with_property("CanBeDropped", true),
-        );
-        let handle = game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
-        game.check_equipped_tool();
-        assert_eq!(game.play.as_ref().unwrap().game.equipped.as_ref().map(|e| e.tool), Some(tool));
-
-        // When CoreScripts are active, native Backspace drop must NOT consume Backspace or drop the Tool.
-        {
-            let s = game.play.as_mut().unwrap();
-            s.game.core_scripts_active = true;
-            s.game.hotbar_taps.push(egui::Key::Backspace);
-        }
-        game.game_inputs();
-        {
-            let s = game.play.as_ref().unwrap();
-            assert_eq!(
-                s.game.equipped.as_ref().map(|e| e.tool),
-                Some(tool),
-                "Backspace must not drop Tool while core_scripts_active=true"
-            );
-            assert!(s.physics.skip.contains(&handle));
-        }
-
-        // When CoreScripts are inactive, native Backspace consumes the tap and drops the Tool.
-        {
-            let s = game.play.as_mut().unwrap();
-            s.game.core_scripts_active = false;
-        }
-        game.game_inputs();
-        {
-            let s = game.play.as_ref().unwrap();
-            assert!(
-                s.game.equipped.is_none(),
-                "Backspace should drop Tool when core_scripts_active=false"
-            );
-            assert!(!s.physics.skip.contains(&handle));
-        }
-    }
 }
+
 #[cfg(test)]
 mod click_tests {
     use super::*;

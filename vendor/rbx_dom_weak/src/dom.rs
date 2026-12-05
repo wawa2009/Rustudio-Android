@@ -224,7 +224,10 @@ impl WeakDom {
     #[inline]
     pub fn descendants_of(&self, referent: Ref) -> WeakDomDescendants<'_> {
         if !self.instances.contains_key(&referent) {
-            panic!("the referent provided to `descendants_of` must be a part of the DOM")
+            return WeakDomDescendants {
+                dom: self,
+                queue: VecDeque::new(),
+            };
         }
         WeakDomDescendants {
             dom: self,

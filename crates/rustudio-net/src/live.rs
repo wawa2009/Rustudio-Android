@@ -159,6 +159,10 @@ enum LiveEdit {
         id: u64,
         parent: u64,
     },
+    Terrain {
+        id: u64,
+        chunks: Vec<crate::replicator::TerrainChunk>,
+    },
     ResetFailed {
         ids: Vec<u64>,
         clear_rejected: bool,
@@ -177,6 +181,7 @@ impl LiveEdit {
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
+            LiveEdit::Terrain { id, chunks } => format!("terrain {} chunk(s) on {id:#x}", chunks.len()),
             LiveEdit::ResetFailed { ids, clear_rejected } => {
                 format!("reset failed ({} id(s), clear_rejected={clear_rejected})", ids.len())
             }
@@ -564,6 +569,9 @@ impl LiveSession {
     pub fn send_event(&self, id: u64, class: String, name: String, args: Vec<PropValue>) -> Result<()> {
         self.send_edit(LiveEdit::Event {id,class,name,args})
     }
+    pub fn send_terrain(&self, id: u64, chunks: Vec<crate::replicator::TerrainChunk>) -> Result<()> {
+        self.send_edit(LiveEdit::Terrain { id, chunks })
+    }
     pub fn allocate_id(&self) -> Result<u64> {
         self.next_id
             .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
@@ -853,6 +861,7 @@ struct InitialState {
     services: bool,
     initial_data_complete: bool,
     initial_data_complete_at: Option<Instant>,
+    lane_error: Option<String>,
     last_batch: Option<Instant>,
     /// Timestamp of the last packet that increased `instances_count` or
     /// carried structural initial place data (never refreshed by pings,
@@ -884,6 +893,7 @@ impl Default for InitialState {
             services: false,
             initial_data_complete: false,
             initial_data_complete_at: None,
+            lane_error: None,
             last_batch: None,
             last_instance_at: None,
             last_activity: None,
@@ -1186,7 +1196,7 @@ async fn receive_lane(
             Err(error) => {
                 if primary {
                     diag.log_line(format!("Primary replication lane ended: {error}"));
-                    emit(&tx, &cancel, LiveEvent::Disconnected(error.to_string())).await;
+                    initial.lock().unwrap_or_else(|e| e.into_inner()).lane_error = Some(error.to_string());
                     lane_ended.store(true, Ordering::Release);
                 }
                 return;
@@ -1247,7 +1257,7 @@ async fn receive_lane(
                 continue;
             }
             if frame[0] == packet_id::SET_GLOBALS {
-                let streaming = frame.get(1) == Some(&1);
+                let streaming = frame.get(1).is_some_and(|&b| b != 0);
                 initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = streaming;
                 match crate::replicator::assigned_peer_scope(&frame[1..]) {
                     Ok(scope) => {
@@ -1657,14 +1667,29 @@ async fn run(
                         tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone(), progress.clone(), diag.clone()));
                     }
                     Err(e) => {
+                        let msg = format!("The Team Create connection ended: {e}");
                         diag.log_line(format!("QUIC connection ended (accept_uni): {e}"));
-                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {e}"))).await;
+                        if !ready && !cancel.load(Ordering::Acquire) {
+                            connection.close(0u32.into(), b"retry");
+                            return Ok(RunOutcome::RetryableBeforeReady(msg));
+                        }
+                        emit(&tx, &cancel, LiveEvent::Disconnected(msg)).await;
                         break;
                     }
                 }
             }
             _ = interval.tick() => {
-                if cancel.load(Ordering::Acquire) || lane_ended.load(Ordering::Acquire) { break; }
+                if cancel.load(Ordering::Acquire) { break; }
+                if lane_ended.load(Ordering::Acquire) {
+                    let err = initial.lock().unwrap_or_else(|e| e.into_inner()).lane_error.take()
+                        .unwrap_or_else(|| "Primary replication lane ended".into());
+                    if !ready {
+                        connection.close(0u32.into(), b"retry");
+                        return Ok(RunOutcome::RetryableBeforeReady(err));
+                    }
+                    emit(&tx, &cancel, LiveEvent::Disconnected(err)).await;
+                    break;
+                }
                 let mut send_err: Option<String> = None;
                 if seen_sync.swap(false, Ordering::AcqRel) {
                     match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
@@ -1707,6 +1732,34 @@ async fn run(
                         gate.reset_failed(&ids);
                         if clear_rejected {
                             rejected_document_edit = false;
+                        }
+                        continue;
+                    }
+                    if let LiveEdit::Terrain { id, chunks } = edit {
+                        let what = format!("terrain {} chunk(s) on {id:#x}", chunks.len());
+                        let is_streaming = initial.lock().unwrap_or_else(|e| e.into_inner()).streaming;
+                        match crate::writer::terrain(id, is_streaming, &chunks) {
+                            Ok(frame) => {
+                                written += frame.len();
+                                if recent.len() == RECENT_EDITS { recent.pop_front(); }
+                                recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
+                                log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
+                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        send_err = Some(format!("The Team Create connection ended while sending terrain: {e}"));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        send_err = Some("Team Create terrain send timed out".into());
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                rejected_document_edit = true;
+                                emit(&tx, &cancel, LiveEvent::EditFailed { id, error }).await;
+                            }
                         }
                         continue;
                     }
@@ -1877,16 +1930,40 @@ enum Outcome {
 #[derive(Default)]
 struct EditGate {
     failed: std::collections::HashSet<u64>,
+    /// Client-only / non-replicated instance IDs (e.g. `Camera` / `ThumbnailCamera`)
+    /// that must never be sent to the server and never block Team Create saving.
+    non_replicated: std::collections::HashSet<u64>,
     /// Shared strings (script Source) already sent on this connection.
     shared: crate::writer::SharedSent,
     /// `(class, prop)` pairs whose non-replicated notice was already emitted this session.
     seen_non_replicated: std::collections::HashSet<(String, String)>,
+    /// Non-replicated class names already noticed this session.
+    seen_non_replicated_classes: std::collections::HashSet<String>,
 }
 
 /// Returns true when `class` is present in the negotiated server schema
 /// but `name` (and its wire alias) is absent from that class's replicated
 /// property list. Such properties are benign editor-only/non-replicated
 /// state rather than a synchronization failure.
+fn is_known_non_replicated_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Camera"
+            | "ViewportCamera"
+            | "Plugin"
+            | "PluginAction"
+            | "StudioAttachment"
+            | "StudioCallout"
+            | "ExplorerFilter"
+            | "Breakpoint"
+            | "DockWidgetPluginGui"
+            | "QWidgetPluginGui"
+            | "PluginGui"
+            | "RelativeGui"
+            | "Noise"
+    )
+}
+
 fn is_non_replicated_prop(schema: &Schema, class: &str, name: &str) -> bool {
     let Some(cls) = schema.classes.iter().find(|c| c.name == class) else {
         return false;
@@ -1918,18 +1995,30 @@ impl EditGate {
             return vec![match edit {
                 LiveEdit::Event { .. } => Outcome::Notice(error),
                 LiveEdit::Property { class, .. } if class == "Player" => Outcome::Notice(error),
-                LiveEdit::Property { id, .. } | LiveEdit::Create { id, .. } | LiveEdit::Reparent { id, .. } | LiveEdit::Delete(id) => {
+                LiveEdit::Delete(id) => Outcome::Failed { id, error },
+                LiveEdit::Property { id, .. } | LiveEdit::Create { id, .. } | LiveEdit::Reparent { id, .. } => {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
-                LiveEdit::ResetFailed { .. } => unreachable!(),
+                LiveEdit::Terrain { .. } | LiveEdit::ResetFailed { .. } => unreachable!(),
             }];
         };
+        fn contains_ref_in(set: &std::collections::HashSet<u64>, value: &PropValue) -> bool {
+            match value {
+                PropValue::Ref(Some(target)) => set.contains(target),
+                PropValue::Array(items) => items.iter().any(|v| contains_ref_in(set, v)),
+                PropValue::Dictionary(entries) => entries.iter().any(|(_, v)| contains_ref_in(set, v)),
+                _ => false,
+            }
+        }
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
-            matches!(value, PropValue::Ref(Some(target)) if failed.contains(target))
+            contains_ref_in(failed, value)
         };
         match edit {
             LiveEdit::Event { id, class, name, args } => {
+                if self.non_replicated.contains(&id) || args.iter().any(|a| contains_ref_in(&self.non_replicated, a)) {
+                    return Vec::new();
+                }
                 if self.failed.contains(&id) || args.iter().any(|a| failed_ref(&self.failed, a)) {
                     return vec![Outcome::Notice(format!(
                         "{class}.{name} refers to an instance that was not created on the server"
@@ -1941,6 +2030,9 @@ impl EditGate {
                 }]
             }
             LiveEdit::Property { id, class, name, value } => {
+                if self.non_replicated.contains(&id) || contains_ref_in(&self.non_replicated, &value) {
+                    return Vec::new();
+                }
                 let document = class != "Player";
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
@@ -1955,12 +2047,22 @@ impl EditGate {
                 }
             }
             LiveEdit::Create { id, class, parent, mut props } => {
+                if self.non_replicated.contains(&parent) || (!crate::writer::has_class(schema, &class) && is_known_non_replicated_class(&class)) {
+                    self.non_replicated.insert(id);
+                    if self.seen_non_replicated_classes.insert(class.clone()) {
+                        return vec![Outcome::Notice(format!("Skipped local-only class {class} (not replicated by Team Create server)"))];
+                    }
+                    return Vec::new();
+                }
                 if self.failed.contains(&parent) {
                     self.failed.insert(id);
                     return vec![Outcome::Failed { id, error: format!("{class} was not created because its parent was not") }];
                 }
                 let mut out = Vec::new();
                 props.retain(|(name, value)| {
+                    if contains_ref_in(&self.non_replicated, value) {
+                        return false;
+                    }
                     let keep = !failed_ref(&self.failed, value);
                     if !keep {
                         out.push(Outcome::Skipped { id, name: name.clone(), reason: "it refers to an instance that was not created".into() });
@@ -1988,9 +2090,15 @@ impl EditGate {
                 out
             }
             // Never created there: nothing to delete.
-            LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
+            LiveEdit::Delete(id) if self.non_replicated.remove(&id) || self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
             LiveEdit::Reparent { id, parent } => {
+                if self.non_replicated.contains(&id) {
+                    return Vec::new();
+                }
+                if self.non_replicated.contains(&parent) {
+                    return vec![Outcome::Frame(crate::writer::delete(id))];
+                }
                 if self.failed.contains(&id) || self.failed.contains(&parent) {
                     return vec![Outcome::Failed { id, error: "The move was not sent because the instance or its new parent was not created on the server".into() }];
                 }
@@ -1999,7 +2107,7 @@ impl EditGate {
                     Err(error) => Outcome::Failed { id, error },
                 }]
             }
-            LiveEdit::ResetFailed { .. } => unreachable!(),
+            LiveEdit::Terrain { .. } | LiveEdit::ResetFailed { .. } => unreachable!(),
         }
     }
 }

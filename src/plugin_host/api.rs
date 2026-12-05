@@ -817,7 +817,11 @@ fn core_newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> ml
             if let Some(mut s) = lua.app_data_mut::<SelectionExtras>() {
                 s.active = target;
             }
-            world(lua)?.fire(r, "Changed", vec![lstr(lua, "ActiveInstance")?]);
+            {
+                let mut w = world(lua)?;
+                w.fire(r, "Changed", vec![lstr(lua, "ActiveInstance")?]);
+                w.fire(r, "Changed:ActiveInstance", vec![]);
+            }
             Ok(true)
         }
         ("Selection", "ShowActiveInstanceHighlight") => {
@@ -871,7 +875,7 @@ fn core_call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -
             ret1(Value::Boolean(v))
         })(),
         ("Plugin", "Activate") => (|| {
-            let exclusive = arg_bool(args, 1)?;
+            let exclusive = arg_bool_or(args, 1, false);
             activate(lua, this, exclusive)?;
             ret0()
         })(),

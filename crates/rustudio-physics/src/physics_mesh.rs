@@ -85,8 +85,7 @@ impl Geometry {
 }
 
 fn u32_at(b: &[u8], o: usize) -> Result<u32, String> {
-    o.checked_add(4)
-        .and_then(|end| b.get(o..end))
+    b.get(o..o + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| "truncated".to_string())
 }
@@ -104,9 +103,6 @@ fn hull_sizes(words: &[u8], nbits: usize, hulls: usize) -> Result<Vec<usize>, St
         let k = if w + 1 < nwords || nbits % 32 == 0 { 32 } else { nbits % 32 };
         Ok(((word >> (k - 1 - i % 32)) & 1) as u8)
     };
-    if hulls > nbits / 3 {
-        return Err("CSGPHS hull count exceeds CLERS bit budget".into());
-    }
     let mut i = 0usize;
     let mut out = Vec::with_capacity(hulls);
     while out.len() < hulls {
@@ -206,57 +202,33 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
         3 => FIDELITY_PRECISE,
         t => return Err(format!("geometry type {t}")),
     };
-    const MAX_CSGPHS_RAW: usize = 64 * 1024 * 1024;
-    let mut raw = Vec::new();
-    {
-        use std::io::Read;
-        let dec = zstd::stream::Decoder::new(&blob[12..]).map_err(|e| e.to_string())?;
-        dec.take((MAX_CSGPHS_RAW + 1) as u64)
-            .read_to_end(&mut raw)
-            .map_err(|e| e.to_string())?;
-        if raw.len() > MAX_CSGPHS_RAW {
-            return Err("CSGPHS blob exceeds size limit".into());
-        }
-    }
+    let raw = zstd::stream::decode_all(&blob[12..]).map_err(|e| e.to_string())?;
     let h: Vec<usize> = (0..9).map(|i| u32_at(&raw, i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
     let (nhull, nvert, ntri, extra, nbits, clers_bytes, vert_bytes) = (h[0], h[1], h[2], h[5], h[6], h[7], h[8]);
-    let extra_at: usize = 36 + 24;
-    let clers_at = extra_at.checked_add(extra).ok_or("CSGPHS sections overflow")?;
-    let vert_at = clers_at.checked_add(clers_bytes).ok_or("CSGPHS sections overflow")?;
-    let end = vert_at.checked_add(vert_bytes).ok_or("CSGPHS sections overflow")?;
-    let expected_vert_bytes = nvert.checked_mul(12).ok_or("CSGPHS sections overflow")?;
-    if end != raw.len() || vert_bytes != expected_vert_bytes {
+    let extra_at = 36 + 24;
+    let clers_at = extra_at + extra;
+    let vert_at = clers_at + clers_bytes;
+    if vert_at + vert_bytes != raw.len() || vert_bytes != nvert * 12 {
         return Err("CSGPHS sections don't add up".into());
     }
-    let clers_slice = raw.get(clers_at..vert_at).ok_or("CSGPHS CLERS slice out of range")?;
-    let sizes = hull_sizes(clers_slice, nbits, nhull)?;
+    let sizes = hull_sizes(&raw[clers_at..vert_at], nbits, nhull)?;
     if sizes.iter().sum::<usize>() != nvert || sizes.iter().map(|v| 2 * v - 4).sum::<usize>() != ntri {
         return Err("CSGPHS hull sizes don't match the header".into());
     }
     let vert = |i: usize| -> Result<Vec3, String> {
-        let o = i.checked_mul(12).and_then(|off| vert_at.checked_add(off)).ok_or("CSGPHS vert overflow")?;
-        Ok(Vec3::new(
-            f32_at(&raw, o)?,
-            f32_at(&raw, o.checked_add(4).ok_or("truncated")?)?,
-            f32_at(&raw, o.checked_add(8).ok_or("truncated")?)?,
-        ))
+        let o = vert_at + i * 12;
+        Ok(Vec3::new(f32_at(&raw, o)?, f32_at(&raw, o + 4)?, f32_at(&raw, o + 8)?))
     };
     let mut hulls = Vec::with_capacity(nhull);
     let mut at = 0usize;
     for n in sizes {
-        let next = at.checked_add(n).ok_or("CSGPHS hull range overflow")?;
-        let pts: Vec<Vec3> = (at..next).map(vert).collect::<Result<_, _>>()?;
-        at = next;
+        let pts: Vec<Vec3> = (at..at + n).map(vert).collect::<Result<_, _>>()?;
+        at += n;
         if let Some(hull) = hull_of(pts) {
             hulls.push(hull);
         }
     }
-    let tris = if extra > 0 {
-        let extra_slice = raw.get(extra_at..clers_at).ok_or("CSGPHS extra slice out of range")?;
-        extra_tris(extra_slice)?
-    } else {
-        Vec::new()
-    };
+    let tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
     Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, hulls, tris })))
 }
 
@@ -265,59 +237,26 @@ fn extra_tris(b: &[u8]) -> Result<Vec<[Vec3; 3]>, String> {
     let mut o = 0usize;
     let ranges = |o: &mut usize| -> Result<Vec<usize>, String> {
         let n = u32_at(b, *o)? as usize;
-        *o = o.checked_add(4).ok_or("extra block overflow")?;
-        if n > b.len().saturating_sub(*o) / 4 {
-            return Err("extra block range count out of bounds".into());
-        }
-        let offs: Vec<usize> = (0..n)
-            .map(|i| {
-                let pos = i.checked_mul(4).and_then(|off| o.checked_add(off)).ok_or("extra block overflow")?;
-                u32_at(b, pos).map(|v| v as usize)
-            })
-            .collect::<Result<_, _>>()?;
-        let bytes = n.checked_mul(4).ok_or("extra block overflow")?;
-        *o = o.checked_add(bytes).ok_or("extra block overflow")?;
+        *o += 4;
+        let offs: Vec<usize> = (0..n).map(|i| u32_at(b, *o + i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
+        *o += n * 4;
         Ok(offs)
     };
     let idx_offs = ranges(&mut o)?;
     let idx_at = o;
-    let idx_bytes = idx_offs
-        .last()
-        .copied()
-        .unwrap_or(0)
-        .checked_mul(4)
-        .ok_or("extra block overflow")?;
-    o = o.checked_add(idx_bytes).ok_or("extra block overflow")?;
+    o += idx_offs.last().copied().unwrap_or(0) * 4;
     let flt_offs = ranges(&mut o)?;
     let flt_at = o;
     let mut out = Vec::new();
     for k in 0..idx_offs.len().saturating_sub(1) {
         let (i0, i1) = (idx_offs[k], idx_offs[k + 1]);
-        if i1 < i0 || (i1 - i0) % 3 != 0 {
-            return Err("invalid extra block index range".into());
-        }
         let f0 = *flt_offs.get(k).ok_or("extra block ranges differ")?;
         let v = |i: usize| -> Result<Vec3, String> {
-            let p = i
-                .checked_mul(3)
-                .and_then(|off| f0.checked_add(off))
-                .and_then(|off| off.checked_mul(4))
-                .and_then(|off| flt_at.checked_add(off))
-                .ok_or("extra block vertex overflow")?;
-            Ok(Vec3::new(
-                f32_at(b, p)?,
-                f32_at(b, p.checked_add(4).ok_or("truncated")?)?,
-                f32_at(b, p.checked_add(8).ok_or("truncated")?)?,
-            ))
+            let p = flt_at + (f0 + i * 3) * 4;
+            Ok(Vec3::new(f32_at(b, p)?, f32_at(b, p + 4)?, f32_at(b, p + 8)?))
         };
         for t in (i0..i1).step_by(3) {
-            let ix = [t, t + 1, t + 2].map(|j| {
-                let pos = j
-                    .checked_mul(4)
-                    .and_then(|off| idx_at.checked_add(off))
-                    .ok_or_else(|| "extra block index overflow".to_string())?;
-                u32_at(b, pos).map(|v| v as usize)
-            });
+            let ix = [t, t + 1, t + 2].map(|j| u32_at(b, idx_at + j * 4).map(|v| v as usize));
             let [a, bb, c] = ix;
             out.push([v(a?)?, v(bb?)?, v(c?)?]);
         }

@@ -303,7 +303,7 @@ pub fn slider(ui: &mut Ui, id: &str, value: &mut f32, range: (f32, f32), step: f
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
     let track = Rect::from_min_max(pos2(r.min.x + 8.0, r.center().y - 2.0), pos2(r.max.x - 8.0, r.center().y + 2.0));
-    if let (true, Some(pp)) = (resp.dragged() || resp.clicked(), resp.interact_pointer_pos()) {
+    if let (true, Some(pp)) = ((resp.dragged() || resp.clicked()) && track.width() > 0.0, resp.interact_pointer_pos()) {
         let t = ((pp.x - track.min.x) / track.width()).clamp(0.0, 1.0);
         let mut v = range.0 + t * (range.1 - range.0);
         if step > 0.0 {
@@ -556,8 +556,9 @@ fn resolve_material_balls(ctx: &egui::Context, items: &[u8], out: &mut Vec<Optio
 /// Returns the material clicked.
 pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option<u8> {
     let cell = 50.0;
-    let cols = 6usize;
+    let cols = (((ui.available_width() - INDENT - 4.0) / cell).floor() as usize).clamp(1, 6);
     let mut out = None;
+    let pal = crate::studio_ui::theme::current();
     GRID_TEX_IDS.with(|slot| {
         let mut tex_ids = slot.borrow_mut();
         resolve_material_balls(ui.ctx(), items, &mut tex_ids);
@@ -569,7 +570,6 @@ pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option
             for (ci, m) in row.iter().enumerate() {
                 let cr = Rect::from_min_size(pos2(r.min.x + INDENT + ci as f32 * cell, r.min.y), Vec2::splat(cell)).shrink(1.0);
                 let resp = ui.interact(cr, ui.id().with((id, ri, ci)), Sense::click());
-                let pal = crate::studio_ui::theme::current();
                 let p = ui.painter();
                 p.rect_filled(cr, 6.0, if resp.hovered() { pal.card_hover } else { pal.card });
                 if let Some(tex_id) = tex_ids.get(ri * cols + ci).copied().flatten() {

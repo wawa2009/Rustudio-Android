@@ -173,6 +173,7 @@ pub struct PluginHost {
     specs: Vec<Spec>,
     next: u32,
     edit: Option<EditVm>,
+    vm_failed_doc_id: Option<u64>,
     repaint_context: Option<egui::Context>,
     sync: edit_sync::EditSync,
     cmds: Vec<Cmd>,
@@ -221,6 +222,7 @@ impl Default for PluginHost {
             specs: Vec::new(),
             next: 1,
             edit: None,
+            vm_failed_doc_id: None,
             repaint_context: None,
             sync: Default::default(),
             cmds: Vec::new(),
@@ -924,14 +926,20 @@ impl PluginHost {
                 self.cmds.clear();
                 return;
             }
+            if self.vm_failed_doc_id == Some(doc.id) {
+                self.cmds.clear();
+                return;
+            }
             match new_vm(RunMode::Edit) {
                 Ok((rt, world)) => {
+                    self.vm_failed_doc_id = None;
                     if let Some(ctx) = &self.repaint_context {
                         rt.lua.set_app_data(ctx.clone());
                     }
                     self.edit = Some(EditVm { rt, world: Some(world), doc_id: doc.id, bound: false, gc_t: 0.0 })
                 }
                 Err(e) => {
+                    self.vm_failed_doc_id = Some(doc.id);
                     self.log.push((Level::Error, format!("Could not start the plugin runtime: {e}")));
                     self.cmds.clear();
                     return;
@@ -1052,10 +1060,10 @@ impl PluginHost {
                 w.listening.contains(&rs).then_some(rs)
             });
         if let Some(rs) = rs_listening {
-            e.rt.fire(rs, "Heartbeat", vec![Value::Number(dt)]);
+            e.rt.fire_bare(rs, "Heartbeat", vec![Value::Number(dt)]);
             if rendering {
-                e.rt.fire(rs, "RenderStepped", vec![Value::Number(dt)]);
-                e.rt.fire(rs, "PreRender", vec![Value::Number(dt)]);
+                e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
+                e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
             }
         }
         e.rt.step(dt);

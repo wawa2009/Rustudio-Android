@@ -197,9 +197,17 @@ impl LiveModel {
                 }
             }
             RepOp::DeleteInstance { id } => {
+                self.pending.remove(&id);
                 if let Some(r) = self.refs.get(id) {
                     if r != self.dom.root_ref() && self.dom.get_by_ref(r).is_some() {
+                        let mut doomed = vec![r];
+                        doomed.extend(self.dom.descendants_of(r).map(|i| i.referent()));
+                        for d in &doomed {
+                            self.refs.remove_ref(*d);
+                        }
                         self.dom.destroy(r);
+                    } else {
+                        self.refs.remove_ref(r);
                     }
                 }
             }
@@ -295,7 +303,7 @@ impl LiveModel {
         // The first parent-less instance is the DataModel root itself.
         let parent_ref = match parent {
             None => {
-                if self.root_server_id.is_none() {
+                if self.root_server_id.is_none() && class == "DataModel" {
                     self.root_server_id = Some(id);
                     self.refs.insert(id, self.dom.root_ref());
                     self.resolve_pending_refs(id, self.dom.root_ref());
@@ -942,7 +950,11 @@ fn to_variant(v: &PropValue, name: &str) -> Option<Variant> {
         return Some(Variant::BinaryString(bytes.to_vec().into()));
     }
     if name=="Attributes" {
-        let bytes=match v {PropValue::String(text)=>text.as_bytes(),PropValue::BinaryString(bytes)=>bytes.as_slice(),_=>return None};
+        let bytes=match v {
+            PropValue::String(text)=>text.as_bytes(),
+            PropValue::BinaryString(bytes) | PropValue::SharedString(bytes) | PropValue::CachedSharedString { bytes, .. }=>bytes.as_slice(),
+            _=>return None,
+        };
         let attributes=if bytes.is_empty() {rbx_types::Attributes::new()} else {rbx_types::Attributes::from_reader(bytes).ok()?};
         return Some(Variant::Attributes(attributes));
     }

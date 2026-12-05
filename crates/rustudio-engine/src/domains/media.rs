@@ -1306,7 +1306,11 @@ fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
     // Studio loads an AudioPlayer's asset once it's in the DataModel: a
     // Clone() not yet parented reads IsReady false, TimeLength 0 (Laser
     // Tag's playSoundFromSource clones, measured 2026-11-12).
-    if id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
+    let auto_load = world(lua)?.d().prop(r, "AutoLoad").and_then(|v| match v {
+        Variant::Bool(b) => Some(b),
+        _ => None,
+    }).unwrap_or(true);
+    if !auto_load || id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
         return Ok(());
     }
     let got = start_load(&id, true);

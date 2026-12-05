@@ -947,14 +947,6 @@ pub struct WorldGuiPass {
     fx_in: wgpu::RenderPipeline,
     fx_out: wgpu::RenderPipeline,
     fx_tex: Option<([u32; 2], wgpu::TextureView)>,
-    fx_bgs: Option<FxBindGroups>,
-}
-
-struct FxBindGroups {
-    size: [u32; 2],
-    hdr: wgpu::TextureView,
-    from_hdr: wgpu::BindGroup,
-    from_buf: wgpu::BindGroup,
 }
 
 /// The scene's HDR format (render.rs HDR_FORMAT) and Studio's R10G10B10A2
@@ -1628,7 +1620,6 @@ impl WorldGuiPass {
             fx_in,
             fx_out,
             fx_tex: None,
-            fx_bgs: None,
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -2214,29 +2205,19 @@ impl WorldGuiPass {
                 })
                 .create_view(&Default::default());
             self.fx_tex = Some((size, view));
-            self.fx_bgs = None;
         }
         let Some((_, buf)) = self.fx_tex.as_ref() else { return false };
-        if self.fx_bgs.as_ref().is_none_or(|c| c.size != size || c.hdr != *hdr) {
-            let source = |v: &wgpu::TextureView| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("world gui effects buffer"),
-                    layout: &self.fx_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
-                        wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf.as_entire_binding() },
-                    ],
-                })
-            };
-            self.fx_bgs = Some(FxBindGroups {
-                size,
-                hdr: hdr.clone(),
-                from_hdr: source(hdr),
-                from_buf: source(buf),
-            });
-        }
-        let Some(fx_bgs) = self.fx_bgs.as_ref() else { return false };
-        let (from_hdr, from_buf) = (&fx_bgs.from_hdr, &fx_bgs.from_buf);
+        let source = |v: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world gui effects buffer"),
+                layout: &self.fx_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf.as_entire_binding() },
+                ],
+            })
+        };
+        let (from_hdr, from_buf) = (source(hdr), source(buf));
         let mut step = |label: &str, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, f: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
@@ -2257,13 +2238,13 @@ impl WorldGuiPass {
         // stays in Mali/Adreno on-chip tile memory (saves ~20.6 MB/frame DRAM Store+Load).
         step("effects in+draw", buf, wgpu::LoadOp::Clear(wgpu::Color::BLACK), &mut |p| {
             p.set_pipeline(&self.fx_in);
-            p.set_bind_group(0, from_hdr, &[]);
+            p.set_bind_group(0, &from_hdr, &[]);
             p.draw(0..3, 0..1);
             self.record(p, &self.fx_pipeline, &up);
         });
         step("effects out", hdr, wgpu::LoadOp::Clear(wgpu::Color::BLACK), &mut |p| {
             p.set_pipeline(&self.fx_out);
-            p.set_bind_group(0, from_buf, &[]);
+            p.set_bind_group(0, &from_buf, &[]);
             p.draw(0..3, 0..1);
         });
         drop(step);

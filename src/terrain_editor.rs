@@ -816,7 +816,7 @@ impl Editor {
             || resp.clicked_by(egui::PointerButton::Primary)
             || (resp.is_pointer_button_down_on() && down && self.terrain_ed.stroke.is_none());
         let editing_plane = op != BrushOp::Flatten && self.terrain_ed.plane_lock == PlaneLock::Manual && self.terrain_ed.editing_plane;
-        if pressed && self.terrain_ed.stroke.is_none() && resp.hovered() && !b_held && !editing_plane {
+        if pressed && self.terrain_ed.stroke.is_none() && (resp.hovered() || hit.is_some()) && !b_held && !editing_plane {
             let before = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
             // Plane Lock Auto: the plane through the click, facing the
             // camera's nearest axis (frozen for the stroke).
@@ -843,13 +843,23 @@ impl Editor {
         let Some(stroke) = self.terrain_ed.stroke.as_mut() else {
             return resp.hovered();
         };
-        if down {
+        if down || (pressed && !stroke.applied) {
             let ticks = (stroke.last.elapsed().as_secs_f32() / brush::INTERVAL_S).floor().min(4.0) as usize;
             if let (true, Some((p, _))) = (ticks > 0, hit) {
                 stroke.last = std::time::Instant::now();
                 params.plane_y = stroke.plane_y;
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
-                if let Some((id, r, mut v)) = self.game.terrain_drawn.take() {
+                let prev_brushed = self.game.terrain_brushed.take();
+                let taken = match (prev_brushed, self.game.terrain_drawn.take()) {
+                    (Some((pv, pdirty, pwater)), Some((id, r, _))) => Some((id, r, pv, Some((pdirty, pwater)))),
+                    (None, Some((id, r, v))) => Some((id, r, v, None)),
+                    (Some((pv, pdirty, pwater)), None) => {
+                        self.game.terrain_brushed = Some((pv, pdirty, pwater));
+                        None
+                    }
+                    (None, None) => None,
+                };
+                if let Some((id, r, mut v, prev_meta)) = taken {
                     let mut changed: Option<([i32; 3], [i32; 3])> = None;
                     let mut water = params.material == WATER;
                     for _ in 0..steps {
@@ -885,16 +895,31 @@ impl Editor {
                     if let Some((lo, hi)) = changed {
                         stroke.applied = true;
                         self.terrain_ed.hover_ray_cache = None;
-                        self.game.terrain_brushed = Some((v, rustudio_core::terrain::dirty_box(lo, hi), water));
+                        let mut dirty = rustudio_core::terrain::dirty_box(lo, hi);
+                        if let Some((mut prev_dirty, prev_water)) = prev_meta {
+                            water |= prev_water;
+                            for c in dirty {
+                                if !prev_dirty.contains(&c) {
+                                    prev_dirty.push(c);
+                                }
+                            }
+                            dirty = prev_dirty;
+                        }
+                        self.game.terrain_brushed = Some((v, dirty, water));
                         self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                         self.game.scene.terrain_dirty = true;
+                    } else if let Some((prev_dirty, prev_water)) = prev_meta {
+                        self.game.terrain_brushed = Some((v, prev_dirty, prev_water));
+                        self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                     } else {
                         self.game.terrain_drawn = Some((id, r, v));
                     }
                 }
             }
-            ctx.request_repaint();
-            return true;
+            if down {
+                ctx.request_repaint();
+                return true;
+            }
         }
         // Released: the stroke becomes one undo step (the operation's
         // OnFinish waypoint: "Draw", "Sculpt", …).
@@ -1068,7 +1093,7 @@ fn settings_panel(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool, has_ter
                         tui::row(ui, "Fill Mode", tui::ROW_H, |ui| {
                             tui::segmented(ui, &mut te.fill_mode, &[(FillMode::Fill, Seg::Text("Fill")), (FillMode::Replace, Seg::Text("Replace"))])
                         });
-                        let source = if te.fill_mode == FillMode::Fill { "Source Material" } else { "Source Material" };
+                        let source = if te.fill_mode == FillMode::Fill { "Material" } else { "Source Material" };
                         tui::caption(ui, source);
                         if let Some(m) = tui::material_grid(ui, "te_fill_src", &PICKER, te.material) {
                             te.material = m;

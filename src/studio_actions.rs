@@ -241,7 +241,11 @@ impl Editor {
             ),
             "ru_animator" => (
                 true,
-                Some(self.ui.panels_open.contains("Animation Editor") || self.ui.anim.anim_open),
+                Some(self.ui.panels_open.contains("RuANIMATOR") || self.ui.anim.anim_open),
+            ),
+            "smart_bones" => (
+                !playing,
+                Some(self.ui.smart_bones.open),
             ),
             "avatar_setup" => {
                 if self.builtin_tools.plugins_enabled {
@@ -1007,21 +1011,15 @@ impl Editor {
                 }
             }
             "clip_editor" => {
-                if !self.builtin_tools.plugins_enabled
-                    || !self.trigger_builtin_plugin_button("AnimationClipEditor", Some("Animations"), Some("Animation Editor"))
-                {
-                    let already_open = self.ui.panels_open.iter().any(|&p| p == "Animation Editor");
-                    let want = if already_open && self.ui.anim.mode == crate::studio_panels::anim_editor::AnimViewMode::Clip {
-                        Some(false)
-                    } else {
-                        Some(true)
-                    };
-                    self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Clip;
-                    self.ui.panel_requests.push((Tab::AnimEditor, want));
+                if self.builtin_tools.plugins_enabled {
+                    let _ = self.trigger_builtin_plugin_button("AnimationClipEditor", Some("Animations"), Some("Animation Editor"));
+                } else {
+                    // Prompt to enable built-in Roblox plugins instead of hijacking RuANIMATOR
+                    rustudio_core::log::tee_log("[Animation] Enable Built-in Roblox Plugins in Studio Settings to open Roblox Animation Editor (or use RuANIMATOR).");
                 }
             }
             "graph_editor" => {
-                let already_open = self.ui.panels_open.iter().any(|&p| p == "Animation Editor");
+                let already_open = self.ui.panels_open.iter().any(|&p| p == "RuANIMATOR");
                 let want = if already_open && self.ui.anim.mode == crate::studio_panels::anim_editor::AnimViewMode::Graph {
                     Some(false)
                 } else {
@@ -1031,10 +1029,13 @@ impl Editor {
                 self.ui.panel_requests.push((Tab::AnimEditor, want));
             }
             "ru_animator" => {
-                let already_open = self.ui.panels_open.iter().any(|&p| p == "Animation Editor");
+                let already_open = self.ui.panels_open.iter().any(|&p| p == "RuANIMATOR");
                 let want = Some(!already_open);
                 self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Clip;
                 self.ui.panel_requests.push((Tab::AnimEditor, want));
+            }
+            "smart_bones" => {
+                self.ui.smart_bones.open = !self.ui.smart_bones.open;
             }
             "avatar_setup" => {
                 if !self.builtin_tools.plugins_enabled
@@ -1321,10 +1322,14 @@ impl Editor {
         }
     }
 
-    /// Plugins > Import Plugin...: pick one or more local plugin files
-    /// (`.rbxm`, `.rbxmx`, `.lua`, `.luau`), copy them into the local Plugins
-    /// folder, and load them immediately.
+    /// Plugins > Import Plugin...: opens the Import Plugin dialog (From File, From GitHub Link,
+    /// or Built-in Procedural Plugins like Camera Shakify).
     pub fn import_local_plugin(&mut self) {
+        self.plugin_store.ui.import_dialog_open = true;
+    }
+
+    /// Opens the OS / in-app file picker for local `.rbxm`/`.rbxmx`/`.lua`/`.luau` plugins.
+    pub fn open_local_plugin_file_picker(&mut self) {
         let _ = self.plugin_store.store.ensure_plugins_dir();
         let req = crate::file_dialog::Request::new()
             .set_title("Import Plugin")

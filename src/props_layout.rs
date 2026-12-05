@@ -121,7 +121,8 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
             }
             let is_deprecated = pdesc.tags.contains(&rbx_reflection::PropertyTag::Deprecated);
             let is_hidden = pdesc.tags.contains(&rbx_reflection::PropertyTag::Hidden);
-            if !is_deprecated && !is_hidden {
+            let always_camera = class == "Camera" && matches!(pname, "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
+            if always_camera || (!is_deprecated && !is_hidden) {
                 props.push(pname.to_string());
             }
         }
@@ -198,7 +199,8 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
                 continue;
             }
             let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || (c == "StyleQuery" && m.category == "Conditions") || (c == "Path2D" && name == "Transparency");
-            if m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name) {
+            let always_camera = class == "Camera" && matches!(name.as_str(), "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
+            if !always_camera && (m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name)) {
                 continue;
             }
             if name == "CanQuery" && can_collide {

@@ -560,18 +560,41 @@ impl LCFrame {
                 rot: Mat3::from_quat(q),
             }))
         });
+        fn luau_got_name(v: &Value) -> &'static str {
+            match v {
+                Value::Nil => "nil",
+                Value::Boolean(_) => "boolean",
+                Value::Integer(_) | Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Table(_) => "table",
+                Value::Function(_) => "function",
+                Value::Thread(_) => "thread",
+                Value::UserData(_) | Value::LightUserData(_) => "userdata",
+                _ => "value",
+            }
+        }
+        fn arg_err(i: usize, expected: &str, v: &Value) -> mlua::Error {
+            mlua::Error::external(format!(
+                "invalid argument #{} ({expected} expected, got {})",
+                i + 2,
+                luau_got_name(v),
+            ))
+        }
         for name in ["ToWorldSpace", "toWorldSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LCFrame>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LCFrame(this.0)]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|o| LCFrame(cf_mul(&this.0, &o.0))),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let o = ud::<LCFrame>(v).ok_or_else(|| arg_err(i, "CFrame", v))?;
+                    out.push(LCFrame(cf_mul(&this.0, &o.0)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         for name in ["ToObjectSpace", "toObjectSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LCFrame>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 let inv = cf_inv(&this.0);
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LCFrame(Xform {
@@ -579,51 +602,66 @@ impl LCFrame {
                         rot: Mat3::IDENTITY,
                     })]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|o| LCFrame(cf_mul(&inv, &o.0))),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let o = ud::<LCFrame>(v).ok_or_else(|| arg_err(i, "CFrame", v))?;
+                    out.push(LCFrame(cf_mul(&inv, &o.0)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         for name in ["PointToWorldSpace", "pointToWorldSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LVector3>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LVector3(this.0.pos)]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|v| LVector3(this.0.pos + this.0.rot * v.0)),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(this.0.pos + this.0.rot * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         for name in ["PointToObjectSpace", "pointToObjectSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LVector3>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 let rt = this.0.rot.transpose();
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LVector3(rt * (-this.0.pos))]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|v| LVector3(rt * (v.0 - this.0.pos))),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(rt * (p.0 - this.0.pos)));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         for name in ["VectorToWorldSpace", "vectorToWorldSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LVector3>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LVector3(Vec3::ZERO)]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|v| LVector3(this.0.rot * v.0)),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(this.0.rot * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         for name in ["VectorToObjectSpace", "vectorToObjectSpace"] {
-            m.add_method(name, |_, this, args: mlua::Variadic<LVector3>| {
+            m.add_method(name, |_, this, args: mlua::Variadic<Value>| {
                 let rt = this.0.rot.transpose();
                 if args.is_empty() {
                     return Ok(mlua::Variadic::from_iter([LVector3(Vec3::ZERO)]));
                 }
-                Ok(mlua::Variadic::from_iter(
-                    args.into_iter().map(|v| LVector3(rt * v.0)),
-                ))
+                let mut out = Vec::with_capacity(args.len());
+                for (i, v) in args.iter().enumerate() {
+                    let p = ud::<LVector3>(v).ok_or_else(|| arg_err(i, "Vector3", v))?;
+                    out.push(LVector3(rt * p.0));
+                }
+                Ok(mlua::Variadic::from_iter(out))
             });
         }
         m.add_method("GetComponents", |_, this, ()| {
@@ -1773,7 +1811,7 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     u2.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if a.len() == 2 && (ud::<LUDim>(&a[0]).is_some() || ud::<LUDim>(&a[1]).is_some()) {
+            if a.len() == 2 {
                 return Ok(LUDim2 {
                     x: ud::<LUDim>(&a[0]).unwrap_or(LUDim {
                         scale: 0.0,

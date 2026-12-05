@@ -473,7 +473,7 @@ fn apply(i: usize, user_edit: bool) {
         ("Studio", "Main Volume") => {
             rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
         }
-        ("RenderSettings", "EditQualityLevel") if user_edit => {
+        ("RenderSettings", "EditQualityLevel") => {
             if let Some(Val::Enum(v)) = get("RenderSettings", "EditQualityLevel") {
                 rustudio_core::rustudio_settings::set_edit_quality_level(Some((v.min(21)) as u8));
             }
@@ -1056,7 +1056,7 @@ impl Dialog {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(grid);
         let mut area = egui::ScrollArea::vertical()
-            .id_salt(("studio_settings_grid", self.page, self.search.clone()))
+            .id_salt(("studio_settings_grid", self.page))
             .auto_shrink([false, false]);
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);
@@ -2123,9 +2123,6 @@ impl Dialog {
                                 });
                             if let Some(n) = picked {
                                 rs::set_choice(o.key, items[n].0, items[0].0);
-                                if o.key == "quality" {
-                                    rustudio_core::rustudio_settings::set_edit_quality_level(None);
-                                }
                             }
                         }
                         (OptKind::Path, Shown::Path(path)) => {

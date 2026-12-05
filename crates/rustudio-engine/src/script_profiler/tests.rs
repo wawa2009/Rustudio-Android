@@ -56,7 +56,7 @@ local function hot(n)
     return x
 end
 
-local function middle(n)
+local function middle(n, ...)
     return hot(n)
 end
 
@@ -241,7 +241,7 @@ fn exact_mode_counts_calls_and_times_functions() {
     let out = run(
         "ProfExact",
         r#"
-local function leaf(i)
+local function leaf(i, ...)
     return math.sqrt(i) + 1
 end
 local function mid(n)

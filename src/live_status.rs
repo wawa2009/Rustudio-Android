@@ -49,6 +49,23 @@ pub enum Indicator {
 /// drafts and commits in flight (a handful), not the place's instances: the
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
+pub(super) fn lacking_count(doc: &rustudio_core::doc::Document, live: &LiveView) -> usize {
+    let mut count = live.unsynced.len();
+    for id in live.drafts.ids() {
+        let Some(r) = live.model.reference(id) else { continue };
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+            continue;
+        }
+        if live.script_commits.values().any(|(script, _, _)| *script == id)
+            || live.drafts.get(id).is_some_and(|d| d.rejected || !d.submitted)
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 pub(super) fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.clone();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
@@ -142,10 +159,10 @@ impl crate::app::Editor {
         if let Some(live) = self.cloud.live.as_ref() {
             let Some(id) = live.document_id else { return Some(Indicator::Joining) };
             if id == self.game.doc.id {
-                return Some(Indicator::Connected { pending: lacking(&self.game.doc, live).len() });
+                return Some(Indicator::Connected { pending: lacking_count(&self.game.doc, live) });
             }
             if let Some(doc) = self.game.play_saved_doc().filter(|d| d.id == id) {
-                return Some(Indicator::Paused { pending: lacking(doc, live).len() });
+                return Some(Indicator::Paused { pending: lacking_count(doc, live) });
             }
             return None;
         }

@@ -30,6 +30,11 @@ pub struct ManageUi {
     pub import_open: bool,
     pub import_report: Option<String>,
     pub request_import_file: bool,
+    pub import_dialog_open: bool,
+    pub github_url: String,
+    pub github_status: Option<String>,
+    pub github_busy: bool,
+    pub github_rx: Option<std::sync::mpsc::Receiver<Result<(String, Vec<u8>), String>>>,
     pub publish: Option<PublishDialog>,
     icons: std::collections::HashMap<u64, egui::TextureHandle>,
 }
@@ -88,6 +93,7 @@ pub fn any_modal_open(m: &PluginManager) -> bool {
         || m.ui.details.is_some()
         || m.ui.confirm_remove.is_some()
         || m.ui.import_open
+        || m.ui.import_dialog_open
         || m.ui.publish.is_some()
         || permissions::global()
             .lock()
@@ -101,6 +107,7 @@ pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedCli
     prompts(ctx);
     publish_dialog(ctx, m, client.clone());
     remove_confirm(ctx, m);
+    import_plugin_dialog(ctx, m);
     if !m.ui.open {
         return;
     }
@@ -188,7 +195,7 @@ fn header(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>
                 m.ui.import_open = true;
             }
             if ui.small_button("Import Plugin…").clicked() {
-                m.ui.request_import_file = true;
+                m.ui.import_dialog_open = true;
             }
         });
     });
@@ -620,7 +627,7 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Import Plugin…").clicked() {
-                m.ui.request_import_file = true;
+                m.ui.import_dialog_open = true;
             }
             ui.label(RichText::new("Import a local .rbxm, .rbxmx, .lua, or .luau file.").small().color(pal.text_dim));
         });
@@ -726,5 +733,249 @@ pub fn open_plugins_folder(m: &mut PluginManager) {
             m.lines.push(super::manager::Line { level: super::watcher::Level::Info, text: format!("Plugins folder: {}", d.display()) });
         }
         Err(e) => m.lines.push(super::manager::Line { level: super::watcher::Level::Error, text: format!("Plugins folder: {e}") }),
+    }
+}
+
+
+const BUILTIN_CAMERA_SHAKIFY: &[u8] = include_bytes!("../../assets/plugins/CameraShakify.luau");
+
+fn resolve_github_plugin_url(input: &str) -> Result<(String, String), String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a GitHub link (repo or file URL)".into());
+    }
+    if trimmed.starts_with("https://raw.githubusercontent.com/") {
+        let fname = trimmed.rsplit('/').next().unwrap_or("plugin.lua").to_string();
+        return Ok((trimmed.to_string(), fname));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://github.com/").or_else(|| trimmed.strip_prefix("http://github.com/")) {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 5 && parts[2] == "blob" {
+            let owner = parts[0];
+            let repo = parts[1];
+            let branch = parts[3];
+            let file_path = parts[4..].join("/");
+            let fname = parts.last().copied().unwrap_or("plugin.lua").to_string();
+            return Ok((format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{file_path}"), fname));
+        }
+        if parts.len() >= 2 {
+            let owner = parts[0];
+            let repo = parts[1].trim_end_matches(".git");
+            return Ok((format!("https://api.github.com/repos/{owner}/{repo}/contents"), format!("{repo}.lua")));
+        }
+    }
+    Err("Unsupported URL: paste a https://github.com/owner/repo, /blob/... file link, or raw.githubusercontent.com link".into())
+}
+
+fn fetch_plugin_from_github(input: &str) -> Result<(String, Vec<u8>), String> {
+    let (url, default_name) = resolve_github_plugin_url(input)?;
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .build(),
+    );
+    let ua = "RuStudio-PluginImporter/1.1";
+
+    let (download_url, file_name) = if url.starts_with("https://api.github.com/repos/") {
+        let mut resp = agent.get(&url).header("User-Agent", ua).header("Accept", "application/vnd.github+json").call()
+            .map_err(|e| format!("GitHub API request failed: {e}"))?;
+        let text = resp.body_mut().read_to_string().map_err(|e| format!("Read GitHub API response: {e}"))?;
+        let items: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .map_err(|e| format!("Parse GitHub repo contents: {e}"))?;
+        let priority = ["plugin.luau", "plugin.lua", "init.luau", "init.lua", "main.luau", "main.lua"];
+        let mut best: Option<(String, String)> = None;
+        for wanted in priority {
+            if let Some(item) = items.iter().find(|it| {
+                it.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+                    && it.get("download_url").and_then(|v| v.as_str()).is_some()
+            }) {
+                best = Some((
+                    item["download_url"].as_str().unwrap().to_string(),
+                    item["name"].as_str().unwrap().to_string(),
+                ));
+                break;
+            }
+        }
+        if best.is_none() {
+            for item in &items {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else { continue };
+                let Some(dl) = item.get("download_url").and_then(|v| v.as_str()) else { continue };
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".luau") || lower.ends_with(".lua") || lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
+                    best = Some((dl.to_string(), name.to_string()));
+                    break;
+                }
+            }
+        }
+        best.ok_or_else(|| "No .luau, .lua, .rbxm, or .rbxmx plugin file found in the repository root. Paste the direct GitHub file link (/blob/.../file.luau).".to_string())?
+    } else {
+        (url, default_name)
+    };
+
+    let lower = file_name.to_ascii_lowercase();
+    let target_name = if lower.ends_with(".luau") {
+        format!("{}.lua", &file_name[..file_name.len() - 5])
+    } else if lower.ends_with(".lua") || lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
+        file_name
+    } else {
+        return Err(format!("Unsupported plugin file '{file_name}' (expected .luau, .lua, .rbxm, or .rbxmx)"));
+    };
+
+    let mut resp = agent.get(&download_url).header("User-Agent", ua).call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let bytes = resp.body_mut().read_to_vec().map_err(|e| format!("Read plugin bytes: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Downloaded plugin file is empty".into());
+    }
+    Ok((target_name, bytes))
+}
+
+fn import_plugin_dialog(ctx: &egui::Context, m: &mut PluginManager) {
+    // Poll active GitHub download worker
+    if let Some(rx) = m.ui.github_rx.as_ref() {
+        match rx.try_recv() {
+            Ok(Ok((fname, bytes))) => {
+                m.ui.github_rx = None;
+                m.ui.github_busy = false;
+                match m.store.ensure_plugins_dir() {
+                    Ok(dir) => {
+                        let dst = dir.join(&fname);
+                        match m.save_local(&dst, &bytes) {
+                            Ok(p) => {
+                                m.ui.github_status = Some(format!("Imported & loaded '{}' from GitHub!", p.name));
+                            }
+                            Err(e) => {
+                                m.ui.github_status = Some(format!("Error: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => m.ui.github_status = Some(format!("Plugins folder error: {e}")),
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(e)) => {
+                m.ui.github_rx = None;
+                m.ui.github_busy = false;
+                m.ui.github_status = Some(format!("Error: {e}"));
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                m.ui.github_rx = None;
+                m.ui.github_busy = false;
+                m.ui.github_status = Some("Download thread disconnected.".into());
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
+    }
+
+    if !m.ui.import_dialog_open {
+        return;
+    }
+    let pal = theme::current();
+    let mut open = true;
+    let mut install_shakify = false;
+    let mut start_github = false;
+    let mut browse_file = false;
+
+    egui::Window::new("Import Plugin")
+        .id(egui::Id::new("import_plugin_chooser"))
+        .order(egui::Order::Foreground)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(440.0)
+        .show(ctx, |ui| {
+            ui.label(RichText::new("From Local File").strong().size(13.5));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Browse File (.rbxm / .rbxmx / .lua / .luau)").min_size(Vec2::new(0.0, 28.0))).clicked() {
+                    browse_file = true;
+                }
+            });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("From GitHub Link").strong().size(13.5));
+            ui.label(
+                RichText::new("Paste a GitHub repo link (https://github.com/owner/repo) or a direct .luau/.lua/.rbxm/.rbxmx file link.")
+                    .small()
+                    .color(pal.text_dim),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled(
+                    !m.ui.github_busy,
+                    egui::TextEdit::singleline(&mut m.ui.github_url)
+                        .hint_text("https://github.com/owner/repo/blob/main/Plugin.luau")
+                        .desired_width(310.0),
+                );
+                let can_go = !m.ui.github_busy && !m.ui.github_url.trim().is_empty();
+                if ui.add_enabled(can_go, egui::Button::new("Import").fill(pal.accent).min_size(Vec2::new(72.0, 26.0))).clicked() {
+                    start_github = true;
+                }
+                if m.ui.github_busy {
+                    ui.spinner();
+                }
+            });
+            if let Some(st) = &m.ui.github_status {
+                ui.add_space(4.0);
+                let col = if st.starts_with("Error") { pal.warning } else { pal.success };
+                ui.label(RichText::new(st).small().color(col));
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Built-in Procedural Plugins").strong().size(13.5));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Install Camera Shakify (Procedural 6-DOF)").min_size(Vec2::new(0.0, 28.0))).clicked() {
+                    install_shakify = true;
+                }
+            });
+            ui.label(
+                RichText::new("Clean-room real-time multi-octave procedural handheld/cinema camera shake with live preview & RuANIMATOR CameraTrack baking.")
+                    .small()
+                    .color(pal.text_dim),
+            );
+        });
+
+    if !open {
+        m.ui.import_dialog_open = false;
+    }
+    if browse_file {
+        m.ui.import_dialog_open = false;
+        m.ui.request_import_file = true;
+    }
+    if start_github {
+        let url = m.ui.github_url.trim().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        m.ui.github_busy = true;
+        m.ui.github_status = Some("Downloading from GitHub…".into());
+        m.ui.github_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = fetch_plugin_from_github(&url);
+            let _ = tx.send(res);
+            repaint.request_repaint();
+        });
+    }
+    if install_shakify {
+        match m.store.ensure_plugins_dir() {
+            Ok(dir) => {
+                let dst = dir.join("CameraShakify.lua");
+                match m.save_local(&dst, BUILTIN_CAMERA_SHAKIFY) {
+                    Ok(p) => {
+                        m.ui.github_status = Some(format!("Installed & loaded '{}'!", p.name));
+                    }
+                    Err(e) => m.ui.github_status = Some(format!("Error: {e}")),
+                }
+            }
+            Err(e) => m.ui.github_status = Some(format!("Error: {e}")),
+        }
     }
 }

@@ -529,14 +529,16 @@ impl Editor {
     fn plugin_activation_sync(&mut self) {
         let changed = self.plugins.take_activation_change();
         let active = self.plugins.active_plugin();
+        let exclusive = self.plugins.active_plugin_exclusive_mouse();
         if changed {
             match active {
-                Some(_) => {
+                Some(_) if exclusive => {
                     if self.tool != Tool::None {
                         self.plugin_bar.saved_tool = Some(self.tool);
                     }
                     self.tool = Tool::None;
                 }
+                Some(_) => {}
                 None => {
                     if let Some(t) = self.plugin_bar.saved_tool.take() {
                         let native_ok = !self

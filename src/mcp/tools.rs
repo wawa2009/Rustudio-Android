@@ -168,14 +168,17 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
 ];
 
+pub fn all_tools() -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS.iter().chain(super::tools_extra::EXTRA_TOOLS.iter())
+}
+
 pub fn find(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name)
+    all_tools().find(|t| t.name == name)
 }
 
 /// The `tools/list` entries.
 pub fn list() -> Vec<J> {
-    TOOLS
-        .iter()
+    all_tools()
         .map(|t| {
             let props: J = serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
@@ -203,11 +206,13 @@ mod tests {
     #[test]
     fn every_schema_parses_and_names_are_unique() {
         let list = list();
-        assert_eq!(list.len(), TOOLS.len());
-        let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+        let total = all_tools().count();
+        assert_eq!(list.len(), total);
+        assert!(total >= 500, "expected 500+ MCP tools, got {total}");
+        let mut names: Vec<&str> = all_tools().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), TOOLS.len());
+        assert_eq!(names.len(), total);
         for t in &list {
             let props = t["inputSchema"]["properties"].as_object().unwrap();
             for r in t["inputSchema"]["required"].as_array().into_iter().flatten() {
@@ -215,7 +220,7 @@ mod tests {
             }
         }
         // Read tools never write; live tools are the live group's.
-        assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
+        assert!(all_tools().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
     }
 }

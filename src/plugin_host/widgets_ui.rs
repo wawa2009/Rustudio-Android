@@ -482,6 +482,7 @@ pub struct PluginUi {
     core_text_focus_visible: bool,
     /// Set centrally in `plugin_ui_note_open` when Android's soft keyboard
     /// releases a TextBox, consumed by `plugin_widget_ui` to surrender egui focus.
+    last_mouse_moved: bool,
     #[cfg(target_os = "android")]
     surrender_widget_focus: bool,
 }
@@ -493,6 +494,12 @@ impl PluginUi {
     /// shortcuts, camera keys, and Android soft keyboard follow this). Hidden
     /// shortcut-capture TextBoxes (e.g. 1x1 transparent focus sinks) return false
     /// while still receiving hardware keyboard events inside their Gui.
+    pub fn sync_camera_fov(&mut self, fov: f32) {
+        if let Some(sent) = self.cam_sent.as_mut() {
+            sent.2 = fov;
+        }
+    }
+
     pub fn has_text_focus(&self) -> bool {
         self.text_focus.is_some() || (self.core.focus.is_some() && self.core_text_focus_visible)
     }
@@ -510,6 +517,19 @@ impl PluginUi {
     /// True when `pos` lands on an interactive or opaque CoreGui plugin UI element.
     pub(crate) fn core_pointer_over_interactive_or_opaque(&self, pos: egui::Pos2) -> bool {
         self.core.has_interactive_or_opaque_core_at(pos)
+    }
+
+    /// Screen-space rects of interactive/draggable CoreGui controls (title bars,
+    /// sliders, buttons, drag handles) so Android touch drags emit Primary instead
+    /// of orbiting the 3D camera.
+    pub(crate) fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.direct_drag_rects(clip_rect)
+    }
+
+    /// Screen-space rects of visible CoreGui ScrollingFrames so Android touch
+    /// swipes scroll plugin lists instead of orbiting the 3D camera.
+    pub(crate) fn core_scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.scrolling_frame_rects(clip_rect)
     }
 
     /// Clears local TextBox focus across CoreGui and all plugin widget slots
@@ -1334,7 +1354,7 @@ impl Editor {
     /// then its input, the pointer for PluginMouse, and whether the
     /// editor's tools must leave this press alone (a CoreGui button, a
     /// handle, or an active plugin with the exclusive mouse took it).
-    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool) -> bool {
+    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool, allow_input: bool) -> bool {
         if !self.plugins_on() || self.game.play.is_some() {
             self.plugin_ui.reset_viewport_pointer_state();
             return false;
@@ -1438,19 +1458,27 @@ impl Editor {
                     },
                 );
             }
-            let gt = plugin_ui.core.input(ctx, resp, rect);
-            plugin_ui.core.keyboard(ctx, doc);
-            plugin_ui.core_text_focus_visible =
-                plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
-            let events = std::mem::take(&mut plugin_ui.core.events);
-            if !events.is_empty() {
-                plugin_ui.queue.push(In::Gui(events));
+            if allow_input {
+                let gt = plugin_ui.core.input(ctx, resp, rect);
+                plugin_ui.core.keyboard(ctx, doc);
+                plugin_ui.core_text_focus_visible =
+                    plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
+                let events = std::mem::take(&mut plugin_ui.core.events);
+                if !events.is_empty() {
+                    plugin_ui.queue.push(In::Gui(events));
+                    ctx.request_repaint();
+                }
+                gt
+            } else {
+                false
             }
-            gt
         } else {
             plugin_ui.core_text_focus_visible = false;
             false
         };
+        if !allow_input {
+            return false;
+        }
         // Only interactive CoreGui objects (Active, GuiButton, TextBox, ScrollingFrame,
         // UIDragDetector) sink pointer input; transparent/non-Active CoreGui containers
         // (e.g. Eclipse Animator's full-screen layout Frame) pass clicks and drags straight
@@ -1461,13 +1489,16 @@ impl Editor {
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
+        let exclusive = self.plugins.active_plugin_exclusive_mouse();
+        let sync_adorn_hit = pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p));
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
-            (s.adorn_hot, s.adorn_handles)
+            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_adorn_hit)
         };
         let mut took = gui_took
             || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
-            || (adorn_hot && pointer.is_some());
+            || (adorn_hot && pointer.is_some())
+            || (exclusive && pointer.is_some());
         let mut defer_b1_up = false;
         if active && pointer.is_some() && !over_gui {
             let q = &mut self.plugin_ui.queue;
@@ -1487,8 +1518,10 @@ impl Editor {
             let handle = adorn_handles;
             if moved || pos_changed {
                 q.push(In::Mouse("Move", None));
-            } else {
+                self.plugin_ui.last_mouse_moved = true;
+            } else if self.plugin_ui.last_mouse_moved {
                 q.push(In::Mouse("Idle", None));
+                self.plugin_ui.last_mouse_moved = false;
             }
             let mut saw_b1_down = false;
             for (b, down) in presses {
@@ -1524,8 +1557,10 @@ impl Editor {
                     self.plugin_ui.queue.push(In::Mouse(ev, None));
                     ctx.request_repaint();
                 }
-                // exclusive mouse: the editor's selection tool leaves it
-                took = true;
+                if exclusive {
+                    // exclusive mouse: the editor's selection tool leaves it
+                    took = true;
+                }
             }
             let primary_down = ctx.input(|i| i.pointer.primary_down());
             self.plugin_ui
@@ -1547,7 +1582,7 @@ impl Editor {
                     self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
                 }
             }
-            if ctx.input(|i| i.pointer.primary_down()) {
+            if exclusive && ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
             }
         }
@@ -2451,13 +2486,41 @@ impl Editor {
                 sp.distance(pos) <= (screen_r + ADORN_TOUCH_PX * 0.5).max(ADORN_TOUCH_PX)
             })
         };
-        for container_name in ["Workspace", "CoreGui"] {
-            let Some(container) = doc.find_child(root, container_name) else {
-                continue;
-            };
-            let mut stack = vec![container];
-            while let Some(r) = stack.pop() {
-                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        let cached_refs = self.plugin_ui.core.adorn_refs();
+        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() {
+            doc.dom
+                .descendants()
+                .filter(|i| {
+                    matches!(
+                        i.class.as_str(),
+                        "BoxHandleAdornment"
+                            | "SphereHandleAdornment"
+                            | "CylinderHandleAdornment"
+                            | "ConeHandleAdornment"
+                            | "LineHandleAdornment"
+                            | "ImageHandleAdornment"
+                            | "PyramidHandleAdornment"
+                            | "Handles"
+                            | "ArcHandles"
+                            | "WireframeHandleAdornment"
+                    )
+                })
+                .map(|i| i.referent())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let adorn_iter: Box<dyn Iterator<Item = Ref> + '_> = if !cached_refs.is_empty() {
+            Box::new(cached_refs.iter().copied())
+        } else {
+            if fallback_refs.is_empty() {
+                return false;
+            }
+            Box::new(fallback_refs.iter().copied())
+        };
+        let _ = root;
+        for r in adorn_iter {
+            let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();
                 if matches!(
                     cls,
@@ -2470,6 +2533,7 @@ impl Editor {
                         | "PyramidHandleAdornment"
                         | "Handles"
                         | "ArcHandles"
+                        | "WireframeHandleAdornment"
                 ) {
                     let visible = match doc.prop(r, "Visible") {
                         Some(Variant::Bool(b)) => b,
@@ -2564,16 +2628,23 @@ impl Editor {
                                         "CylinderHandleAdornment" => {
                                             let h = num_prop("Height", 1.0) * 0.5;
                                             let r_ad = num_prop("Radius", 1.0);
-                                            seg_hit(
-                                                base.apply(glam::Vec3::new(0.0, 0.0, -h)),
-                                                base.apply(glam::Vec3::new(0.0, 0.0, h)),
-                                            ) || seg_hit(
-                                                base.apply(glam::Vec3::new(-r_ad, 0.0, 0.0)),
-                                                base.apply(glam::Vec3::new(r_ad, 0.0, 0.0)),
-                                            ) || seg_hit(
-                                                base.apply(glam::Vec3::new(0.0, -r_ad, 0.0)),
-                                                base.apply(glam::Vec3::new(0.0, r_ad, 0.0)),
-                                            )
+                                            let inner_r = num_prop("InnerRadius", 0.0).clamp(0.0, r_ad);
+                                            let ring_r = if inner_r > 1e-4 { (r_ad + inner_r) * 0.5 } else { r_ad };
+                                            const RING_SEGS: usize = 16;
+                                            let ring_hit = (0..RING_SEGS).any(|i| {
+                                                let t0 = i as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                let t1 = (i + 1) as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                seg_hit(
+                                                    base.apply(glam::Vec3::new(t0.cos() * ring_r, t0.sin() * ring_r, 0.0)),
+                                                    base.apply(glam::Vec3::new(t1.cos() * ring_r, t1.sin() * ring_r, 0.0)),
+                                                )
+                                            });
+                                            ring_hit
+                                                || (inner_r <= 1e-4
+                                                    && seg_hit(
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, -h)),
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, h)),
+                                                    ))
                                         }
                                         "LineHandleAdornment" => {
                                             let l = num_prop("Length", 5.0);
@@ -2609,8 +2680,6 @@ impl Editor {
                         }
                     }
                 }
-                stack.extend_from_slice(inst.children());
-            }
         }
         false
     }

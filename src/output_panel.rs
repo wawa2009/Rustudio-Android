@@ -341,6 +341,10 @@ pub struct OutputSelection {
 pub struct OutputState {
     pub messages: MessageFilter,
     pub contexts: ContextFilter,
+    pub show_output: bool,
+    pub show_info: bool,
+    pub show_warn: bool,
+    pub show_error: bool,
     pub filter: String,
     pub show_timestamp: bool,
     pub show_context: bool,
@@ -354,7 +358,7 @@ pub struct OutputState {
 
 #[derive(Default)]
 struct OutputRows {
-    filter: Option<(MessageFilter, ContextFilter, String, bool)>,
+    filter: Option<(MessageFilter, ContextFilter, u8, String, bool)>,
     indexed: usize,
     shown: Vec<usize>,
     counts: Vec<usize>,
@@ -403,6 +407,10 @@ impl Default for OutputState {
         OutputState {
             messages: MessageFilter::All,
             contexts: ContextFilter::All,
+            show_output: true,
+            show_info: true,
+            show_warn: true,
+            show_error: true,
             filter: String::new(),
             show_timestamp: false,
             show_context: false,
@@ -417,7 +425,13 @@ impl Default for OutputState {
 }
 
 fn wanted(st: &OutputState, filter: &str, s: &Shown, l: &LogLine) -> bool {
-    let kind_ok = match st.messages {
+    let box_ok = match s.kind {
+        Kind::Print => st.show_output,
+        Kind::Info => st.show_info,
+        Kind::Warn => st.show_warn,
+        Kind::Error => st.show_error,
+    };
+    let kind_ok = box_ok && match st.messages {
         MessageFilter::All => true,
         MessageFilter::Output => s.kind == Kind::Print,
         MessageFilter::Info => s.kind == Kind::Info,
@@ -644,6 +658,10 @@ impl Editor {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 show_combos(ui, st);
+                                ui.checkbox(&mut st.show_output, RichText::new("Output").small().color(pal.output_print));
+                                ui.checkbox(&mut st.show_info, RichText::new("Info").small().color(pal.output_info));
+                                ui.checkbox(&mut st.show_warn, RichText::new("Warn").small().color(pal.output_warn));
+                                ui.checkbox(&mut st.show_error, RichText::new("Error").small().color(pal.output_error));
                             });
                         });
                     ui.add_space(2.0);
@@ -654,6 +672,10 @@ impl Editor {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         show_combos(ui, st);
+                        ui.checkbox(&mut st.show_output, RichText::new("Output").small().color(pal.output_print));
+                        ui.checkbox(&mut st.show_info, RichText::new("Info").small().color(pal.output_info));
+                        ui.checkbox(&mut st.show_warn, RichText::new("Warn").small().color(pal.output_warn));
+                        ui.checkbox(&mut st.show_error, RichText::new("Error").small().color(pal.output_error));
                         show_filter_and_actions(ui, st);
                     });
                 }
@@ -719,15 +741,16 @@ impl Editor {
 pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usize {
     let row_height = line_h();
     let mut index = std::mem::take(&mut st.rows);
-    let same_filter = index.filter.as_ref().is_some_and(|(messages, contexts, text, collapse)| {
-        *messages == st.messages
+    let mask = u8::from(st.show_output) | (u8::from(st.show_info) << 1) | (u8::from(st.show_warn) << 2) | (u8::from(st.show_error) << 3);
+    let same_filter = index.filter.as_ref().is_some_and(|(messages, contexts, m, text, collapse)| {
+        *messages == st.messages && *m == mask
             && *contexts == st.contexts
             && *text == st.filter
             && *collapse == st.collapse_duplicates
     });
     if !same_filter || index.indexed > log.len() || index.row_height != row_height {
         index.clear();
-        index.filter = Some((st.messages, st.contexts, st.filter.clone(), st.collapse_duplicates));
+        index.filter = Some((st.messages, st.contexts, mask, st.filter.clone(), st.collapse_duplicates));
     }
     index.row_height = row_height;
     index.tops.pop();

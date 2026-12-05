@@ -1176,8 +1176,17 @@ impl<Tab> DockArea<'_, Tab> {
         fade: Option<&Style>,
     ) -> (Response, Option<Response>, Option<Response>, Option<Response>) {
         let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
+        // rustudio: smooth zero-lag active/inactive tab transition (0.14s lerp; 0 idle repaints).
+        // Inactive sibling tabs fade & compact with no action buttons; when selected or when the
+        // active tab closes, the newly active tab smoothly pops up to full height, opacity, and width.
+        let is_selected = active || is_being_dragged;
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(id.with("rustudio_tab_active_anim"), is_selected, 0.14);
+        let show_actions = is_selected;
+
         let galley = label.into_galley(ui, None, f32::INFINITY, TextStyle::Button);
-        let x_spacing = 8.0;
+        let x_spacing = 5.0 + 3.0 * active_t;
         let text_width = galley.size().x + 2.0 * x_spacing;
         let base_btn = if cfg!(target_os = "android") {
             24.0_f32.min(style.tab_bar.height)
@@ -1189,21 +1198,29 @@ impl<Tab> DockArea<'_, Tab> {
         } else {
             base_btn * 0.85
         };
-        let close_button_size = if show_close_button { base_btn } else { 0.0 };
+        let close_button_size = if show_close_button { base_btn * active_t } else { 0.0 };
 
         // rustudio: minimize & pop-out buttons sit just left of the close button.
-        let min_button_size = if show_minimize_button { side_btn } else { 0.0 };
-        let pop_button_size = if pop_out.is_some() { side_btn } else { 0.0 };
+        let min_button_size = if show_minimize_button { side_btn * active_t } else { 0.0 };
+        let pop_button_size = if pop_out.is_some() { side_btn * active_t } else { 0.0 };
 
-        // Compute total width of the tab bar.
-        let minimum_width = tab_style
-            .minimum_width
-            .unwrap_or(0.0)
+        // Compute total width of the tab bar (inactive tabs shrink cleanly to compact label width).
+        let base_min_w = tab_style.minimum_width.unwrap_or(0.0) * (0.65 + 0.35 * active_t);
+        let minimum_width = base_min_w
             .at_least(text_width + close_button_size + pop_button_size + min_button_size);
-        let tab_width = preferred_width.unwrap_or(0.0).at_least(minimum_width);
+        let tab_width = if is_selected {
+            preferred_width.unwrap_or(0.0).at_least(minimum_width)
+        } else {
+            minimum_width
+        };
 
-        let (_, tab_rect) = ui.allocate_space(vec2(tab_width, ui.available_height()));
-        let mut response = ui.interact(tab_rect, id, Sense::click_and_drag());
+        let (_, full_tab_rect) = ui.allocate_space(vec2(tab_width, ui.available_height()));
+        let top_inset = (1.0 - active_t) * 3.0;
+        let tab_rect = Rect::from_min_max(
+            pos2(full_tab_rect.min.x, full_tab_rect.min.y + top_inset),
+            full_tab_rect.max,
+        );
+        let mut response = ui.interact(full_tab_rect, id, Sense::click_and_drag());
         if ui.ctx().dragged_id().is_none() && self.draggable_tabs {
             response = response.on_hover_cursor(CursorIcon::Grab);
         }
@@ -1228,18 +1245,27 @@ impl<Tab> DockArea<'_, Tab> {
             &tab_style.inactive
         };
 
+        let alpha_factor = if response.hovered() {
+            0.80 + 0.20 * active_t
+        } else {
+            0.46 + 0.54 * active_t
+        };
+        let bg_fill = tab_style.bg_fill.linear_multiply(alpha_factor);
+        let outline_color = tab_style.outline_color.linear_multiply(alpha_factor);
+        let text_color = tab_style.text_color.linear_multiply(alpha_factor);
+
         // Draw the full tab first and then the stroke on top to avoid the stroke
         // mixing with the background color.
         ui.painter()
-            .rect_filled(tab_rect, tab_style.corner_radius, tab_style.bg_fill);
+            .rect_filled(tab_rect, tab_style.corner_radius, bg_fill);
         let stroke_rect = rect_stroke_box(tab_rect, 1.0);
         ui.painter().rect_stroke(
             stroke_rect,
             tab_style.corner_radius,
-            Stroke::new(1.0_f32, tab_style.outline_color),
+            Stroke::new(1.0_f32, outline_color),
             StrokeKind::Inside,
         );
-        if !is_being_dragged {
+        if !is_being_dragged && active_t > 0.05 {
             // Make the tab name area connect with the tab ui area.
             ui.painter().hline(
                 RangeInclusive::new(
@@ -1247,22 +1273,22 @@ impl<Tab> DockArea<'_, Tab> {
                     stroke_rect.max.x - f32::max(tab_style.corner_radius.se.into(), 1.5),
                 ),
                 stroke_rect.bottom(),
-                Stroke::new(2.0_f32, tab_style.bg_fill),
+                Stroke::new(2.0_f32, bg_fill),
             );
         }
 
         let mut text_rect = tab_rect;
-        text_rect.set_width(text_rect.width() - close_button_size - pop_button_size - min_button_size);
+        text_rect.set_width((text_rect.width() - close_button_size - pop_button_size - min_button_size).max(1.0));
         let text_pos = {
             let pos = Align2::CENTER_CENTER.pos_in_rect(&text_rect.shrink2(vec2(x_spacing, 0.0)));
             pos - galley.size() / 2.0
         };
 
         ui.painter()
-            .add(TextShape::new(text_pos, galley, tab_style.text_color));
+            .add(TextShape::new(text_pos, galley, text_color));
 
-        // rustudio: minimize button (horizontal bar) left of pop-out.
-        let min_response = show_minimize_button.then(|| {
+        // rustudio: minimize button (horizontal bar) left of pop-out (hidden on inactive tabs).
+        let min_response = (show_minimize_button && show_actions && min_button_size >= 6.0).then(|| {
             let mut min_rect = tab_rect;
             min_rect.set_left(text_rect.right());
             min_rect.set_right(text_rect.right() + min_button_size);
@@ -1290,7 +1316,7 @@ impl<Tab> DockArea<'_, Tab> {
         });
 
         // rustudio: the pop-out button (a box with an arrow leaving it).
-        let pop_response = pop_out.map(|(tip, back)| {
+        let pop_response = pop_out.filter(|_| show_actions && pop_button_size >= 6.0).map(|(tip, back)| {
             let mut pop_rect = tab_rect;
             pop_rect.set_left(text_rect.right() + min_button_size);
             pop_rect.set_right(text_rect.right() + min_button_size + pop_button_size);
@@ -1334,7 +1360,7 @@ impl<Tab> DockArea<'_, Tab> {
             pop_response
         });
 
-        let close_response = show_close_button.then(|| {
+        let close_response = (show_close_button && show_actions && close_button_size >= 6.0).then(|| {
             let mut close_button_rect = tab_rect;
             close_button_rect.set_left(text_rect.right() + min_button_size + pop_button_size);
             close_button_rect =

@@ -330,6 +330,12 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         ("Clouds", "Enabled") => Some(Variant::Bool(true)),
         ("Clouds", "Cover") => Some(Variant::Float32(0.5)),
         ("Clouds", "Density") => Some(Variant::Float32(0.7)),
+        ("Highlight", "Enabled") => Some(Variant::Bool(true)),
+        ("Highlight", "FillColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 0.0, 0.0))),
+        ("Highlight", "FillTransparency") => Some(Variant::Float32(0.5)),
+        ("Highlight", "OutlineColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
+        ("Highlight", "OutlineTransparency") => Some(Variant::Float32(0.0)),
+        ("Highlight", "DepthMode") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         ("Clouds", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
         ("PointLight", "Enabled") => Some(Variant::Bool(true)),
         ("PointLight", "Brightness") => Some(Variant::Float32(1.0)),
@@ -758,7 +764,10 @@ pub fn is_a(class: &str, base: &str) -> bool {
         Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
         // Classes newer than the reflection database (UIBlur,
         // ParticleEmitter2D…): the API dump's hierarchy.
-        None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+        None => {
+            crate::api::get().is_some_and(|a| a.is_a(class, base))
+                || (matches!(base, "Instance" | "Object") && crate::mech::DATAMODEL_SERVICES.contains(&class))
+        }
     };
     CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
     v
@@ -768,6 +777,60 @@ pub fn is_service(class: &str) -> bool {
     db().classes
         .get(class)
         .is_some_and(|c| c.tags.contains(&ClassTag::Service))
+}
+
+/// Returns `true` for non-service classes tagged `NotReplicated` (direct or
+/// inherited, e.g. `Camera` / `ViewportCamera`), while preserving Team Create
+/// server services (`ServerScriptService`, `ServerStorage`, `Chat`, etc.).
+pub fn is_non_replicated_non_service(class: &str) -> bool {
+    if is_service(class) {
+        return false;
+    }
+    if class == "Camera" || class == "ViewportCamera" {
+        return true;
+    }
+    let classes = &db().classes;
+    let mut cur: Option<&str> = Some(class);
+    let mut guard = 0usize;
+    while let Some(c) = cur {
+        guard += 1;
+        if guard > 32 || matches!(c, "Object" | "Instance" | "<<<ROOT>>>") {
+            break;
+        }
+        if let Some(info) = classes.get(c) {
+            if info.tags.contains(&ClassTag::Service) {
+                return false;
+            }
+            if info.tags.contains(&ClassTag::NotReplicated) {
+                return true;
+            }
+            cur = info.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    if let Some(api) = crate::api::get() {
+        let mut cur_api: Option<&str> = Some(class);
+        let mut guard_api = 0usize;
+        while let Some(c) = cur_api {
+            guard_api += 1;
+            if guard_api > 32 || matches!(c, "Object" | "Instance" | "<<<ROOT>>>") {
+                break;
+            }
+            if let Some(info) = api.classes.get(c) {
+                if info.service {
+                    return false;
+                }
+                if info.not_replicated {
+                    return true;
+                }
+                cur_api = info.superclass.as_deref();
+            } else {
+                break;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_creatable(class: &str) -> bool {
@@ -1362,9 +1425,11 @@ impl Document {
                     if let Some(salvaged) = salvage_binary_chunks(bin_slice) {
                         if let Ok(dom) = rbx_binary::from_reader(Cursor::new(&salvaged.bytes)) {
                             log::warn!(
-                                "Binary decode salvage succeeded (skipped {} unknown chunk(s), {} unsupported PROP chunk(s){})",
+                                "Binary decode salvage succeeded (skipped {} unknown chunk(s), {} unsupported PROP chunk(s), {} duplicate referent(s) remapped, {} PRNT fix(es){})",
                                 salvaged.skipped_unknown,
                                 salvaged.skipped_props,
+                                salvaged.remapped_referents,
+                                salvaged.sanitized_prnt,
                                 if salvaged.synthesized_end { ", synthesized END chunk" } else { "" }
                             );
                             return Ok(dom);
@@ -1526,9 +1591,15 @@ impl Document {
     /// Copies the saveable tree so background serialization sees the revision
     /// that was submitted, while the editor keeps working on the original.
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
+        let (mut dom, roots) = self.save_snapshot_raw();
+        sanitize_dom_for_serialization(&mut dom, &roots);
+        (dom, roots)
+    }
+
+    /// Clones the saveable tree without running serialization sanitization on the caller's thread.
+    pub fn save_snapshot_raw(&self) -> (WeakDom, Vec<Ref>) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
-        sanitize_dom_for_serialization(&mut dom, &roots);
         (dom, roots)
     }
 
@@ -1630,6 +1701,10 @@ impl Document {
     }
 
     #[inline]
+    pub fn instance_or_limbo(&self, r: Ref) -> Option<&rbx_dom_weak::Instance> {
+        self.dom.get_by_ref(r).or_else(|| self.limbo.get_by_ref(r))
+    }
+
     pub fn exists(&self, r: Ref) -> bool {
         self.dom.get_by_ref(r).is_some()
     }
@@ -1775,7 +1850,10 @@ impl Document {
     }
 
     pub fn can_edit_structure(&self, r: Ref) -> bool {
-        r != self.dom.root_ref() && self.class_of(r).is_some_and(|c| !is_service(&c))
+        r != self.dom.root_ref()
+            && self
+                .class_of(r)
+                .is_some_and(|c| c.as_str() != "Terrain" && !is_service(&c))
     }
 
     // ----------------------------------------------------------- undo / redo
@@ -1793,11 +1871,12 @@ impl Document {
     }
 
     fn apply(&mut self, c: &Change, forward: bool) {
-        self.apply_inner(c, forward);
-        self.mark_change(c);
+        if self.apply_inner(c, forward) {
+            self.mark_change(c);
+        }
     }
 
-    fn apply_inner(&mut self, c: &Change, forward: bool) {
+    fn apply_inner(&mut self, c: &Change, forward: bool) -> bool {
         match c {
             Change::Prop { r, name, old, new } => {
                 let v = if forward { new } else { old };
@@ -1810,11 +1889,17 @@ impl Document {
                             inst.properties.remove(name);
                         }
                     }
+                    true
+                } else {
+                    false
                 }
             }
             Change::Name { r, old, new } => {
                 if let Some(inst) = self.dom.get_by_ref_mut(*r) {
                     inst.name = if forward { new.clone() } else { old.clone() };
+                    true
+                } else {
+                    false
                 }
             }
             Change::Parent { r, old, new } | Change::Enter { r, old, new } => {
@@ -1828,22 +1913,32 @@ impl Document {
                 // (A script's instance can go back to no parent at all.)
                 if self.exists(*r) && (self.exists(to) || to.is_none()) && !(to.is_some() && self.is_ancestor(*r, to)) {
                     self.dom.transfer_within(*r, to);
+                    true
+                } else {
+                    false
                 }
             }
-            Change::Destroy { .. } => {}
+            Change::Destroy { .. } => false,
             Change::Create { r, parent } | Change::Remove { r, parent } => {
                 let into_dom = matches!(c, Change::Create { .. }) == forward;
                 if into_dom {
                     if self.limbo.get_by_ref(*r).is_some() && self.exists(*parent) {
                         self.limbo.transfer(*r, &mut self.dom, *parent);
+                        true
                     } else if self.exists(*r) && self.exists(*parent) && !self.is_ancestor(*r, *parent) {
                         // (Lent back to the document, parentless, because a
                         // plugin still holds it: plugin_host/edit_sync.rs.)
                         self.dom.transfer_within(*r, *parent);
+                        true
+                    } else {
+                        false
                     }
                 } else if self.exists(*r) {
                     let lr = self.limbo.root_ref();
                     self.dom.transfer(*r, &mut self.limbo, lr);
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -2289,7 +2384,11 @@ impl Document {
         let mut targets = Vec::new();
         for &root in roots {
             for r in self.subtree(root) {
-                if matches!(self.dom.get_by_ref(r).and_then(|i| i.properties.get(&Ustr::from("ScriptGuid"))), Some(Variant::String(g)) if !g.is_empty()) {
+                let is_script = self.dom.get_by_ref(r).is_some_and(|i| {
+                    matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                        || matches!(i.properties.get(&Ustr::from("ScriptGuid")), Some(Variant::String(g)) if !g.is_empty())
+                });
+                if is_script {
                     targets.push(r);
                 }
             }
@@ -2571,6 +2670,8 @@ impl Document {
     pub fn duplicate(&mut self, refs: &[Ref]) -> Vec<Ref> {
         let mut out = Vec::new();
         let mut changes = Vec::new();
+        let mut editable = Vec::new();
+        let mut parents = Vec::new();
         for r in self.top_level(refs) {
             if !self.can_edit_structure(r) {
                 continue;
@@ -2580,16 +2681,22 @@ impl Document {
                 .get_by_ref(r)
                 .map(|i| i.parent())
                 .unwrap_or_else(Ref::none);
-            let Ok(bytes) = self.encode(&[r], false) else {
-                continue;
-            };
-            let Ok(mut tmp) = Self::decode(&bytes) else {
-                continue;
-            };
-            for nr in tmp.root().children().to_vec() {
-                tmp.transfer(nr, &mut self.dom, parent);
-                changes.push(Change::Create { r: nr, parent });
-                out.push(nr);
+            editable.push(r);
+            parents.push(parent);
+        }
+        if !editable.is_empty() {
+            if let Ok(bytes) = self.encode(&editable, false) {
+                if let Ok(mut tmp) = Self::decode(&bytes) {
+                    let children = tmp.root().children().to_vec();
+                    for (idx, nr) in children.into_iter().enumerate() {
+                        let parent = parents.get(idx).copied().unwrap_or_else(Ref::none);
+                        if self.exists(parent) {
+                            tmp.transfer(nr, &mut self.dom, parent);
+                            changes.push(Change::Create { r: nr, parent });
+                            out.push(nr);
+                        }
+                    }
+                }
             }
         }
         self.renew_script_guids(&out);
@@ -6444,6 +6551,8 @@ struct BinarySalvage {
     bytes: Vec<u8>,
     skipped_unknown: usize,
     skipped_props: usize,
+    remapped_referents: usize,
+    sanitized_prnt: usize,
     synthesized_end: bool,
 }
 
@@ -6461,16 +6570,20 @@ fn prop_type_from_decompressed(data: &[u8]) -> Option<u8> {
     data.get(type_idx).copied()
 }
 
-fn inspect_prop_chunk_type(comp_len: u32, uncomp_len: u32, payload: &[u8]) -> Option<u8> {
+fn decompress_binary_chunk<'a>(
+    comp_len: u32,
+    uncomp_len: u32,
+    payload: &'a [u8],
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     let uncomp = uncomp_len as usize;
-    if uncomp < 9 || uncomp > MAX_SALVAGE_CHUNK_UNCOMP {
+    if uncomp > MAX_SALVAGE_CHUNK_UNCOMP {
         return None;
     }
     if comp_len == 0 {
         if payload.len() != uncomp {
             return None;
         }
-        return prop_type_from_decompressed(payload);
+        return Some(std::borrow::Cow::Borrowed(payload));
     }
     let decompressed = if payload.len() >= 4 && &payload[..4] == ZSTD_MAGIC {
         use std::io::Read;
@@ -6491,25 +6604,167 @@ fn inspect_prop_chunk_type(comp_len: u32, uncomp_len: u32, payload: &[u8]) -> Op
     if decompressed.len() != uncomp {
         return None;
     }
-    prop_type_from_decompressed(&decompressed)
+    Some(std::borrow::Cow::Owned(decompressed))
+}
+
+fn inspect_prop_chunk_type(comp_len: u32, uncomp_len: u32, payload: &[u8]) -> Option<u8> {
+    if (uncomp_len as usize) < 9 {
+        return None;
+    }
+    let data = decompress_binary_chunk(comp_len, uncomp_len, payload)?;
+    prop_type_from_decompressed(&data)
+}
+
+fn decode_referent_array(bytes: &[u8], count: usize) -> Option<Vec<i32>> {
+    let need = count.checked_mul(4)?;
+    if bytes.len() < need {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut last: i32 = 0;
+    for i in 0..count {
+        let raw = i32::from_be_bytes([
+            bytes[i],
+            bytes[i + count],
+            bytes[i + 2 * count],
+            bytes[i + 3 * count],
+        ]);
+        let delta = ((raw as u32) >> 1) as i32 ^ -(raw & 1);
+        last = last.wrapping_add(delta);
+        out.push(last);
+    }
+    Some(out)
+}
+
+fn encode_referent_array(refs: &[i32]) -> Vec<u8> {
+    let count = refs.len();
+    let mut out = vec![0u8; count * 4];
+    let mut last: i32 = 0;
+    for (i, &val) in refs.iter().enumerate() {
+        let delta = val.wrapping_sub(last);
+        last = val;
+        let zz = (delta << 1) ^ (delta >> 31);
+        let b = zz.to_be_bytes();
+        out[i] = b[0];
+        out[i + count] = b[1];
+        out[i + 2 * count] = b[2];
+        out[i + 3 * count] = b[3];
+    }
+    out
+}
+
+fn push_uncompressed_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+struct ParsedInstChunk {
+    type_id: u32,
+    type_name: Vec<u8>,
+    object_format: u8,
+    referents: Vec<i32>,
+    trailing: Vec<u8>,
+}
+
+fn parse_inst_chunk(data: &[u8]) -> Option<ParsedInstChunk> {
+    if data.len() < 13 {
+        return None;
+    }
+    let type_id = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let name_len = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    let name_end = 8usize.checked_add(name_len)?;
+    if name_end.checked_add(5)? > data.len() {
+        return None;
+    }
+    let type_name = data[8..name_end].to_vec();
+    let object_format = data[name_end];
+    let num_instances =
+        u32::from_le_bytes(data[name_end + 1..name_end + 5].try_into().ok()?) as usize;
+    let refs_start = name_end + 5;
+    let refs_len = num_instances.checked_mul(4)?;
+    let refs_end = refs_start.checked_add(refs_len)?;
+    if refs_end > data.len() {
+        return None;
+    }
+    let referents = decode_referent_array(&data[refs_start..refs_end], num_instances)?;
+    let trailing = data[refs_end..].to_vec();
+    Some(ParsedInstChunk {
+        type_id,
+        type_name,
+        object_format,
+        referents,
+        trailing,
+    })
+}
+
+fn encode_inst_chunk(inst: &ParsedInstChunk) -> Vec<u8> {
+    let encoded_refs = encode_referent_array(&inst.referents);
+    let mut buf = Vec::with_capacity(
+        13 + inst.type_name.len() + encoded_refs.len() + inst.trailing.len(),
+    );
+    buf.extend_from_slice(&inst.type_id.to_le_bytes());
+    buf.extend_from_slice(&(inst.type_name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&inst.type_name);
+    buf.push(inst.object_format);
+    buf.extend_from_slice(&(inst.referents.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&encoded_refs);
+    buf.extend_from_slice(&inst.trailing);
+    buf
+}
+
+fn parse_prnt_chunk(data: &[u8]) -> Option<(Vec<i32>, Vec<i32>)> {
+    if data.len() < 5 || data[0] != 0 {
+        return None;
+    }
+    let count = u32::from_le_bytes(data[1..5].try_into().ok()?) as usize;
+    let arr_len = count.checked_mul(4)?;
+    let parents_start = 5usize.checked_add(arr_len)?;
+    let parents_end = parents_start.checked_add(arr_len)?;
+    if parents_end > data.len() {
+        return None;
+    }
+    let subjects = decode_referent_array(&data[5..parents_start], count)?;
+    let parents = decode_referent_array(&data[parents_start..parents_end], count)?;
+    Some((subjects, parents))
+}
+
+fn encode_prnt_chunk(subjects: &[i32], parents: &[i32]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(5 + subjects.len() * 8);
+    buf.push(0u8);
+    buf.extend_from_slice(&(subjects.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&encode_referent_array(subjects));
+    buf.extend_from_slice(&encode_referent_array(parents));
+    buf
 }
 
 /// Clean-room Roblox binary chunk salvage pass: strips unknown/non-DOM chunks
 /// (e.g. `SIGN`, `HASH`), drops individual `PROP` chunks that fail to decompress
-/// or use property type IDs unsupported by `rbx_binary 3.0.1`, and ensures a
-/// valid `END\0` terminator is present.
+/// or use property type IDs unsupported by `rbx_binary 3.0.1`, deduplicates
+/// repeated `INST` referents (first-wins) with `PRNT` subject/parent
+/// sanitization, and ensures a valid `END\0` terminator is present.
 fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
     if bin_slice.len() < 32 || !bin_slice.starts_with(ROBLOX_BIN_MAGIC) {
         return None;
     }
-    let mut out = Vec::with_capacity(bin_slice.len().saturating_add(25));
-    out.extend_from_slice(&bin_slice[..32]);
 
+    enum SalvageChunk<'a> {
+        Raw(&'a [u8]),
+        Inst { raw: &'a [u8], parsed: Option<ParsedInstChunk> },
+        Prnt { raw: &'a [u8], parsed: Option<(Vec<i32>, Vec<i32>)> },
+    }
+
+    let mut chunks: Vec<SalvageChunk<'_>> = Vec::new();
     let mut pos: usize = 32;
     let mut skipped_unknown: usize = 0;
     let mut skipped_props: usize = 0;
     let mut saw_end = false;
+    let mut max_ref: i32 = 0;
+    let mut last_prnt_idx: Option<usize> = None;
 
+    // Pass 1: parse chunk envelope, filter unknown/unsupported PROP chunks, track max referent.
     while pos < bin_slice.len() {
         let Some(payload_start) = pos.checked_add(16) else {
             break;
@@ -6537,11 +6792,29 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
         pos = chunk_end;
 
         match tag {
-            b"META" | b"SSTR" | b"INST" | b"PRNT" => {
-                out.extend_from_slice(chunk_raw);
+            b"META" | b"SSTR" => {
+                chunks.push(SalvageChunk::Raw(chunk_raw));
+            }
+            b"INST" => {
+                let parsed = decompress_binary_chunk(comp_len, uncomp_len, payload)
+                    .and_then(|d| parse_inst_chunk(&d));
+                if let Some(ref inst) = parsed {
+                    for &r in &inst.referents {
+                        if r > max_ref {
+                            max_ref = r;
+                        }
+                    }
+                }
+                chunks.push(SalvageChunk::Inst { raw: chunk_raw, parsed });
+            }
+            b"PRNT" => {
+                let parsed = decompress_binary_chunk(comp_len, uncomp_len, payload)
+                    .and_then(|d| parse_prnt_chunk(&d));
+                last_prnt_idx = Some(chunks.len());
+                chunks.push(SalvageChunk::Prnt { raw: chunk_raw, parsed });
             }
             b"END\0" => {
-                out.extend_from_slice(chunk_raw);
+                chunks.push(SalvageChunk::Raw(chunk_raw));
                 saw_end = true;
                 break;
             }
@@ -6549,7 +6822,7 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
                 if inspect_prop_chunk_type(comp_len, uncomp_len, payload)
                     .is_some_and(is_supported_binary_prop_type)
                 {
-                    out.extend_from_slice(chunk_raw);
+                    chunks.push(SalvageChunk::Raw(chunk_raw));
                 } else {
                     skipped_props += 1;
                 }
@@ -6560,17 +6833,114 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
         }
     }
 
+    // Pass 2: deduplicate INST referents (first-wins) and sanitize PRNT subjects/parents.
+    let mut out = Vec::with_capacity(bin_slice.len().saturating_add(64));
+    out.extend_from_slice(&bin_slice[..32]);
+
+    let mut next_fresh_ref: i32 = max_ref.saturating_add(1).max(1);
+    let mut seen_refs: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut dup_remaps: std::collections::HashMap<i32, std::collections::VecDeque<i32>> =
+        std::collections::HashMap::new();
+    let mut seen_prnt_subjects: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut remapped_referents: usize = 0;
+    let mut sanitized_prnt: usize = 0;
+
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        match chunk {
+            SalvageChunk::Raw(raw) => out.extend_from_slice(raw),
+            SalvageChunk::Inst { raw, parsed } => {
+                if let Some(mut inst) = parsed {
+                    let mut changed = false;
+                    for r in &mut inst.referents {
+                        let orig = *r;
+                        if orig < 0 || !seen_refs.insert(orig) {
+                            let fresh = next_fresh_ref;
+                            next_fresh_ref = next_fresh_ref.checked_add(1)?;
+                            seen_refs.insert(fresh);
+                            dup_remaps.entry(orig).or_default().push_back(fresh);
+                            *r = fresh;
+                            remapped_referents += 1;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let payload = encode_inst_chunk(&inst);
+                        push_uncompressed_chunk(&mut out, b"INST", &payload);
+                    } else {
+                        out.extend_from_slice(raw);
+                    }
+                } else {
+                    out.extend_from_slice(raw);
+                }
+            }
+            SalvageChunk::Prnt { raw, parsed } => {
+                if let Some((subjects, parents)) = parsed {
+                    let mut new_subjects = Vec::with_capacity(subjects.len());
+                    let mut new_parents = Vec::with_capacity(parents.len());
+                    let mut changed = false;
+                    for (&subj, &par) in subjects.iter().zip(parents.iter()) {
+                        let actual_subj = if seen_refs.contains(&subj) && seen_prnt_subjects.insert(subj) {
+                            subj
+                        } else if let Some(fresh) = dup_remaps.get_mut(&subj).and_then(|q| q.pop_front()) {
+                            seen_prnt_subjects.insert(fresh);
+                            changed = true;
+                            sanitized_prnt += 1;
+                            fresh
+                        } else {
+                            changed = true;
+                            sanitized_prnt += 1;
+                            continue;
+                        };
+                        let actual_par = if par == -1 || (seen_refs.contains(&par) && par != actual_subj) {
+                            par
+                        } else {
+                            changed = true;
+                            sanitized_prnt += 1;
+                            -1
+                        };
+                        new_subjects.push(actual_subj);
+                        new_parents.push(actual_par);
+                    }
+                    // On the last PRNT chunk, attach any remaining unconsumed fresh referents at root.
+                    if Some(idx) == last_prnt_idx {
+                        let mut orphans: Vec<i32> = dup_remaps
+                            .values_mut()
+                            .flat_map(|q| q.drain(..))
+                            .filter(|r| seen_prnt_subjects.insert(*r))
+                            .collect();
+                        orphans.sort_unstable();
+                        for fresh in orphans {
+                            new_subjects.push(fresh);
+                            new_parents.push(-1);
+                            changed = true;
+                            sanitized_prnt += 1;
+                        }
+                    }
+                    if changed {
+                        let payload = encode_prnt_chunk(&new_subjects, &new_parents);
+                        push_uncompressed_chunk(&mut out, b"PRNT", &payload);
+                    } else {
+                        out.extend_from_slice(raw);
+                    }
+                } else {
+                    out.extend_from_slice(raw);
+                }
+            }
+        }
+    }
+
     let mut synthesized_end = false;
     if !saw_end {
-        out.extend_from_slice(b"END\0");
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&9u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(b"</roblox>");
+        push_uncompressed_chunk(&mut out, b"END\0", b"</roblox>");
         synthesized_end = true;
     }
 
-    if skipped_unknown == 0 && skipped_props == 0 && !synthesized_end && out.len() == bin_slice.len()
+    if skipped_unknown == 0
+        && skipped_props == 0
+        && remapped_referents == 0
+        && sanitized_prnt == 0
+        && !synthesized_end
+        && out.len() == bin_slice.len()
     {
         return None;
     }
@@ -6579,6 +6949,8 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
         bytes: out,
         skipped_unknown,
         skipped_props,
+        remapped_referents,
+        sanitized_prnt,
         synthesized_end,
     })
 }
@@ -6601,4 +6973,58 @@ pub fn new_script_guid() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
     format!("{{{}-{}-{}-{}-{}}}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+#[cfg(test)]
+mod binary_salvage_tests {
+    use super::*;
+
+    #[test]
+    fn binary_salvage_deduplicates_repeated_referents() {
+        // Build a minimal valid binary file with 2 Part instances, then corrupt
+        // the INST chunk so both instances share Referent 19.
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("Part").with_name("FirstPart"));
+        dom.insert(root, InstanceBuilder::new("Part").with_name("SecondPart"));
+        let mut valid = Vec::new();
+        rbx_binary::to_writer(&mut valid, &dom, dom.root().children()).unwrap();
+
+        // Rewrite INST chunk referents to [19, 19] and PRNT subjects to [19, 19].
+        let mut broken = valid[..32].to_vec();
+        let mut pos = 32;
+        while pos + 16 <= valid.len() {
+            let tag = &valid[pos..pos + 4];
+            let comp_len = u32::from_le_bytes(valid[pos + 4..pos + 8].try_into().unwrap());
+            let uncomp_len = u32::from_le_bytes(valid[pos + 8..pos + 12].try_into().unwrap());
+            let raw_len = if comp_len > 0 { comp_len as usize } else { uncomp_len as usize };
+            let payload = &valid[pos + 16..pos + 16 + raw_len];
+            let chunk_raw = &valid[pos..pos + 16 + raw_len];
+            pos += 16 + raw_len;
+            if tag == b"INST" {
+                let data = decompress_binary_chunk(comp_len, uncomp_len, payload).unwrap();
+                let mut inst = parse_inst_chunk(&data).unwrap();
+                inst.referents = vec![19, 19];
+                push_uncompressed_chunk(&mut broken, b"INST", &encode_inst_chunk(&inst));
+            } else if tag == b"PRNT" {
+                let data = decompress_binary_chunk(comp_len, uncomp_len, payload).unwrap();
+                let (_, parents) = parse_prnt_chunk(&data).unwrap();
+                push_uncompressed_chunk(&mut broken, b"PRNT", &encode_prnt_chunk(&[19, 19], &parents));
+            } else {
+                broken.extend_from_slice(chunk_raw);
+            }
+        }
+
+        let raw_err = rbx_binary::from_reader(Cursor::new(&broken)).unwrap_err().to_string();
+        assert!(raw_err.contains("Referent 19 has already appeared"), "unexpected raw err: {raw_err}");
+
+        let repaired = Document::decode(&broken).expect("Document::decode should salvage duplicate referents");
+        let names: Vec<&str> = repaired
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| repaired.get_by_ref(r).map(|i| i.name.as_str()))
+            .collect();
+        assert_eq!(names, vec!["FirstPart", "SecondPart"]);
+    }
 }

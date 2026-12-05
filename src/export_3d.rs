@@ -1497,10 +1497,57 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let parsed_skins: Vec<ParsedGltfSkin> = skins
+    let mut parsed_skins: Vec<ParsedGltfSkin> = skins
         .iter()
         .map(|s| parse_gltf_skin_bones(&json, &buffers, s, &nodes, &node_parents, &world_xforms))
         .collect();
+
+    // Aggregate skinned vertices across ALL meshes sharing each skin so sub-meshes with
+    // fewer than 4 weighted joints (e.g. separate eye, face, or hair meshes) inherit the
+    // exact same permuted IBM scale fix as the main body mesh.
+    if !parsed_skins.is_empty() && !nodes.is_empty() {
+        let mut skin_pos: Vec<Vec<Vec3>> = vec![Vec::new(); parsed_skins.len()];
+        let mut skin_jts: Vec<Vec<[u16; 4]>> = vec![Vec::new(); parsed_skins.len()];
+        let mut skin_wts: Vec<Vec<[f32; 4]>> = vec![Vec::new(); parsed_skins.len()];
+        for &ni in &active_order {
+            let Some(node) = nodes.get(ni) else { continue };
+            let Some(mesh_idx) = node.get("mesh").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue };
+            let Some(skin_idx) = node.get("skin").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue };
+            if skin_idx >= parsed_skins.len() || parsed_skins[skin_idx].ibms.len() < 4 { continue; }
+            let Some(mesh) = meshes.get(mesh_idx) else { continue };
+            let Some(prims) = mesh.get("primitives").and_then(|v| v.as_array()) else { continue };
+            for prim in prims {
+                let Some(attrs) = prim.get("attributes").and_then(|v| v.as_object()) else { continue };
+                let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue };
+                let Some(j_acc) = attrs.get("JOINTS_0").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue };
+                let Some(w_acc) = attrs.get("WEIGHTS_0").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue };
+                if let (Ok(rp), Ok(rj), Ok(rw)) = (
+                    read_vec3_accessor(&json, &buffers, pos_acc),
+                    read_joints_accessor(&json, &buffers, j_acc),
+                    read_weights_accessor(&json, &buffers, w_acc),
+                ) {
+                    if rp.len() == rj.len() && rp.len() == rw.len() {
+                        skin_pos[skin_idx].extend_from_slice(&rp);
+                        skin_jts[skin_idx].extend_from_slice(&rj);
+                        skin_wts[skin_idx].extend_from_slice(&rw);
+                    }
+                }
+            }
+        }
+        for (si, skin_ref) in parsed_skins.iter_mut().enumerate() {
+            if !skin_pos[si].is_empty() {
+                skin_ref.ibm_scale_fix = detect_permuted_ibm_scale_fix(
+                    &skin_pos[si],
+                    &skin_jts[si],
+                    &skin_wts[si],
+                    skin_ref,
+                    &nodes,
+                    &node_parents,
+                    &world_xforms,
+                );
+            }
+        }
+    }
 
     let mut out = Vec::new();
     if nodes.is_empty() {
@@ -1719,6 +1766,10 @@ struct ParsedGltfSkin {
     ibms: Vec<Mat4>,
     joint_to_bone: HashMap<usize, usize>,
     orig_joint_count: usize,
+    /// Shared per-skin IBM non-uniform scale permutation fix aggregated across all
+    /// meshes referencing this skin so 1-joint sub-meshes (eyes, hair, face) stay
+    /// aligned with the full-body mesh.
+    ibm_scale_fix: Option<Mat4>,
 }
 
 impl ParsedGltfSkin {
@@ -1729,6 +1780,7 @@ impl ParsedGltfSkin {
             ibms: Vec::new(),
             joint_to_bone: HashMap::new(),
             orig_joint_count: 0,
+            ibm_scale_fix: None,
         }
     }
 }
@@ -1948,6 +2000,7 @@ fn parse_gltf_skin_bones(
         ibms: ibm_list,
         joint_to_bone,
         orig_joint_count,
+        ibm_scale_fix: None,
     }
 }
 
@@ -2623,16 +2676,20 @@ fn extract_gltf_mesh(
             let skin_ref = parsed_skin.unwrap();
             let joints_slice = raw_joints.as_ref().unwrap();
             let weights_slice = raw_weights.as_ref().unwrap();
-            let fixed_rest_mats: Option<Vec<Mat4>> = detect_permuted_ibm_scale_fix(
-                &raw_pos,
-                joints_slice,
-                weights_slice,
-                skin_ref,
-                nodes,
-                node_parents,
-                world_xforms,
-            )
-            .map(|fix_m| skin_ref.rest_skin_mats.iter().map(|&rm| rm * fix_m).collect());
+            let fixed_rest_mats: Option<Vec<Mat4>> = skin_ref
+                .ibm_scale_fix
+                .or_else(|| {
+                    detect_permuted_ibm_scale_fix(
+                        &raw_pos,
+                        joints_slice,
+                        weights_slice,
+                        skin_ref,
+                        nodes,
+                        node_parents,
+                        world_xforms,
+                    )
+                })
+                .map(|fix_m| skin_ref.rest_skin_mats.iter().map(|&rm| rm * fix_m).collect());
             let rest_mats: &[Mat4] = fixed_rest_mats
                 .as_deref()
                 .unwrap_or(skin_ref.rest_skin_mats.as_slice());
@@ -6675,6 +6732,7 @@ mod gltf_import_tests {
             ibms,
             joint_to_bone,
             orig_joint_count: 5,
+            ibm_scale_fix: None,
         };
 
         // Case 1: Scene node 0 carries the source non-uniform scale + -90 deg X rotation at P0.
@@ -6722,6 +6780,48 @@ mod gltf_import_tests {
             "fallback must keep unchanged X axis at scale 1.0, got {}",
             fix_fallback.x_axis.x
         );
+    }
+
+    #[test]
+    fn crying_slendrina_glb_all_meshes_and_animation_align() {
+        let p = Path::new("/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/crying_slendrina_mom_bed.glb");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).expect("read glb");
+        let meshes = parse_gltf(p, &bytes).expect("parse_gltf crying_slendrina_mom_bed.glb");
+        assert_eq!(meshes.len(), 6, "expected 6 skinned meshes");
+        // Verify all 6 meshes (including 1-joint eyes/face/hair) lie within the body bounding box + small margin
+        let mut body_min = Vec3::splat(f32::MAX);
+        let mut body_max = Vec3::splat(f32::MIN);
+        for m in &meshes[..2] {
+            for &pt in &m.positions {
+                body_min = body_min.min(pt);
+                body_max = body_max.max(pt);
+            }
+        }
+        let diag = (body_max - body_min).length();
+        for m in &meshes {
+            let mut m_min = Vec3::splat(f32::MAX);
+            let mut m_max = Vec3::splat(f32::MIN);
+            for &pt in &m.positions {
+                assert!(pt.is_finite(), "non-finite vertex in {}", m.name);
+                m_min = m_min.min(pt);
+                m_max = m_max.max(pt);
+            }
+            let center = (m_min + m_max) * 0.5;
+            let body_center = (body_min + body_max) * 0.5;
+            assert!(
+                (center - body_center).length() < diag * 1.2,
+                "mesh {} drifted away from body: center={center:?}, body_center={body_center:?}, diag={diag}",
+                m.name
+            );
+        }
+        let clips = crate::import_studio::parse_gltf_animations(&bytes, p.parent(), None)
+            .expect("parse_gltf_animations crying_slendrina_mom_bed.glb");
+        assert!(!clips.is_empty(), "expected at least 1 animation clip");
+        assert!(!clips[0].frames.is_empty(), "expected keyframes in clip {}", clips[0].name);
+        assert!(!clips[0].bones.is_empty(), "expected bones in clip {}", clips[0].name);
     }
 
     fn make_tiny_png(rgba: [u8; 4]) -> Vec<u8> {
@@ -7340,4 +7440,5 @@ end_header
         assert_eq!(ply_meshes.len(), 1);
         assert_eq!(ply_meshes[0].positions.len(), 3);
     }
+
 }

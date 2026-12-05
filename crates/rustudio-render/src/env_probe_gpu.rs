@@ -17,11 +17,8 @@ pub struct ProbeGpu {
     /// The slot the shader reads as PrefilteredEnvIndoorTexture.
     pub cur: usize,
     src: wgpu::Texture,
-    src_face_views: [[wgpu::TextureView; 6]; LEVELS as usize],
-    slot_face_views: [[[wgpu::TextureView; 6]; LEVELS as usize]; 2],
-    src_bg: wgpu::BindGroup,
-    src_level_bgs: [wgpu::BindGroup; LEVELS as usize],
-    blit_bg: wgpu::BindGroup,
+    src_view: wgpu::TextureView,
+    src_level_views: Vec<wgpu::TextureView>,
     /// The face is drawn here: multisampled and resolved to
     /// face_resolve_view, or that view itself at one sample (OpenGL).
     face_msaa: wgpu::TextureView,
@@ -83,16 +80,7 @@ impl ProbeGpu {
         let slot_views = [cube_view(&slots[0], 0, None), cube_view(&slots[1], 0, None)];
         let src = cube_tex(device, "env probe source pyramid", cube_fmt);
         let src_view = cube_view(&src, 0, None);
-        let src_level_views: [wgpu::TextureView; LEVELS as usize] =
-            std::array::from_fn(|m| cube_view(&src, m as u32, Some(1)));
-        let src_face_views: [[wgpu::TextureView; 6]; LEVELS as usize] =
-            std::array::from_fn(|m| std::array::from_fn(|f| face_view(&src, m as u32, f as u32)));
-        let slot_face_views: [[[wgpu::TextureView; 6]; LEVELS as usize]; 2] =
-            std::array::from_fn(|s| {
-                std::array::from_fn(|m| {
-                    std::array::from_fn(|f| face_view(&slots[s], m as u32, f as u32))
-                })
-            });
+        let src_level_views = (0..LEVELS).map(|m| cube_view(&src, m, Some(1))).collect();
         let size = wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 };
         let face_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("env probe face depth"), size, mip_level_count: 1, sample_count: samples,
@@ -176,42 +164,12 @@ impl ProbeGpu {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        let make_bg = |env: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("env probe pass"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params, offset: 0, size: wgpu::BufferSize::new(16) }) },
-                    wgpu::BindGroupEntry { binding: 1, resource: coeff.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(env) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&face_resolve_view) },
-                ],
-            })
-        };
-        let dummy_cube_view = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("env probe dummy cube"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: cube_fmt,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::Cube),
-            ..Default::default()
-        });
-        let src_bg = make_bg(&src_view);
-        let src_level_bgs: [wgpu::BindGroup; LEVELS as usize] =
-            std::array::from_fn(|m| make_bg(&src_level_views[m]));
-        let blit_bg = make_bg(&dummy_cube_view);
         ProbeGpu {
             default_fill: pipe("fs_probe_default"),
             blit: pipe("fs_probe_blit"),
             down: pipe("fs_probe_down"),
             conv: pipe("fs_probe_conv"),
-            slots, slot_views, cur: 0, src, src_face_views, slot_face_views, src_bg, src_level_bgs, blit_bg,
+            slots, slot_views, cur: 0, src, src_view, src_level_views,
             face_msaa, samples, face_depth, face_resolve_view, globals_buf, params,
             params_cpu: Vec::new(), coeff, sampler, layout,
         }
@@ -221,19 +179,24 @@ impl ProbeGpu {
         1 - self.cur
     }
 
-    fn record_pass(
-        params_cpu: &mut Vec<[f32; 4]>,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
-        target: &wgpu::TextureView,
-        bg: &wgpu::BindGroup,
-        p: [f32; 4],
-    ) {
-        if params_cpu.len() as u64 >= PARAM_SLOTS {
+    fn pass(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::RenderPipeline,
+            target: &wgpu::TextureView, env: &wgpu::TextureView, p: [f32; 4]) {
+        if self.params_cpu.len() as u64 >= PARAM_SLOTS {
             return;
         }
-        let index = params_cpu.len() as u32;
-        params_cpu.push(p);
+        let index = self.params_cpu.len() as u32;
+        self.params_cpu.push(p);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("env probe pass"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: wgpu::BufferSize::new(16) }) },
+                wgpu::BindGroupEntry { binding: 1, resource: self.coeff.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(env) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.face_resolve_view) },
+            ],
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("env probe"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -243,7 +206,7 @@ impl ProbeGpu {
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bg, &[index * PARAM_STRIDE as u32]);
+        pass.set_bind_group(0, &bg, &[index * PARAM_STRIDE as u32]);
         pass.draw(0..3, 0..1);
     }
 
@@ -259,28 +222,12 @@ impl ProbeGpu {
     pub fn fill_default(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, indoor: &wgpu::TextureView, indoor_size: u32) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("env probe default") });
         let offset = (indoor_size.max(1) as f32 / SIZE as f32).log2().max(0.0);
-        let indoor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("env probe default"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: wgpu::BufferSize::new(16) }) },
-                wgpu::BindGroupEntry { binding: 1, resource: self.coeff.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(indoor) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.face_resolve_view) },
-            ],
-        });
         for s in 0..2 {
             for m in 0..LEVELS {
                 for f in 0..6 {
-                    Self::record_pass(
-                        &mut self.params_cpu,
-                        &mut encoder,
-                        &self.default_fill,
-                        &self.slot_face_views[s][m as usize][f as usize],
-                        &indoor_bg,
-                        [offset + m as f32, f as f32, 0.0, 0.0],
-                    );
+                    let target = face_view(&self.slots[s], m, f);
+                    let pipeline = self.default_fill.clone();
+                    self.pass(device, &mut encoder, &pipeline, &target, indoor, [offset + m as f32, f as f32, 0.0, 0.0]);
                 }
             }
         }
@@ -290,15 +237,11 @@ impl ProbeGpu {
 
     /// After a face is drawn into face_msaa (resolved to face_resolve):
     /// mirror it into the source pyramid's level 0.
-    pub fn store_face(&mut self, _device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, face: u32) {
-        Self::record_pass(
-            &mut self.params_cpu,
-            encoder,
-            &self.blit,
-            &self.src_face_views[0][face as usize],
-            &self.blit_bg,
-            [0.0, face as f32, 0.0, 0.0],
-        );
+    pub fn store_face(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, face: u32) {
+        let target = face_view(&self.src, 0, face);
+        let pipeline = self.blit.clone();
+        let env = self.src_level_views[1].clone();
+        self.pass(device, encoder, &pipeline, &target, &env, [0.0, face as f32, 0.0, 0.0]);
     }
 
     /// The colour attachment a face is drawn to (resolved when multisampled).
@@ -316,7 +259,7 @@ impl ProbeGpu {
     }
 
     /// Pyramid and convolution steps (Task::Face is drawn by the renderer).
-    pub fn encode(&mut self, _device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, task: Task) {
+    pub fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, task: Task) {
         match task {
             Task::Face(_) => {}
             Task::Pyramid => {
@@ -326,14 +269,10 @@ impl ProbeGpu {
                 for m in 1..LEVELS {
                     let size = (SIZE >> m).max(1) as f32;
                     for f in 0..6 {
-                        Self::record_pass(
-                            &mut self.params_cpu,
-                            encoder,
-                            &self.down,
-                            &self.src_face_views[m as usize][f as usize],
-                            &self.src_level_bgs[m as usize - 1],
-                            [0.0, f as f32, 1.0 / size, 0.0],
-                        );
+                        let target = face_view(&self.src, m, f);
+                        let env = self.src_level_views[m as usize - 1].clone();
+                        let pipeline = self.down.clone();
+                        self.pass(device, encoder, &pipeline, &target, &env, [0.0, f as f32, 1.0 / size, 0.0]);
                     }
                 }
                 // The capture itself is the slot's level 0.
@@ -347,14 +286,10 @@ impl ProbeGpu {
             Task::Convolve { mip, first, count } => {
                 let next = self.next();
                 for f in first..(first + count).min(6) {
-                    Self::record_pass(
-                        &mut self.params_cpu,
-                        encoder,
-                        &self.conv,
-                        &self.slot_face_views[next][mip as usize][f as usize],
-                        &self.src_bg,
-                        [(mip - 1) as f32, f as f32, 0.0, 0.0],
-                    );
+                    let target = face_view(&self.slots[next], mip, f);
+                    let env = self.src_view.clone();
+                    let pipeline = self.conv.clone();
+                    self.pass(device, encoder, &pipeline, &target, &env, [(mip - 1) as f32, f as f32, 0.0, 0.0]);
                 }
             }
         }

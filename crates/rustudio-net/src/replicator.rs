@@ -262,9 +262,10 @@ impl<'a> Cur<'a> {
         let (mut v, mut s) = (0u64, 0u32);
         loop {
             let b = self.u8()?;
-            if s < 64 {
-                v |= u64::from(b & 0x7f) << s;
+            if s >= 64 || (s == 63 && (b & 0x7f) > 1) {
+                return bad("varint overflow");
             }
+            v |= u64::from(b & 0x7f) << s;
             s += 7;
             if b & 0x80 == 0 {
                 return Ok(v);
@@ -1304,11 +1305,11 @@ pub fn split_unwrapped_frames(data: &[u8]) -> Vec<&[u8]> {
     if data.is_empty() {
         return Vec::new();
     }
-    if is_known_packet_id(data[0]) {
-        return vec![data];
-    }
     if let Some(frames) = split_length_prefixed_frames(data) {
         return frames;
+    }
+    if is_known_packet_id(data[0]) {
+        return vec![data];
     }
     vec![data]
 }
@@ -1768,9 +1769,7 @@ pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, 
     let mut c = Cur::new(body);
     let e = |e: DecodeError| format!("{e:?}");
     c.u8().map_err(e)?;
-    if c.u8().map_err(e)? != 0 {
-        return Err("terrain globals block".into());
-    }
+    let _filtering_enabled = c.u8().map_err(e)?;
     c.take(5).map_err(e)?;
     c.varint().map_err(e)?;
     c.take(4).map_err(e)?;

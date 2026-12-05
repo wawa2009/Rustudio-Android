@@ -117,8 +117,6 @@ pub struct Link {
     frames: u64,
     /// The character's box centre at the last scan for copies.
     statics_at: Option<Vec3>,
-    /// Last `ClientSim::static_rev` observed during `link_client_statics`.
-    statics_rev: u64,
 }
 
 impl Link {
@@ -140,7 +138,6 @@ impl Link {
         self.player_root = None;
         self.statics.clear();
         self.statics_at = None;
-        self.statics_rev = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -151,16 +148,8 @@ impl Link {
         self.hidden.is_empty() && self.nocollide.is_empty() && self.unstreamed.is_empty()
     }
 
-    pub(super) fn hides_part(&self, r: &Ref) -> bool {
+    fn hides_part(&self, r: &Ref) -> bool {
         self.hidden.contains_key(r) || self.nocollide.contains(r) || self.unstreamed.contains(r)
-    }
-
-    pub(super) fn has_unstreamed(&self) -> bool {
-        !self.unstreamed.is_empty()
-    }
-
-    pub(super) fn is_unstreamed(&self, r: &Ref) -> bool {
-        self.unstreamed.contains(r)
     }
 
     pub(super) fn body_of(&self, r: Ref) -> Option<rp::RigidBodyHandle> {
@@ -339,7 +328,7 @@ impl Physics {
             self.drop_proxy(k);
         }
         if let Some(cp) = cs.physics() {
-            self.link_client_statics(cp, cs.static_rev, c2s, region);
+            self.link_client_statics(cp, c2s, region);
         } else if !self.link.statics.is_empty() {
             self.drop_statics(|_| true);
         }
@@ -393,7 +382,7 @@ impl Physics {
     /// The client's own anchored parts near the player's character, as fixed
     /// copies only it meets (see the module notes). `region`: the character's box
     /// and speed (None: no character, every copy goes).
-    fn link_client_statics(&mut self, cp: &Physics, static_rev: u64, c2s: &rustudio_core::RefMap, region: Option<(rp::Aabb, f32)>) {
+    fn link_client_statics(&mut self, cp: &Physics, c2s: &rustudio_core::RefMap, region: Option<(rp::Aabb, f32)>) {
         self.link.frames += 1;
         let frame = self.link.frames;
         let Some((pbb, pspeed)) = region else {
@@ -410,11 +399,9 @@ impl Physics {
         // loading, 6 frames were ~0.3 s, a 40-stud fall.)
         let centre = gv(pbb.center().into());
         let jumped = self.link.statics_at.is_none_or(|c| (c - centre).length() > STATIC_MARGIN * 0.5);
-        let static_changed = self.link.statics_rev != static_rev;
-        if frame % STATIC_EVERY == 1 || self.link.statics.is_empty() || jumped || static_changed {
+        if frame % STATIC_EVERY == 1 || self.link.statics.is_empty() || jumped {
             let _s = rustudio_core::bench::scope("pl_static_scan");
             self.link.statics_at = Some(centre);
-            self.link.statics_rev = static_rev;
             let area = pbb.loosened(STATIC_MARGIN + pspeed * STATIC_LEAD_S);
             // (The client world's broad phase: a walk over every part was ~5 ms a
             // scan with a test place's graveyard island, 20k parts, on the client.)

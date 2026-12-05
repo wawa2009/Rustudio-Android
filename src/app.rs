@@ -88,7 +88,7 @@ impl Tab {
             Tab::Output => "Output",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
-            Tab::AnimEditor => "Animation Editor",
+            Tab::AnimEditor => "RuANIMATOR",
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
@@ -212,35 +212,7 @@ pub struct PlaceTabEntry {
     pub is_team_create: bool,
 }
 
-/// Rolling 1.0-second frame counter for true per-second FPS display.
-#[derive(Default)]
-struct FpsCounter {
-    frames: std::collections::VecDeque<Instant>,
-}
 
-impl FpsCounter {
-    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(&front) = self.frames.front() {
-            if now.saturating_duration_since(front) > Self::WINDOW {
-                self.frames.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record(&mut self, now: Instant) -> f32 {
-        self.frames.push_back(now);
-        self.prune(now);
-        self.frames.len() as f32
-    }
-
-    fn in_window_len(&self) -> usize {
-        self.frames.len()
-    }
-}
 
 pub struct Editor {
     pub game: Game,
@@ -365,7 +337,6 @@ pub struct Editor {
     pub harness: Harness,
     pub last_frame: Instant,
     pub fps: f32,
-    fps_counter: FpsCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Visible error modal for failed place/model/3D imports (title, message).
     pub import_error: Option<(String, String)>,
@@ -667,7 +638,6 @@ impl RustudioApp {
             harness,
             last_frame: Instant::now(),
             fps: 0.0,
-            fps_counter: FpsCounter::default(),
             confirm_discard: None,
             import_error: None,
             last_selection: Vec::new(),
@@ -1067,7 +1037,7 @@ impl Editor {
         let client = self.game.account.shared_client();
         crate::plugin_store::ui::show(ctx, &mut self.plugin_store, client);
         if std::mem::take(&mut self.plugin_store.ui.request_import_file) {
-            self.import_local_plugin();
+            self.open_local_plugin_file_picker();
         }
         // Plugin menus (ShowAsync), Customize Shortcuts, bound plugin keys.
         self.plugin_popups(ctx);
@@ -1099,6 +1069,9 @@ impl Editor {
 
     pub fn set_document(&mut self, doc: Document) {
         self.reset_cloud_save_dialogs();
+        self.ui.anim.clear_transient_caches();
+        let rs = self.game.render_state.clone();
+        self.game.trim_memory(rs.as_ref(), false);
         self.autosave.pending_recovery = None;
         // Another document closes the open project (open_project sets it again).
         self.project = None;
@@ -1112,6 +1085,7 @@ impl Editor {
         self.ui.minimized_tabs.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.minimize_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.restore_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
+        self.ui.expand_toggle_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.anim = Default::default();
         self.game.reset_place_resources();
         self.toolbox.thumbs.clear_mem();
@@ -1853,12 +1827,39 @@ impl Editor {
                                     self.game.doc.set_props("Place inserted model", changes, None);
                                 }
                             }
+                            let mut first_anim_clip: Option<Ref> = None;
+                            let mut anim_clip_count = 0usize;
+                            let mut clip_stack = refs.clone();
+                            while let Some(cr) = clip_stack.pop() {
+                                if let Some(ci) = self.game.doc.dom.get_by_ref(cr) {
+                                    if matches!(ci.class.as_str(), "KeyframeSequence" | "CurveAnimation") {
+                                        if first_anim_clip.is_none() {
+                                            first_anim_clip = Some(cr);
+                                        }
+                                        anim_clip_count += 1;
+                                    } else {
+                                        clip_stack.extend_from_slice(ci.children());
+                                    }
+                                }
+                            }
+                            if let Some(clip_r) = first_anim_clip {
+                                self.select_imported_clip(clip_r);
+                            }
                             self.explorer.expanded.insert(parent);
-                            self.info(format!(
-                                "Inserted {} object(s) from {}",
-                                refs.len(),
-                                path.display()
-                            ));
+                            if anim_clip_count > 0 {
+                                self.info(format!(
+                                    "Inserted {} object(s) ({} animation clip(s)) from {}",
+                                    refs.len(),
+                                    anim_clip_count,
+                                    path.display()
+                                ));
+                            } else {
+                                self.info(format!(
+                                    "Inserted {} object(s) from {}",
+                                    refs.len(),
+                                    path.display()
+                                ));
+                            }
                             self.select(refs);
                         }
                     }
@@ -2627,7 +2628,27 @@ impl Editor {
                         self.show_import_error(format!("{fmt_label} Import Failed"), format!("{fmt_label} file {} contains no finite triangle geometry", path.display()));
                         return;
                     }
-                    let offset = placement_offset(min_all, max_all);
+                    // Sketchfab FBX->GLB exports sometimes bake double 0.01 cm->m scale
+                    // (e.g. a full character at 0.04 studs). Auto-normalize microscopic imports
+                    // at default scale=1.0 so meshes, Bones, and animations stay 1:1 with zero
+                    // 0.001-clamp or manual Scale-tool distortion.
+                    let raw_extent = (max_all - min_all).max_element();
+                    let import_scale = if (import_scale - 1.0).abs() < 1e-4 && raw_extent > 1e-6 && raw_extent < 0.25 {
+                        (6.0 / raw_extent).clamp(1.0, 200.0)
+                    } else {
+                        import_scale
+                    };
+                    let offset = if !insert_at_camera {
+                        Vec3::ZERO
+                    } else {
+                        let extent = ((max_all - min_all) * import_scale).max(Vec3::splat(0.001));
+                        let radius = (extent.length() * 0.5).max(0.5);
+                        let dist = (radius * 3.0).clamp(6.0, 60.0);
+                        let target = cam_pos + cam_fwd * dist;
+                        let min_center_y = extent.y * 0.5 + 0.5;
+                        let target_center = Vec3::new(target.x, target.y.max(min_center_y), target.z);
+                        target_center - ((min_all + max_all) * 0.5 * import_scale)
+                    };
                     let container = if meshes.len() > 1 || any_skinned {
                         Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(&stem)))
                     } else {
@@ -3379,8 +3400,30 @@ impl Editor {
 
     pub fn delete(&mut self) {
         let sel = self.game.doc.selection.clone();
+        let mut cleared_terrain = false;
+        for &r in &sel {
+            if self.game.doc.class_of(r).as_deref() == Some("Terrain") {
+                let before = self.game.doc.prop(r, "SmoothGrid");
+                let empty = rbx_types::Variant::BinaryString(
+                    rbx_types::BinaryString::from(rustudio_core::terrain::Voxels::empty().encode()),
+                );
+                if let Some(inst) = self.game.doc.dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("SmoothGrid"), empty.clone());
+                }
+                self.game.doc.record_props(
+                    "Clear Terrain",
+                    vec![(r, rbx_dom_weak::ustr("SmoothGrid"), before, empty)],
+                );
+                self.game.terrain_brushed = None;
+                self.game.terrain_drawn = None;
+                self.game.scene.terrain_dirty = true;
+                cleared_terrain = true;
+            }
+        }
         let n = self.game.doc.remove(&sel);
-        if n == 0 && !sel.is_empty() {
+        if cleared_terrain {
+            self.info("Cleared Terrain voxels (Terrain itself is a locked Workspace singleton)");
+        } else if n == 0 && !sel.is_empty() {
             self.warn("Services and the root cannot be deleted");
         }
     }
@@ -3643,14 +3686,20 @@ impl Editor {
         let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
         let journal = doc.journal_end();
         let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
-        if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
+        let same_parts = info.scene == Some(scene)
+            && info.tree_rev == doc.tree_revision
+            && info.selection == doc.selection;
+        if !same_parts {
             *info = SelectionInfo {
                 scene: Some(scene),
+                tree_rev: doc.tree_revision,
                 selection: doc.selection.clone(),
                 parts: std::rc::Rc::new(self.walk_selected_parts()),
                 ..Default::default()
             };
+        } else if info.journal != journal && !self.only_camera_motion_since(info.journal) {
+            info.all_true.clear();
+            info.material = None;
         }
         info.journal = journal;
         info
@@ -3719,6 +3768,9 @@ impl Editor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for &r in &self.game.doc.selection {
+            if self.game.doc.dom.get_by_ref(r).is_none() {
+                continue;
+            }
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }
@@ -4093,7 +4145,7 @@ impl Editor {
                 "Snap off".into()
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps.max(0.0))).color(theme::current().text_dim));
+                ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
             });
         });
     }
@@ -4515,6 +4567,7 @@ impl Editor {
             || self.import_3d_settings.pending_path.is_some()
             || self.game.starting_play_mode().is_some()
             || self.mcp.panel_open
+            || self.ui.smart_bones.open
             || !self.mcp.confirm.is_empty()
             || self.file_sync.popover
             || self.file_sync.never_confirm.is_some()
@@ -4882,8 +4935,8 @@ impl TabViewer for Viewer<'_> {
         self.ed.ui.dock_moves.push(if self.window.is_some() { DockMove::DockBack(*tab) } else { DockMove::PopOut(*tab) });
     }
 
-    fn show_minimize_button(&self, tab: &Tab) -> bool {
-        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
+    fn show_minimize_button(&self, _tab: &Tab) -> bool {
+        false
     }
 
     fn on_minimize(&mut self, tab: &mut Tab) {
@@ -4892,10 +4945,25 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if self.window.is_none()
+            && !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
+            && response.double_clicked()
+        {
+            self.ed.ui.expand_toggle_requests.push(*tab);
+        }
+    }
+
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
         use crate::panels::DockMove;
         if matches!(*tab, Tab::Viewport | Tab::Subplace(_)) {
             return;
+        }
+        if self.window.is_none() {
+            if ui.button("Expand / Restore Size").clicked() {
+                self.ed.ui.expand_toggle_requests.push(*tab);
+                ui.close();
+            }
         }
         let alone = self.window.is_some()
             && self.ed.ui.popped.iter().find(|(k, _)| Some(k.as_str()) == self.window).is_some_and(|(_, t)| t.len() == 1);
@@ -5847,8 +5915,16 @@ impl RustudioApp {
         // phone, where no pointer hovers, a still editor's few frames a
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
-        // Periodic idle wakeups (e.g. 100 ms plugin idle poll) are not active frame pacing.
-        ed.fps = ed.fps_counter.record(now);
+        const IDLE_PAUSE_S: f32 = 0.25;
+        let continuous = ed.game.play.is_some() || ctx.requested_repaint_last_pass();
+        let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
+        if dt > 0.0 && !is_idle_gap && dt < 2.0 {
+            let prev_dt = if ed.fps > 0.5 { 1.0 / ed.fps } else { dt };
+            let avg_dt = prev_dt * 0.85 + dt * 0.15;
+            ed.fps = if avg_dt > 0.0 { 1.0 / avg_dt } else { 0.0 };
+        } else if is_idle_gap {
+            ed.fps = 0.0;
+        }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
         ed.flush_output_changes();
@@ -5872,7 +5948,7 @@ impl RustudioApp {
                     let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
-                    if ed.plugin_ui.has_queued_input() || (ed.game.doc.revision != rev_before && !ed.plugins.is_idle()) {
+                    if ed.plugin_ui.has_queued_input() || (ed.game.doc.revision != rev_before && ed.plugins.active_plugin().is_some()) {
                         ctx.request_repaint();
                     }
                 }
@@ -6598,22 +6674,21 @@ impl RustudioApp {
             }
             self.panels.restore(&mut self.dock, tab);
         }
+        let expand_reqs = std::mem::take(&mut self.ed.ui.expand_toggle_requests);
+        for tab in expand_reqs {
+            self.panels.toggle_expand(&mut self.dock, tab);
+        }
         let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
-        // Sync live DockWidgetPluginGui titles into any floating plugin windows.
-        if self.mobile_windows.windows().iter().any(|w| matches!(w.tab, Tab::Plugin(_))) {
-            let plugin_titles: Vec<(Tab, String)> = self
-                .mobile_windows
-                .windows()
-                .iter()
-                .filter_map(|w| match w.tab {
-                    Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
-                    _ => None,
-                })
-                .collect();
-            for (tab, title) in plugin_titles {
-                self.mobile_windows.set_title(&tab, title);
+        // Sync live DockWidgetPluginGui titles into any floating plugin windows (zero-alloc when unchanged).
+        for i in 0..self.mobile_windows.windows().len() {
+            if let Tab::Plugin(n) = self.mobile_windows.windows()[i].tab {
+                let title = self.ed.plugin_widget_title(n);
+                if self.mobile_windows.windows()[i].title != title {
+                    let tab = self.mobile_windows.windows()[i].tab;
+                    self.mobile_windows.set_title(&tab, title);
+                }
             }
         }
         let mobile_actions = {
@@ -6762,20 +6837,25 @@ impl RustudioApp {
                 (None, true) => {
                     if self.panels.restore_window(&self.dock, tab) {
                         // Restored the hidden panel in its original OS window.
+                    } else if matches!(tab, Tab::Plugin(_))
+                        && (cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows())
+                    {
+                        // On Android/mobile, open ALL plugin DockWidgets directly in the draggable/resizable
+                        // MobileWindowManager right inside Normal Editor Mode so plugins work immediately
+                        // without requiring the user to toggle Plugin Mode.
+                        let raw = crate::plugin_host::widgets_ui::float_size(&tab)
+                            .unwrap_or([dock_rect.width() * 0.72, dock_rect.height() * 0.48]);
+                        let size = egui::vec2(raw[0].max(220.0), raw[1].max(160.0))
+                            .min(dock_rect.size() - egui::vec2(12.0, 12.0));
+                        let at = dock_rect.center() - size / 2.0;
+                        let title = self.ed.resolved_tab_title(&tab);
+                        self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
                     } else if let Some(size) = crate::plugin_host::widgets_ui::float_size(&tab) {
-                        // A plugin's Float widget: use touch-friendly MobileWindowManager on Android
-                        // (or when mobile_floating_windows is enabled) so it is draggable/resizable,
-                        // otherwise open as a centered egui_dock floating window.
                         let size = egui::vec2(size[0].max(60.0), size[1].max(40.0)).min(dock_rect.size() - egui::vec2(8.0, 8.0));
                         let at = dock_rect.center() - size / 2.0;
-                        if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows() {
-                            let title = self.ed.resolved_tab_title(&tab);
-                            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
-                        } else {
-                            let surface = self.dock.add_window(vec![tab]);
-                            if let Some(w) = self.dock.get_window_state_mut(surface) {
-                                w.set_position(at).set_size(size);
-                            }
+                        let surface = self.dock.add_window(vec![tab]);
+                        if let Some(w) = self.dock.get_window_state_mut(surface) {
+                            w.set_position(at).set_size(size);
                         }
                     } else if tab == Tab::Profiler && std::env::var_os("RUSTUDIO_PROFILER_DOCKED").is_some() {
                         // (checks: docked under the 3D view so a window shot shows both)
@@ -6819,7 +6899,7 @@ impl RustudioApp {
             (Tab::Output, "Output"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
-            (Tab::AnimEditor, "Animation Editor"),
+            (Tab::AnimEditor, "RuANIMATOR"),
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
@@ -6875,6 +6955,9 @@ impl RustudioApp {
         if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
             ed.character_builder_window(&ctx);
         }
+        ed.smart_bones_window(&ctx);
+        let sb_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        ed.step_smart_bones_preview(&ctx, sb_dt);
         ed.cloud_windows(&ctx);
         ed.asset_picker_ui(&ctx);
         ed.autosave_recovery_modal(&ctx);
@@ -7047,8 +7130,8 @@ impl RustudioApp {
             || ed.asset_picker.busy()
         {
             ctx.request_repaint();
-        } else if ed.fps_counter.in_window_len() > 1 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else if ed.fps >= 0.5 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
         // Text copied this frame goes to the system clipboard too; a long
         // press on a text field has its Cut / Copy / Paste menu.
@@ -7246,7 +7329,10 @@ impl RustudioApp {
         let mut docked_plugins: Vec<Tab> = Vec::new();
         for (_, s) in self.dock.iter_surfaces_indexed() {
             for (_, t) in s.iter_all_tabs() {
-                if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                if matches!(t, Tab::Plugin(_))
+                    && !self.mobile_windows.contains_tab(t)
+                    && !docked_plugins.contains(t)
+                {
                     docked_plugins.push(*t);
                 }
             }
@@ -7254,36 +7340,34 @@ impl RustudioApp {
         for p in &self.panels.popped {
             for (_, s) in p.dock.iter_surfaces_indexed() {
                 for (_, t) in s.iter_all_tabs() {
-                    if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                    if matches!(t, Tab::Plugin(_))
+                        && !self.mobile_windows.contains_tab(t)
+                        && !docked_plugins.contains(t)
+                    {
                         docked_plugins.push(*t);
                     }
                 }
             }
         }
         for tab in docked_plugins {
-            if !self.mobile_windows.contains_tab(&tab) {
-                let title = self.ed.resolved_tab_title(&tab);
-                let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
-                    egui::vec2(s[0].max(60.0), s[1].max(40.0))
-                        .min(dock_rect.size() - egui::vec2(8.0, 8.0))
-                });
-                let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
-                self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
-            }
+            let title = self.ed.resolved_tab_title(&tab);
+            let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
+                egui::vec2(s[0].max(60.0), s[1].max(40.0))
+                    .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+            });
+            let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
         }
 
-        // Sync live plugin titles.
-        let live_plugin_titles: Vec<(Tab, String)> = self
-            .mobile_windows
-            .windows()
-            .iter()
-            .filter_map(|w| match w.tab {
-                Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
-                _ => None,
-            })
-            .collect();
-        for (tab, title) in live_plugin_titles {
-            self.mobile_windows.set_title(&tab, title);
+        // Sync live plugin titles (zero-alloc when unchanged).
+        for i in 0..self.mobile_windows.windows().len() {
+            if let Tab::Plugin(n) = self.mobile_windows.windows()[i].tab {
+                let title = self.ed.plugin_widget_title(n);
+                if self.mobile_windows.windows()[i].title != title {
+                    let tab = self.mobile_windows.windows()[i].tab;
+                    self.mobile_windows.set_title(&tab, title);
+                }
+            }
         }
 
         // When RuANIMATOR is enabled in Plugin Mode, host it as a bottom-positioned
@@ -7293,7 +7377,7 @@ impl RustudioApp {
                 let margin = 10.0;
                 let total_w = (dock_rect.width() - 2.0 * margin).max(240.0);
                 let total_h = dock_rect.height().max(240.0);
-                let default_h = (total_h * 0.28).clamp(150.0, 280.0);
+                let default_h = (total_h * 0.38).clamp(220.0, 360.0);
                 let default_size = egui::vec2(total_w, default_h);
                 let default_pos = egui::pos2(dock_rect.min.x + margin, dock_rect.max.y - margin - default_h);
                 self.mobile_windows.open_or_focus_with_size(
@@ -7406,6 +7490,7 @@ impl RustudioApp {
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
 
         let ed = &mut self.ed;
+        ed.anim_and_avatar_windows_ui(ctx);
         ed.plugins_ui(ctx);
         ed.user_screenshot_tick(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
@@ -7937,6 +8022,7 @@ pub fn view_pixels(r: egui::Rect, ppp: f32, size: [usize; 2]) -> (usize, usize, 
 #[derive(Default)]
 pub struct SelectionInfo {
     scene: Option<(u64, u64, usize)>,
+    tree_rev: u64,
     journal: u64,
     selection: Vec<Ref>,
     parts: std::rc::Rc<Vec<Ref>>,

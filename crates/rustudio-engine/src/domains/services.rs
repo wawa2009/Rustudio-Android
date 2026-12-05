@@ -1863,7 +1863,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             return Err(rt_err(format!("{key} is not a valid member of {class} \"{full}\"")));
         }
         // File-backed Studio sessions have no deployed server region.
-        "ServerRegion" if class == "DataModel" => s(lua, "")?,
+        "ServerRegion" if class == "DataModel" => s(lua, "Local")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
         "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
@@ -2945,7 +2945,7 @@ mod offline_data_model_tests {
         runtime.enter(World::new(Document::new_place(), RunMode::Run));
         runtime.bind_globals().unwrap();
         runtime.lua.load(r#"
-            assert(game.ServerRegion == "")
+            assert(game.ServerRegion == "Local")
             local ok, err = pcall(function() game.ServerRegion = "invalid" end)
             assert(not ok and err == "Unable to assign property ServerRegion. Property is read only")
         "#).exec().unwrap();

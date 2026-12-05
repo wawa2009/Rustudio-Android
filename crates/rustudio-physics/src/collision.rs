@@ -39,9 +39,8 @@ enum State {
     Ready(Hulls),
     Failed,
     /// The mesh's bytes weren't there yet (still downloading or being imported):
-    /// tracks (last_checked, mesh_generation) so we retry immediately when new
-    /// mesh assets arrive and never permanently expire while downloads are pending.
-    Missing(std::time::Instant, u64),
+    /// tracks (first_seen, last_checked) so we retry until loaded without spinning forever.
+    Missing(std::time::Instant, std::time::Instant),
 }
 
 struct Store {
@@ -522,7 +521,10 @@ pub fn is_missing(id: &str, fidelity: u32) -> bool {
     let s = store();
     let key = (id.to_string(), fidelity);
     let states = s.states.lock().unwrap_or_else(|e| e.into_inner());
-    matches!(states.get(&key), Some(State::Missing(..)))
+    match states.get(&key) {
+        Some(State::Missing(first, _)) => first.elapsed() < std::time::Duration::from_secs(30),
+        _ => false,
+    }
 }
 
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
@@ -531,32 +533,27 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
     let s = store();
     let key = (id.to_string(), fidelity);
     let now = std::time::Instant::now();
-    let mesh_gen = rustudio_core::assets::mesh_generation();
     {
         let mut states = s.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.get(&key) {
+        let prev_first = match states.get(&key) {
             Some(State::Ready(h)) => return Lookup::Ready(h.clone()),
             Some(State::Pending) => return Lookup::Pending,
             Some(State::Failed) => return Lookup::Unavailable,
-            Some(State::Missing(_, last_gen))
-                if !id.starts_with("rbxtemp://") && *last_gen == mesh_gen =>
-            {
-                return Lookup::Unavailable;
-            }
-            Some(State::Missing(last, _))
-                if id.starts_with("rbxtemp://")
+            Some(State::Missing(_, last))
+                if !id.starts_with("rbxtemp://")
                     && last.elapsed() < std::time::Duration::from_millis(500) =>
             {
                 return Lookup::Unavailable;
             }
-            Some(State::Missing(..)) | None => {}
-        }
+            Some(State::Missing(first, _)) => Some(*first),
+            None => None,
+        };
         // Hull is cheap: do it here; decompositions go to the workers.
         if fidelity == FIDELITY_HULL {
             let st = match compute(id, fidelity) {
                 Some(h) => State::Ready(Arc::new(h)),
                 None if rustudio_core::assets::mesh_triangles(id).is_none() => {
-                    State::Missing(now, mesh_gen)
+                    State::Missing(prev_first.unwrap_or(now), now)
                 }
                 None => State::Failed,
             };
@@ -567,7 +564,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
             };
         }
         if rustudio_core::assets::mesh_triangles(id).is_none() {
-            states.insert(key, State::Missing(now, mesh_gen));
+            states.insert(key, State::Missing(prev_first.unwrap_or(now), now));
             return Lookup::Unavailable;
         }
         states.insert(key.clone(), State::Pending);

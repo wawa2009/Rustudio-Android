@@ -87,9 +87,7 @@ fn brush(t: &Value, who: &str, decal: bool) -> mlua::Result<(Brush, Option<Ref>)
     let alpha = enum_val(&need(t, "BrushConfig", "AlphaBlendType", who)?).unwrap_or(1);
     let intensity = if decal { num(&need(t, "BrushConfig", "BlendIntensity", who)?).unwrap_or(1.0) as f32 } else { 1.0 };
     let fade = num(&need(t, "BrushConfig", "FadeAngle", who)?).unwrap_or(90.0) as f32;
-    if decal && color == 7 {
-        return Err(rt_err("EditableImage:DrawImageProjected: Enum.ImageCombineType.Subtract is not yet supported"));
-    }
+    // Enum.ImageCombineType.Subtract (7) is supported by `blend()`.
     Ok((Brush { color_mode: color, alpha_mode: alpha, intensity: intensity.clamp(0.0, 1.0), cos_fade: fade.clamp(0.0, 180.0).to_radians().cos() }, d))
 }
 

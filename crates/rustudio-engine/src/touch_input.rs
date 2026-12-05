@@ -125,6 +125,9 @@ pub struct Zones {
     /// Regions (such as floating window title bars and resize grips) where a
     /// touch drag immediately starts a Primary pointer drag instead of scrolling.
     pub direct_drag: Vec<Rect>,
+    /// CoreGui ScrollingFrame rects inside the edit viewport where a touch drag
+    /// should scroll the plugin list instead of orbiting the 3D camera.
+    pub core_scroll: Vec<Rect>,
     /// Where a finger starts the movement stick / presses jump.
     pub stick: Option<Rect>,
     pub jump: Option<Rect>,
@@ -146,7 +149,7 @@ pub struct Zones {
 
 impl Default for Zones {
     fn default() -> Self {
-        Self { viewport: Rect::NOTHING, playing: false, game: false, ui: Vec::new(), direct_drag: Vec::new(), stick: None, jump: None, handle_hover: false, joystick: None, joystick_touch: None, plugin_exclusive_mouse: false, virtual_mouse_pad: None, virtual_mouse_pill: None, frame: 0 }
+        Self { viewport: Rect::NOTHING, playing: false, game: false, ui: Vec::new(), direct_drag: Vec::new(), core_scroll: Vec::new(), stick: None, jump: None, handle_hover: false, joystick: None, joystick_touch: None, plugin_exclusive_mouse: false, virtual_mouse_pad: None, virtual_mouse_pill: None, frame: 0 }
     }
 }
 
@@ -693,6 +696,7 @@ impl Touch {
                 if self.jump == Some(id) {
                     return true;
                 }
+                let fresh_zones = self.zones_fresh(frame_no);
                 let Some(p) = self.pointer.as_mut() else {
                     return owner == Some(TouchOwner::Ui);
                 };
@@ -714,10 +718,21 @@ impl Touch {
                             UI_TAP_SLOP
                         };
                         if (pos - p.start).length() > slop {
-                            if p.in_view && (self.zones.handle_hover || self.zones.plugin_exclusive_mouse) {
+                            let in_direct = fresh_zones && self.zones.direct_drag.iter().any(|r| r.contains(p.start));
+                            let in_core_scroll = fresh_zones && !in_direct && self.zones.core_scroll.iter().any(|r| r.contains(p.start));
+                            if p.in_view && in_core_scroll {
+                                // Finger landed inside a CoreGui plugin ScrollingFrame (e.g.
+                                // Moon Animator track list): scroll the list instead of
+                                // orbiting the 3D camera.
+                                out.push(Event::PointerMoved(p.start));
+                                out.push(wheel(Vec2::ZERO, TouchPhase::Start));
+                                out.push(wheel(pos - p.start, TouchPhase::Move));
+                                p.mode = Mode::Scroll;
+                            } else if p.in_view && (self.zones.handle_hover || self.zones.plugin_exclusive_mouse || in_direct) {
                                 // Finger landed on a 3D transform gizmo, Roblox plugin
-                                // ArcHandles / Handles ring, or an active exclusive-mouse
-                                // plugin: drag with Primary instead of orbiting the camera!
+                                // ArcHandles / Handles ring, CoreGui plugin drag handle/slider,
+                                // or an active exclusive-mouse plugin: drag with Primary
+                                // instead of orbiting the camera!
                                 // Emit only p.start on the press frame (no trailing
                                 // PointerMoved(pos)) so step_adorns() and PluginMouse
                                 // hit-test the exact touchdown point.
@@ -1992,5 +2007,94 @@ mod tests {
             out_next.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == next_pos)),
             "expected subsequent drag move: {out_next:?}"
         );
+    }
+    #[test]
+    fn core_gui_scrolling_frame_scrolls_instead_of_camera_look() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.set_enabled(true, &mut egui::RawInput::default());
+        let view = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0));
+        let scroll_list = Rect::from_min_max(Pos2::new(40.0, 60.0), Pos2::new(260.0, 340.0));
+        t.zones = Zones {
+            viewport: view,
+            core_scroll: vec![scroll_list],
+            frame: 1,
+            ..Default::default()
+        };
+        let mut raw = egui::RawInput {
+            events: vec![Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: TouchId(91),
+                phase: TouchPhase::Start,
+                pos: Pos2::new(120.0, 150.0),
+                force: None,
+            }],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw, 1);
+        t.zones.frame = 2;
+        let mut raw2 = egui::RawInput {
+            events: vec![Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: TouchId(91),
+                phase: TouchPhase::Move,
+                pos: Pos2::new(120.0, 200.0),
+                force: None,
+            }],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw2, 2);
+        assert_eq!(t.mode(), Some(Mode::Scroll), "dragging a CoreGui ScrollingFrame must scroll, not orbit camera");
+        assert!(
+            raw2.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })),
+            "expected MouseWheel scroll event for CoreGui ScrollingFrame"
+        );
+    }
+
+    #[test]
+    fn core_gui_direct_drag_emits_primary_instead_of_camera_look() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.set_enabled(true, &mut egui::RawInput::default());
+        let view = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0));
+        let title_bar = Rect::from_min_max(Pos2::new(40.0, 40.0), Pos2::new(360.0, 72.0));
+        t.zones = Zones {
+            viewport: view,
+            direct_drag: vec![title_bar],
+            frame: 1,
+            ..Default::default()
+        };
+        let mut raw = egui::RawInput {
+            events: vec![Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: TouchId(92),
+                phase: TouchPhase::Start,
+                pos: Pos2::new(150.0, 56.0),
+                force: None,
+            }],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw, 1);
+        assert_eq!(t.mode(), Some(Mode::Press), "touching a CoreGui direct-drag control must enter Primary press immediately");
+        assert!(
+            raw.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. }
+            )),
+            "expected immediate Primary PointerButton press on touch-down for CoreGui direct drag"
+        );
+        t.zones.frame = 2;
+        let mut raw2 = egui::RawInput {
+            events: vec![Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: TouchId(92),
+                phase: TouchPhase::Move,
+                pos: Pos2::new(220.0, 56.0),
+                force: None,
+            }],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw2, 2);
+        assert_eq!(t.mode(), Some(Mode::Press), "dragging a CoreGui title bar/slider must stay in Primary press, not camera look");
     }
 }

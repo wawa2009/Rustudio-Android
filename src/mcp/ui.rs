@@ -276,24 +276,66 @@ impl Editor {
             let mut t = text.to_string();
             ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_rows(1).desired_width(f32::INFINITY));
         };
+        let ts = self.mcp.tunnel_state();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Public URL + Token (No Termux)").strong());
+                if self.mcp.port().is_some() {
+                    let btn_label = if ts.running { "Stop Public URL" } else { "Start Public URL" };
+                    if ui.small_button(btn_label).clicked() {
+                        self.mcp.toggle_public_tunnel();
+                    }
+                } else {
+                    ui.label(RichText::new("Turn MCP On first").color(crate::studio_ui::theme::current().text_dim));
+                }
+            });
+            if ts.connecting {
+                ui.label(RichText::new("Opening public tunnel…").color(crate::studio_ui::theme::current().warning));
+            } else if let Some(err) = &ts.error {
+                ui.colored_label(crate::studio_ui::theme::current().danger, err);
+            } else if let Some(pub_url) = &ts.public_url {
+                let tok = self.mcp.settings.token.as_str();
+                let combined = format!("URL: {pub_url}\nToken: {tok}");
+                ui.horizontal(|ui| {
+                    if ui.small_button("Copy Public URL").clicked() {
+                        ui.ctx().copy_text(pub_url.clone());
+                    }
+                    if ui.small_button("Copy Token").clicked() {
+                        ui.ctx().copy_text(tok.to_string());
+                    }
+                    if ui.small_button("Copy URL + Token").clicked() {
+                        ui.ctx().copy_text(combined.clone());
+                    }
+                });
+                let mut preview = combined;
+                ui.add(egui::TextEdit::multiline(&mut preview).font(egui::TextStyle::Monospace).desired_rows(2).desired_width(f32::INFINITY));
+            } else {
+                ui.label(RichText::new("Starts a public HTTPS URL + Bearer token so an external AI can connect directly without Termux.").small().color(crate::studio_ui::theme::current().text_dim));
+            }
+        });
+        ui.add_space(6.0);
+
         #[cfg(target_os = "android")]
         {
+            let active_url = ts.public_url.as_deref().unwrap_or(&url);
+            let active_token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
+            let active_sn = snippets(active_url, active_token);
             let adb_cmd = format!("adb forward tcp:{port} tcp:{port}");
             copy_row(
                 ui,
                 "Connect from PC via USB / ADB",
-                "Run this on your computer first, then connect any HTTP MCP client to the URL below.",
+                "Optional USB bridge: run on PC, then connect to 127.0.0.1.",
                 &adb_cmd,
             );
             ui.add_space(4.0);
             copy_row(
                 ui,
                 "Streamable HTTP Endpoint",
-                "Use with Termux, local Android AI clients, or from PC after adb forward.",
-                &url,
+                "Share this URL + Bearer token with your AI client.",
+                active_url,
             );
             ui.add_space(4.0);
-            copy_row(ui, "MCP Client HTTP JSON", "", &sn.json_http);
+            copy_row(ui, "MCP Client HTTP JSON", "", &active_sn.json_http);
             return;
         }
         #[cfg(not(target_os = "android"))]

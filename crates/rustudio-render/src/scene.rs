@@ -465,9 +465,6 @@ pub struct Scene {
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
     scratch_skinned: rustc_hash::FxHashSet<Ref>,
-    /// Parts that are skinned or MeshParts with Bone/FaceControls rigs, so
-    /// rig changes only inspect candidates instead of scanning all parts.
-    skinned_candidates: HashSet<Ref>,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -637,7 +634,7 @@ impl Scene {
         let Some(layer) = self.membership(doc, root, r) else { return };
         if let Some(mut p) = part_draw(doc, inst) {
             p.layer = layer;
-            self.insert(doc, p);
+            self.insert(p);
             self.changes.changed.push(r);
         }
     }
@@ -681,7 +678,6 @@ impl Scene {
         self.index.clear();
         self.bounds.clear();
         self.owners.clear();
-        self.skinned_candidates.clear();
         self.changes = SceneChanges {
             full: true,
             ..Default::default()
@@ -712,45 +708,7 @@ impl Scene {
         }
     }
 
-    fn is_skinned_candidate(doc: &Document, p: &ScenePart) -> bool {
-        p.skinned
-            || (p.mesh_asset.is_some()
-                && doc.class_of(p.r).is_some_and(|c| c == "MeshPart")
-                && crate::skin::has_bones(doc, p.r))
-    }
-
-    /// Registers any MeshPart ancestor or sibling under an enclosing Model as a
-    /// skinned candidate when a rig instance (Bone, FaceControls, joint) changes.
-    fn collect_rig_candidates(&mut self, doc: &Document, r: Ref) {
-        let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-        while let Some(a) = cur {
-            let Some(inst) = doc.dom.get_by_ref(a) else {
-                break;
-            };
-            if let Some(&i) = self.index.get(&a) {
-                if self.parts[i].mesh_asset.is_some() && inst.class == "MeshPart" {
-                    self.skinned_candidates.insert(a);
-                }
-            }
-            if doc::is_a(inst.class.as_str(), "Model") {
-                for &c in inst.children() {
-                    if let Some(&i) = self.index.get(&c) {
-                        if self.parts[i].mesh_asset.is_some()
-                            && doc.class_of(c).is_some_and(|cl| cl == "MeshPart")
-                        {
-                            self.skinned_candidates.insert(c);
-                        }
-                    }
-                }
-            }
-            if inst.class == "Workspace" {
-                break;
-            }
-            cur = Some(inst.parent());
-        }
-    }
-
-    fn insert(&mut self, doc: &Document, p: ScenePart) {
+    fn insert(&mut self, p: ScenePart) {
         if let Some(&i) = self.index.get(&p.r) {
             let old_deps = std::mem::take(&mut self.parts[i].deps);
             self.remove_owners(p.r, &old_deps);
@@ -760,11 +718,6 @@ impl Scene {
             if !o.contains(&p.r) {
                 o.push(p.r);
             }
-        }
-        if Self::is_skinned_candidate(doc, &p) {
-            self.skinned_candidates.insert(p.r);
-        } else {
-            self.skinned_candidates.remove(&p.r);
         }
         let b = bound_of(&p);
         match self.index.get(&p.r) {
@@ -787,7 +740,6 @@ impl Scene {
         let Some(i) = self.index.remove(&r) else {
             return false;
         };
-        self.skinned_candidates.remove(&r);
         // A swap changes the indices held by the effects glass list.
         self.glass_generation = self.glass_generation.wrapping_add(1);
         let removed = self.parts.swap_remove(i);
@@ -843,7 +795,6 @@ impl Scene {
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
                         rig = true;
-                        self.collect_rig_candidates(doc, r);
                     }
                     if self.index.contains_key(&r) {
                         if name == cframe {
@@ -877,9 +828,8 @@ impl Scene {
                 }
                 doc::Mark::Tree(r) => {
                     for d in doc.subtree(r) {
-                        if doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
+                        if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
                             rig = true;
-                            self.collect_rig_candidates(doc, d);
                         }
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
@@ -918,18 +868,15 @@ impl Scene {
         drop(marks_scope);
         if rig {
             crate::skin::rig_changed();
-            let index = &self.index;
-            let parts = &self.parts;
-            self.skinned_candidates.retain(|&r| {
-                let Some(&i) = index.get(&r) else {
-                    return false;
-                };
-                let keep = Self::is_skinned_candidate(doc, &parts[i]);
-                if keep {
-                    full.insert(r);
+            for p in &self.parts {
+                if p.skinned
+                    || (p.mesh_asset.is_some()
+                        && doc.class_of(p.r).is_some_and(|c| c == "MeshPart")
+                        && crate::skin::has_bones(doc, p.r))
+                {
+                    full.insert(p.r);
                 }
-                keep
-            });
+            }
         }
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
@@ -945,7 +892,7 @@ impl Scene {
             }));
             match p {
                 Some(p) => {
-                    self.insert(doc, p);
+                    self.insert(p);
                     self.changes.changed.push(r);
                 }
                 None => {
@@ -1064,7 +1011,7 @@ impl Scene {
             });
             match p {
                 Some(p) => {
-                    self.insert(doc, p);
+                    self.insert(p);
                     self.changes.restyled.push(r);
                 }
                 None => {
@@ -1132,7 +1079,6 @@ impl Scene {
         }
         let p = &mut self.parts[i];
         p.skinned = true;
-        self.skinned_candidates.insert(r);
         for d in skin_deps {
             if !p.deps.contains(&d) {
                 p.deps.push(d);
@@ -1421,7 +1367,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             model.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
         })
         && !inst.children().iter().any(|c| {
-            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh" | "BlockMesh" | "CylinderMesh"))
+            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "BlockMesh" | "CylinderMesh"))
         })
     {
         if let Some(id) = builtin.and_then(|name| studio_avatar_mesh(&format!("meshes/{name}.mesh"))) {
@@ -1453,7 +1399,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
                 "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0)),
-                "FileMesh" => light_special = Some(5),
                 "BlockMesh" => light_legacy = Some(false),
                 "CylinderMesh" => light_legacy = Some(true),
                 _ => {}
@@ -1465,7 +1410,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                 | "Texture"
                 | "SurfaceAppearance"
                 | "SpecialMesh"
-                | "FileMesh"
                 | "BlockMesh"
                 | "CylinderMesh"
         ) {
@@ -1490,13 +1434,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             } else {
                 mesh = MeshKind::Block;
             }
-        } else if child.class == "SpecialMesh" || child.class == "FileMesh" {
+        } else if child.class == "SpecialMesh" {
             let scale = vec3_of(doc.prop(*c, "Scale")).unwrap_or(Vec3::ONE);
-            let mesh_type = if child.class == "FileMesh" {
-                5
-            } else {
-                enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0)
-            };
+            let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(0);
             if mesh_type != 5 {
                 draw_offset = vec3_of(doc.prop(*c, "Offset")).unwrap_or(Vec3::ZERO);
                 draw_size = size * scale;
@@ -1942,7 +1882,7 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    use rbx_dom_weak::InstanceBuilder;
 
     #[test]
     fn viewport_scene_handles_a_frame_removed_since_gui_draw() {
@@ -2110,138 +2050,4 @@ mod tests {
             expected_67
         );
     }
-
-    #[test]
-    fn file_mesh_extracts_ids_content_scale_offset_and_vertex_color() {
-        let v3 = |x: f32, y: f32, z: f32| rbx_dom_weak::types::Vector3::new(x, y, z);
-
-        // 1. Classic MeshId / TextureId properties with Scale, Offset, VertexColor.
-        let fm = InstanceBuilder::new("FileMesh")
-            .with_property("MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://101"))
-            .with_property("TextureId", rbx_dom_weak::types::ContentId::from("rbxassetid://202"))
-            .with_property("Scale", v3(2.0, 0.5, 3.0))
-            .with_property("Offset", v3(0.25, -1.5, 0.75))
-            .with_property("VertexColor", v3(0.5, 1.0, 0.25));
-        let fm_ref = fm.referent();
-        let part = InstanceBuilder::new("Part").with_child(fm);
-        let part_ref = part.referent();
-        let doc = Document::from_play_dom(
-            WeakDom::new(InstanceBuilder::new("DataModel").with_child(part)),
-            "filemesh-props".into(),
-        );
-        let sp = part_draw(&doc, doc.dom.get_by_ref(part_ref).unwrap()).unwrap();
-        let asset = sp.mesh_asset.expect("FileMesh should populate mesh_asset");
-        assert_eq!(asset.id, "rbxassetid://101");
-        assert!(!asset.fit_to_part);
-        assert!(!asset.vertex_colors);
-        assert_eq!(asset.scale, Vec3::new(2.0, 0.5, 3.0));
-        assert_eq!(asset.offset, Vec3::new(0.25, -1.5, 0.75));
-        assert_eq!(sp.texture_id.as_deref(), Some("rbxassetid://202"));
-        assert_eq!(sp.tex_kind, crate::render::TexMode::OpaqueTinted);
-        assert!((sp.draw.color[0] / sp.draw.color[1] - 0.25).abs() < 1e-6);
-        assert!((sp.draw.color[2] / sp.draw.color[1] - 0.0625).abs() < 1e-6);
-        assert!(sp.draw.placeholder);
-        assert!(sp.deps.contains(&fm_ref));
-
-        // 2. Modern MeshContent / TextureContent fallback when MeshId / TextureId are absent.
-        let fm_content = InstanceBuilder::new("FileMesh")
-            .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://303")))
-            .with_property("TextureContent", Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://404")))
-            .with_property("Scale", v3(1.5, 1.5, 1.5))
-            .with_property("Offset", v3(0.0, 2.0, 0.0));
-        let part2 = InstanceBuilder::new("Part").with_child(fm_content);
-        let part2_ref = part2.referent();
-        let doc2 = Document::from_play_dom(
-            WeakDom::new(InstanceBuilder::new("DataModel").with_child(part2)),
-            "filemesh-content".into(),
-        );
-        let sp2 = part_draw(&doc2, doc2.dom.get_by_ref(part2_ref).unwrap()).unwrap();
-        let asset2 = sp2.mesh_asset.expect("FileMesh MeshContent should populate mesh_asset");
-        assert_eq!(asset2.id, "rbxassetid://303");
-        assert_eq!(asset2.scale, Vec3::splat(1.5));
-        assert_eq!(asset2.offset, Vec3::new(0.0, 2.0, 0.0));
-        assert_eq!(sp2.texture_id.as_deref(), Some("rbxassetid://404"));
-        assert_eq!(sp2.tex_kind, crate::render::TexMode::OpaqueTinted);
-    }
-
-    #[test]
-    fn skinned_candidates_stay_in_sync_on_add_remove_and_reparent() {
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
-        let mp1 = doc.insert(
-            model,
-            InstanceBuilder::new("MeshPart")
-                .with_name("PartA")
-                .with_property("MeshId", Variant::ContentId("rbxassetid://1111".into())),
-        );
-        let mp2 = doc.insert(
-            model,
-            InstanceBuilder::new("MeshPart")
-                .with_name("PartB")
-                .with_property("MeshId", Variant::ContentId("rbxassetid://2222".into())),
-        );
-
-        let mut scene = Scene::default();
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(!scene.skinned_candidates.contains(&mp1));
-        assert!(!scene.skinned_candidates.contains(&mp2));
-
-        // 1. Adding a Bone under mp1 registers mp1 as a skinned candidate.
-        let bone = doc.insert(mp1, InstanceBuilder::new("Bone").with_name("Root"));
-        scene.sync(&mut doc);
-        let changes = scene.take_changes();
-        assert!(scene.skinned_candidates.contains(&mp1));
-        assert!(!scene.skinned_candidates.contains(&mp2));
-        assert!(changes.changed.contains(&mp1));
-
-        // 2. Reparenting the Bone from mp1 to mp2 transfers skinned_candidates membership.
-        assert_eq!(doc.reparent(&[bone], mp2), 1);
-        scene.sync(&mut doc);
-        let changes = scene.take_changes();
-        assert!(!scene.skinned_candidates.contains(&mp1));
-        assert!(scene.skinned_candidates.contains(&mp2));
-        assert!(changes.changed.contains(&mp2));
-
-        // 3. Removing the Bone clears mp2 from skinned_candidates.
-        assert_eq!(doc.remove(&[bone]), 1);
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(!scene.skinned_candidates.contains(&mp1));
-        assert!(!scene.skinned_candidates.contains(&mp2));
-
-        // 4. Adding a Bone back and then removing the MeshPart itself removes it from skinned_candidates.
-        let _bone2 = doc.insert(mp1, InstanceBuilder::new("Bone").with_name("Root2"));
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(scene.skinned_candidates.contains(&mp1));
-
-        assert_eq!(doc.remove(&[mp1]), 1);
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(!scene.skinned_candidates.contains(&mp1));
-        assert!(scene.get(mp1).is_none());
-
-        // 5. Reparenting a MeshPart with a Bone out of Workspace removes it from skinned_candidates,
-        //    and reparenting it back into Workspace restores it.
-        let storage = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("Folder").with_name("Offstage"));
-        let _bone3 = doc.insert(mp2, InstanceBuilder::new("Bone").with_name("Root3"));
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(scene.skinned_candidates.contains(&mp2));
-
-        assert_eq!(doc.reparent(&[mp2], storage), 1);
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(!scene.skinned_candidates.contains(&mp2));
-        assert!(scene.get(mp2).is_none());
-
-        assert_eq!(doc.reparent(&[mp2], model), 1);
-        scene.sync(&mut doc);
-        let _ = scene.take_changes();
-        assert!(scene.skinned_candidates.contains(&mp2));
-        assert!(scene.get(mp2).is_some());
-    }
 }
-

@@ -2225,10 +2225,11 @@ fn overlap(
     lo: Vec3,
     hi: Vec3,
     sphere: Option<(Vec3, f32)>,
+    obb: Option<(Xform, Vec3)>,
     filter: &Filter,
     max: usize,
 ) -> mlua::Result<Vec<Ref>> {
-    let out = overlap_once(lua, lo, hi, sphere, filter, max)?;
+    let out = overlap_once(lua, lo, hi, sphere, obb, filter, max)?;
     let mut stale = None;
     for r in &out {
         if !queryable(lua, *r)? {
@@ -2238,7 +2239,7 @@ fn overlap(
     }
     let Some(r) = stale else { return Ok(out) };
     stale_query_part(lua, r, "overlap");
-    let out = overlap_once(lua, lo, hi, sphere, filter, max)?;
+    let out = overlap_once(lua, lo, hi, sphere, obb, filter, max)?;
     let mut keep = Vec::with_capacity(out.len());
     for r in out {
         if queryable(lua, r)? {
@@ -2248,11 +2249,57 @@ fn overlap(
     Ok(keep)
 }
 
+fn obb_intersects(
+    pa: Vec3,
+    ra: glam::Mat3,
+    ha: Vec3,
+    pb: Vec3,
+    rb: glam::Mat3,
+    hb: Vec3,
+) -> bool {
+    let t_world = pb - pa;
+    let t = Vec3::new(t_world.dot(ra.x_axis), t_world.dot(ra.y_axis), t_world.dot(ra.z_axis));
+    let r00 = ra.x_axis.dot(rb.x_axis);
+    let r01 = ra.x_axis.dot(rb.y_axis);
+    let r02 = ra.x_axis.dot(rb.z_axis);
+    let r10 = ra.y_axis.dot(rb.x_axis);
+    let r11 = ra.y_axis.dot(rb.y_axis);
+    let r12 = ra.y_axis.dot(rb.z_axis);
+    let r20 = ra.z_axis.dot(rb.x_axis);
+    let r21 = ra.z_axis.dot(rb.y_axis);
+    let r22 = ra.z_axis.dot(rb.z_axis);
+    let eps = 1e-5;
+    let a00 = r00.abs() + eps; let a01 = r01.abs() + eps; let a02 = r02.abs() + eps;
+    let a10 = r10.abs() + eps; let a11 = r11.abs() + eps; let a12 = r12.abs() + eps;
+    let a20 = r20.abs() + eps; let a21 = r21.abs() + eps; let a22 = r22.abs() + eps;
+
+    // A's local axes
+    if t.x.abs() > ha.x + hb.x * a00 + hb.y * a01 + hb.z * a02 { return false; }
+    if t.y.abs() > ha.y + hb.x * a10 + hb.y * a11 + hb.z * a12 { return false; }
+    if t.z.abs() > ha.z + hb.x * a20 + hb.y * a21 + hb.z * a22 { return false; }
+    // B's local axes
+    if (t.x * r00 + t.y * r10 + t.z * r20).abs() > ha.x * a00 + ha.y * a10 + ha.z * a20 + hb.x { return false; }
+    if (t.x * r01 + t.y * r11 + t.z * r21).abs() > ha.x * a01 + ha.y * a11 + ha.z * a21 + hb.y { return false; }
+    if (t.x * r02 + t.y * r12 + t.z * r22).abs() > ha.x * a02 + ha.y * a12 + ha.z * a22 + hb.z { return false; }
+    // 9 cross-product axes
+    if (t.z * r10 - t.y * r20).abs() > ha.y * a20 + ha.z * a10 + hb.y * a02 + hb.z * a01 { return false; }
+    if (t.z * r11 - t.y * r21).abs() > ha.y * a21 + ha.z * a11 + hb.x * a02 + hb.z * a00 { return false; }
+    if (t.z * r12 - t.y * r22).abs() > ha.y * a22 + ha.z * a12 + hb.x * a01 + hb.y * a00 { return false; }
+    if (t.x * r20 - t.z * r00).abs() > ha.x * a20 + ha.z * a00 + hb.y * a12 + hb.z * a11 { return false; }
+    if (t.x * r21 - t.z * r01).abs() > ha.x * a21 + ha.z * a01 + hb.x * a12 + hb.z * a10 { return false; }
+    if (t.x * r22 - t.z * r02).abs() > ha.x * a22 + ha.z * a02 + hb.x * a11 + hb.y * a10 { return false; }
+    if (t.y * r00 - t.x * r10).abs() > ha.x * a10 + ha.y * a00 + hb.y * a22 + hb.z * a21 { return false; }
+    if (t.y * r01 - t.x * r11).abs() > ha.x * a11 + ha.y * a01 + hb.x * a22 + hb.z * a20 { return false; }
+    if (t.y * r02 - t.x * r12).abs() > ha.x * a12 + ha.y * a02 + hb.x * a21 + hb.y * a20 { return false; }
+    true
+}
+
 fn overlap_once(
     lua: &Lua,
     lo: Vec3,
     hi: Vec3,
     sphere: Option<(Vec3, f32)>,
+    obb: Option<(Xform, Vec3)>,
     filter: &Filter,
     max: usize,
 ) -> mlua::Result<Vec<Ref>> {
@@ -2272,9 +2319,19 @@ fn overlap_once(
             continue;
         }
         let (plo, phi) = part_aabb(p);
-        let hit = match sphere {
-            Some((c, r)) => (c.clamp(plo, phi) - c).length() <= r,
-            None => plo.cmple(hi).all() && phi.cmpge(lo).all(),
+        if !(plo.cmple(hi).all() && phi.cmpge(lo).all()) {
+            continue;
+        }
+        let hit = match (sphere, obb) {
+            (Some((c, r)), _) => {
+                let local = p.xf.rot.transpose() * (c - p.xf.pos);
+                let half = p.size * 0.5;
+                (local.clamp(-half, half) - local).length_squared() <= r * r
+            }
+            (None, Some((qcf, qhalf))) => {
+                obb_intersects(qcf.pos, qcf.rot, qhalf, p.xf.pos, p.xf.rot, p.size * 0.5)
+            }
+            (None, None) => true,
         };
         if hit && filter.passes(d, p.r) {
             out.push(p.r);
@@ -2323,7 +2380,7 @@ fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<V
         .map(|n| n as usize)
         .unwrap_or(usize::MAX);
     let near = if is_workspace {
-        let refs = overlap(lua, lo, hi, None, &filter, usize::MAX)?;
+        let refs = overlap(lua, lo, hi, None, None, &filter, usize::MAX)?;
         let cache = lua.app_data_ref::<QueryCache>();
         refs.into_iter()
             .filter_map(|r| {
@@ -5035,7 +5092,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
     let b = |v: bool| Ok(Some(Value::Boolean(v)));
     let touch = crate::touch_input::game_touch();
     match (class, key) {
-        ("UserInputService", "GamepadEnabled" | "VREnabled") => b(false),
+        ("UserInputService", "VREnabled") => b(false),
+        ("UserInputService", "GamepadEnabled") => b(world(lua)?.input.gamepads != 0),
         // The soft keyboard over the game's view (Android: a TextBox typed
         // into; viewport.rs `keyboard_pan`), in the game's coordinates.
         ("UserInputService", "OnScreenKeyboardVisible") => b(crate::touch_input::soft_keyboard().is_some()),
@@ -5058,7 +5116,15 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             b(!touch || (crate::touch_input::kbm_active() && crate::touch_input::has_hardware_mouse()))
         }
         ("UserInputService", "PreferredInput") => {
-            Ok(Some(enum_item(lua, "PreferredInput", if touch { "Touch" } else { "KeyboardAndMouse" })?))
+            let has_gamepad = world(lua)?.input.gamepads != 0;
+            let pref = if has_gamepad {
+                "Gamepad"
+            } else if touch && !crate::touch_input::kbm_active() {
+                "Touch"
+            } else {
+                "KeyboardAndMouse"
+            };
+            Ok(Some(enum_item(lua, "PreferredInput", pref)?))
         }
         ("UserInputService", "MouseBehavior") => {
             stored_or(lua, r, key, |l| enum_item(l, "MouseBehavior", "Default"))
@@ -6282,7 +6348,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 ignore_water: false,
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
-            let parts = overlap(lua, lo, hi, None, &filter, max)?;
+            let parts = overlap(lua, lo, hi, None, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
@@ -6302,7 +6368,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .filter(|n| *n > 0.0)
                 .map(|n| n as usize)
                 .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, &filter, max)?;
+            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, Some((cf.0, h)), &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
@@ -6323,6 +6389,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 c - Vec3::splat(r),
                 c + Vec3::splat(r),
                 Some((c, r)),
+                None,
                 &filter,
                 max,
             )?;

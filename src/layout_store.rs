@@ -299,6 +299,7 @@ impl Layout {
     /// earlier window) are dropped, and windows left empty.
     pub fn panels(&self, main: &DockState<Tab>) -> Panels {
         let mut out = Panels {
+            expanded_split: None,
             popped: Vec::new(),
             homes: self.homes.clone(),
             minimized_sides: self.minimized_sides.clone(),

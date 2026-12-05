@@ -70,7 +70,7 @@ impl GpuCaps {
                 .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
-        let float_rt_blendable = |fmt: wgpu::TextureFormat| {
+        let float_rt_ok = |fmt: wgpu::TextureFormat| {
             let f = adapter.get_texture_format_features(fmt);
             f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
                 && f.flags.contains(
@@ -78,18 +78,11 @@ impl GpuCaps {
                         | wgpu::TextureFormatFeatureFlags::BLENDABLE,
                 )
         };
-        let float_rt_renderable = |fmt: wgpu::TextureFormat| {
-            let f = adapter.get_texture_format_features(fmt);
-            f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-                && f.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
-        };
         let pvr = is_powervr_gl(&device.adapter_info());
-        caps.hdr_float_rt = !pvr && float_rt_blendable(wgpu::TextureFormat::Rgba16Float);
-        // R16Float / Rg16Float targets (SSAO depth/AO, DoF CoC, SunRays depth) are
-        // rendered unblended and sampled, so they do not require EXT_float_blend.
+        caps.hdr_float_rt = !pvr && float_rt_ok(wgpu::TextureFormat::Rgba16Float);
         caps.r16_float_rt = !pvr
-            && float_rt_renderable(wgpu::TextureFormat::R16Float)
-            && float_rt_renderable(wgpu::TextureFormat::Rg16Float);
+            && float_rt_ok(wgpu::TextureFormat::R16Float)
+            && float_rt_ok(wgpu::TextureFormat::Rg16Float);
         caps
     }
 

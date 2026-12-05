@@ -99,7 +99,7 @@ impl fmt::Debug for RuppSocket {
 impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
     pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> io::Result<Arc<RuppSocket>> {
-        let std = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let std = std::net::UdpSocket::bind(if relay.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
         std.set_nonblocking(true)?;
         Ok(Arc::new(RuppSocket {
             io: tokio::net::UdpSocket::from_std(std)?,
@@ -127,13 +127,20 @@ impl AsyncUdpSocket for RuppSocket {
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let st = self.state.lock().unwrap().clone();
         let hdr = client_header(st.kind, &st.token, self.rcc);
-        // one datagram per segment (max_transmit_segments is 1, but be safe)
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
+        let mut stack_buf = [0u8; 2048];
         for chunk in t.contents.chunks(seg) {
-            let mut buf = Vec::with_capacity(hdr.len() + chunk.len());
-            buf.extend_from_slice(&hdr);
-            buf.extend_from_slice(chunk);
-            self.io.try_send_to(&buf, self.relay)?;
+            let total = hdr.len() + chunk.len();
+            if total <= stack_buf.len() {
+                stack_buf[..hdr.len()].copy_from_slice(&hdr);
+                stack_buf[hdr.len()..total].copy_from_slice(chunk);
+                self.io.try_send_to(&stack_buf[..total], self.relay)?;
+            } else {
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(&hdr);
+                buf.extend_from_slice(chunk);
+                self.io.try_send_to(&buf, self.relay)?;
+            }
             self.stats.lock().unwrap().1 += 1;
         }
         Ok(())

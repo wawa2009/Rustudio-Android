@@ -1180,7 +1180,7 @@ impl Editor {
         }
         let footer_h = 44.0;
         let avail = ui.available_rect_before_wrap();
-        let body = Rect::from_min_max(avail.min, Pos2::new(avail.max.x, avail.max.y - footer_h));
+        let body = Rect::from_min_max(avail.min, Pos2::new(avail.max.x, (avail.max.y - footer_h).max(avail.min.y)));
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
         self.scroll_view(&mut body_ui, |ed, ui, _vp| {
             let mut crumbs = vec!["Back".to_string()];

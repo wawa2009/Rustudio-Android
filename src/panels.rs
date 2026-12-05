@@ -132,6 +132,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("call_stack", "Call Stack", Bottom, &[TabWith("breakpoints"), TabWith("watch")], 0.22),
     row("material_manager", "Material Manager", Bottom, &[], 0.22),
     row("clip_editor", "Animation Editor", Bottom, &[], 0.25),
+    row("ru_animator", "RuANIMATOR", Bottom, &[], 0.32),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
@@ -205,7 +206,7 @@ pub fn tab_icon_name(key: &str) -> &'static str {
         "asset_manager" => "folders",
         "terrain_editor" => "mountain",
         "output" => "terminal-2",
-        "clip_editor" | "anim_editor" => "movie",
+        "clip_editor" | "anim_editor" | "ru_animator" => "movie",
         "script" => "file-code",
         "file_sync" => "refresh-dot",
         "avatar_settings" | "character_builder" | "avatar_setup" | "accessory_editor" => "user-cog",
@@ -458,7 +459,7 @@ impl Tab {
             Tab::Output => "output",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
-            Tab::AnimEditor => "clip_editor",
+            Tab::AnimEditor => "ru_animator",
             Tab::Toolbox => "toolbox",
             Tab::AssetManager => "asset_manager",
             Tab::FileSync => "file_sync",
@@ -1075,6 +1076,8 @@ pub struct Panels {
     pub homes: HashMap<String, Home>,
     /// Last known edge rail (`Left`, `Right`, or `Bottom`) for each minimized panel key.
     pub minimized_sides: HashMap<String, RailSide>,
+    /// Temporarily expanded docked tab and its saved parent split `(tab, split_node, saved_fraction)`.
+    pub expanded_split: Option<(Tab, NodeIndex, f32)>,
 }
 
 /// Where a tab is.
@@ -1327,6 +1330,51 @@ impl Panels {
             return side;
         }
         default_rail_side(tab.key())
+    }
+
+    /// Toggles expanding a docked panel's parent split so the selected window is larger (55% of
+    /// its container) on mobile/compact screens, restoring the exact previous split on second tap.
+    pub fn toggle_expand(&mut self, dock: &mut DockState<Tab>, tab: Tab) -> bool {
+        if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
+            return false;
+        }
+        let prev = self.expanded_split.take();
+        if let Some((prev_tab, split_idx, saved_frac)) = prev {
+            let tree = dock.main_surface_mut();
+            if let Some(node) = tree.iter_mut().nth(split_idx.0) {
+                match node {
+                    Node::Horizontal(s) | Node::Vertical(s) => s.fraction = saved_frac,
+                    _ => {}
+                }
+            }
+            if prev_tab == tab {
+                return true;
+            }
+        }
+        let Some(loc) = dock.find_tab(&tab) else {
+            return false;
+        };
+        if !loc.surface.is_main() {
+            return false;
+        }
+        let leaf_idx = loc.node;
+        let Some(parent_idx) = leaf_idx.parent() else {
+            return false;
+        };
+        let is_left = leaf_idx.is_left();
+        let tree = dock.main_surface_mut();
+        if let Some(node) = tree.iter_mut().nth(parent_idx.0) {
+            match node {
+                Node::Horizontal(s) | Node::Vertical(s) => {
+                    let saved = s.fraction;
+                    s.fraction = if is_left { 0.55 } else { 0.45 };
+                    self.expanded_split = Some((tab, parent_idx, saved));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Records the panel's current topology/split home and collapse rail side, then removes it from `dock`.

@@ -62,20 +62,32 @@ pub fn plan(
     allocate: &mut dyn FnMut() -> Result<u64, String>,
 ) -> Plan {
     let mut out = Plan::default();
-    bind_services(doc, model);
+    if marks.is_empty() {
+        return out;
+    }
+    if marks.iter().any(|m| matches!(m, Mark::Tree(_))) {
+        bind_services(doc, model);
+    }
     let root = doc.dom.root_ref();
     let mut trees = Vec::new();
     let mut seen = HashSet::new();
+    let mut deletes = Vec::new();
     for mark in marks {
         if let Mark::Tree(r) = *mark {
-            if seen.insert(r) && !is_local_live_instance(doc, model, r) {
-                trees.push(r);
+            if seen.insert(r) {
+                if is_local_live_instance(doc, model, r) {
+                    if model.server_id(r).is_some() {
+                        deletes.push(r);
+                    }
+                } else {
+                    trees.push(r);
+                }
             }
         }
     }
     let mut create_roots = Vec::new();
+    let mut create_roots_set = HashSet::new();
     let mut moves = Vec::new();
-    let mut deletes = Vec::new();
     for &r in &trees {
         if !in_place(doc, r) {
             if model.server_id(r).is_some() {
@@ -105,7 +117,7 @@ pub fn plan(
                 out.unsynced.push(format!("{}: a service the Team Create server does not have", path(doc, top)));
                 continue;
             }
-            if !create_roots.contains(&top) {
+            if create_roots_set.insert(top) {
                 create_roots.push(top);
             }
         }
@@ -124,6 +136,9 @@ pub fn plan(
         let mut queue = std::collections::VecDeque::from([(top, parent)]);
         while let Some((r, parent)) = queue.pop_front() {
             let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+            if is_local_live_instance(doc, model, r) {
+                continue;
+            }
             if r != top && model.server_id(r).is_some() {
                 // Moved into the new tree (a replaced script's old children).
                 moves.push(r);
@@ -153,6 +168,8 @@ pub fn plan(
             queue.extend(inst.children().iter().map(|&c| (c, id)));
         }
     }
+    let dom_depth = |r: Ref| std::iter::successors(doc.dom.get_by_ref(r), |i| doc.dom.get_by_ref(i.parent())).count();
+    moves.sort_by_key(|&r| dom_depth(r));
     let mut moved = HashSet::new();
     for r in moves {
         if !moved.insert(r) {
@@ -172,6 +189,11 @@ pub fn plan(
     // (a Model's PrimaryPart).
     for (r, name) in deferred {
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
+        if let Some(Variant::Ref(target)) = doc.prop(r, &name) {
+            if target.is_none() || !doc.exists(target) || is_local_live_instance(doc, model, target) {
+                continue;
+            }
+        }
         match doc.prop(r, &name).as_ref().and_then(|v| live_value(v, model)) {
             Some(value) => out.ops.push(LiveOp::Property { reference: r, id, class: inst.class.to_string(), name, value }),
             None => out.unsynced.push(format!("{}.{name}: refers to an instance that is not on the Team Create server", path(doc, r))),
@@ -191,9 +213,12 @@ pub fn plan(
             out.unsynced.push(format!("{}.{name}: instance is not on the Team Create server yet", path(doc, r)));
             continue;
         };
-        // Workspace.CurrentCamera naming this client's own camera.
-        if name.as_str() == "CurrentCamera" && local_camera(doc, model).is_some_and(|c| doc.prop(r, "CurrentCamera") == Some(Variant::Ref(c))) {
-            continue;
+        if name.as_str() == "CurrentCamera" {
+            if let Some(Variant::Ref(c)) = doc.prop(r, "CurrentCamera") {
+                if c.is_none() || is_local_live_instance(doc, model, c) {
+                    continue;
+                }
+            }
         }
         if server_owned(inst.class.as_str(), name.as_str())
             || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
@@ -201,12 +226,35 @@ pub fn plan(
             continue;
         }
         if name.as_str() == "Source" {
-            if let Some(Variant::String(text)) = doc.prop(r, "Source") {
-                out.ops.push(LiveOp::Source { id, text });
-            }
+            let text = match doc.prop(r, "Source") {
+                Some(Variant::String(text)) => text,
+                _ => String::new(),
+            };
+            out.ops.push(LiveOp::Source { id, text });
             continue;
         }
-        let value = if name.as_str() == "Name" { Some(Variant::String(inst.name.clone())) } else { doc.prop(r, name.as_str()) };
+        let value = if name.as_str() == "Name" {
+            Some(Variant::String(inst.name.clone()))
+        } else {
+            doc.prop(r, name.as_str()).or_else(|| {
+                if name.as_str() == "Attributes" {
+                    Some(Variant::BinaryString(Vec::new().into()))
+                } else if name.as_str() == "Tags" {
+                    Some(Variant::Tags(rbx_types::Tags::new()))
+                } else if inst.class.as_str() == "Terrain" && name.as_str() == "SmoothGrid" {
+                    Some(Variant::BinaryString(rustudio_core::terrain::Voxels::empty().encode().into()))
+                } else if name.as_str() == "WorldPivotData" {
+                    Some(Variant::OptionalCFrame(None))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(Variant::Ref(target)) = value {
+            if target.is_some() && (!doc.exists(target) || is_local_live_instance(doc, model, target)) {
+                continue;
+            }
+        }
         match value.as_ref().and_then(|v| live_value(v, model)) {
             Some(value) => out.ops.push(LiveOp::Property {
                 reference: r,
@@ -219,7 +267,7 @@ pub fn plan(
         }
     }
     // Deepest first, so a child is never named after its server parent went.
-    let depth = |r: Ref| std::iter::successors(doc.dom.get_by_ref(r), |i| doc.dom.get_by_ref(i.parent())).count();
+    let depth = |r: Ref| std::iter::successors(doc.instance_or_limbo(r), |i| doc.instance_or_limbo(i.parent())).count();
     deletes.sort_by_key(|&r| std::cmp::Reverse(depth(r)));
     for r in deletes {
         let Some(id) = model.server_id(r) else { continue };
@@ -279,20 +327,9 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
                 continue;
             }
         }
-        let is_constraint_class = matches!(
-            inst.class.as_str(),
-            "LinearVelocity"
-                | "AngularVelocity"
-                | "AlignPosition"
-                | "AlignOrientation"
-                | "VectorForce"
-                | "Torque"
-                | "LineForce"
-                | "SpringConstraint"
-                | "CylindricalConstraint"
-                | "PrismaticConstraint"
-                | "HingeConstraint"
-        );
+        let is_constraint_class = inst.class.as_str() == "WeldConstraint"
+            || rustudio_core::doc::is_a(inst.class.as_str(), "Constraint")
+            || rustudio_core::doc::is_a(inst.class.as_str(), "JointInstance");
         let is_empty_value = matches!(value, Variant::String(s) if s.is_empty())
             || matches!(value, Variant::BinaryString(b) if AsRef::<[u8]>::as_ref(b).is_empty());
         let always = matches!(name.as_str(), "Source" | "ScriptGuid")
@@ -303,8 +340,10 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
         if !always && rustudio_core::doc::class_default(inst.class.as_str(), name.as_str()).as_ref() == Some(value) {
             continue;
         }
-        if matches!(value, Variant::Ref(_)) {
-            deferred.push((r, name.to_string()));
+        if let Variant::Ref(target) = value {
+            if !target.is_none() {
+                deferred.push((r, name.to_string()));
+            }
             continue;
         }
         match live_value(value, model) {
@@ -469,6 +508,9 @@ pub fn is_local_live_instance(doc: &Document, model: &LiveModel, reference: Ref)
     while let Some(instance) = doc.dom.get_by_ref(current) {
         if instance.parent().is_none() {
             return instance.class.as_str() == "Plugin";
+        }
+        if rustudio_core::doc::is_non_replicated_non_service(instance.class.as_str()) {
+            return true;
         }
         if instance.parent() == doc.dom.root_ref() {
             let class = instance.class.as_str();

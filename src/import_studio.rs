@@ -1631,21 +1631,9 @@ impl Editor {
     ) -> usize {
         use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Variant, Vector3};
 
-        let mut anim_saves_ref: Option<Ref> = None;
-        let mut get_anim_saves = |doc: &mut rustudio_core::doc::Document| -> Ref {
-            if let Some(r) = anim_saves_ref {
-                return r;
-            }
-            let r = if let Some(existing) = doc.find_child(rig_ref, "AnimSaves") {
-                existing
-            } else {
-                doc.insert(rig_ref, InstanceBuilder::new("Folder").with_name("AnimSaves"))
-            };
-            anim_saves_ref = Some(r);
-            r
-        };
-
-        let mut created_kfs: Vec<Ref> = Vec::new();
+        let mut tmp_dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("Folder"));
+        let tmp_root = tmp_dom.root_ref();
+        let mut built_kfs: Vec<Ref> = Vec::new();
         if matches!(fmt, "glb" | "gltf") {
             if let Ok(clips) = parse_gltf_animations(bytes, base_dir, None) {
                 for clip in clips {
@@ -1663,16 +1651,15 @@ impl Editor {
                     } else {
                         clip.name
                     };
-                    let parent = get_anim_saves(&mut self.game.doc);
-                    let kfs = self.game.doc.insert(
-                        parent,
+                    let kfs = tmp_dom.insert(
+                        tmp_root,
                         InstanceBuilder::new("KeyframeSequence")
                             .with_name(clip_name)
                             .with_property("Loop", true)
                             .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
                     );
                     for (fi, kf) in clip.frames.iter().enumerate() {
-                        let kf_ref = self.game.doc.insert(
+                        let kf_ref = tmp_dom.insert(
                             kfs,
                             InstanceBuilder::new("Keyframe")
                                 .with_name(if fi + 1 == clip.frames.len() { "End" } else { "Keyframe" })
@@ -1694,7 +1681,7 @@ impl Editor {
                                     cf.position.z * scale_ratio,
                                 );
                             }
-                            let pose_ref = self.game.doc.insert(
+                            let pose_ref = tmp_dom.insert(
                                 parent_ref,
                                 InstanceBuilder::new("Pose")
                                     .with_name(bone.name.clone())
@@ -1704,10 +1691,42 @@ impl Editor {
                             made_poses.push(pose_ref);
                         }
                     }
-                    created_kfs.push(kfs);
+                    built_kfs.push(kfs);
                 }
             }
-        } else if fmt == "fbx" {
+            if !built_kfs.is_empty() {
+                let anim_saves = if let Some(existing) = self.game.doc.find_child(rig_ref, "AnimSaves") {
+                    existing
+                } else {
+                    self.game.doc.insert(rig_ref, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+                };
+                let created_kfs = self.game.doc.paste_dom_groups(
+                    tmp_dom,
+                    vec![(built_kfs, anim_saves)],
+                    "Import embedded animations",
+                );
+                if let Some(&first_kfs) = created_kfs.first() {
+                    self.select_imported_clip(first_kfs);
+                }
+                return created_kfs.len();
+            }
+            return 0;
+        }
+        let mut anim_saves_ref: Option<Ref> = None;
+        let mut get_anim_saves = |doc: &mut rustudio_core::doc::Document| -> Ref {
+            if let Some(r) = anim_saves_ref {
+                return r;
+            }
+            let r = if let Some(existing) = doc.find_child(rig_ref, "AnimSaves") {
+                existing
+            } else {
+                doc.insert(rig_ref, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+            };
+            anim_saves_ref = Some(r);
+            r
+        };
+        let mut created_kfs: Vec<Ref> = Vec::new();
+        if fmt == "fbx" {
             if let Ok(sc) = rustudio_core::fbx_anim::read_skinned_bones(bytes) {
                 if !sc.times.is_empty() && !sc.bones.is_empty() {
                     let child_bones: Vec<(&str, Vec3)> = sc

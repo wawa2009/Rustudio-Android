@@ -88,6 +88,110 @@ fn encode_tagged(out: &mut Vec<u8>, schema: &Schema, value: &PropValue, compress
     encode_value(out,schema,ty,value,compress_content)
 }
 
+
+/// Encodes a `0x8d` (`packet_id::TERRAIN`) Team Create terrain chunk update frame,
+/// matching `replicator::terrain_packet` byte-for-byte.
+pub fn terrain(
+    id: u64,
+    streaming: bool,
+    chunks: &[crate::replicator::TerrainChunk],
+) -> Result<Vec<u8>, String> {
+    if chunks.len() > 4096 {
+        return Err("too many terrain chunks in one packet".into());
+    }
+    let mut raw = Vec::new();
+    let mut previous = [0i32; 3];
+    for chunk in chunks {
+        if chunk.size_log2 > 4 {
+            return Err("unsupported terrain chunk size".into());
+        }
+        let shift = u32::from(chunk.size_log2 + chunk.lod);
+        let mut deltas = [0i32; 3];
+        let mut width_bits: u8 = 0; // 0 = i8, 0x10 = i16, 0x20 = i32
+        for a in 0..3 {
+            let cur = chunk.origin[a] >> shift;
+            let d = cur.checked_sub(previous[a]).ok_or("terrain coordinate delta overflow")?;
+            deltas[a] = d;
+            previous[a] = cur;
+            if i8::try_from(d).is_err() {
+                if i16::try_from(d).is_ok() {
+                    width_bits = width_bits.max(0x10);
+                } else {
+                    width_bits = 0x20;
+                }
+            }
+        }
+        let header = ((chunk.lod & 3) << 6) | width_bits | (chunk.size_log2 & 15);
+        raw.push(header);
+        for d in deltas {
+            match width_bits {
+                0 => raw.push(d as i8 as u8),
+                0x10 => raw.extend_from_slice(&(d as i16).to_le_bytes()),
+                _ => raw.extend_from_slice(&d.to_le_bytes()),
+            }
+        }
+        if chunk.runs.is_empty() {
+            raw.push(1); // empty chunk
+        } else {
+            raw.push(0);
+            for run in &chunk.runs {
+                if run.length == 0 || run.length > 256 {
+                    return Err("terrain run length out of range (1..=256)".into());
+                }
+                let has_occ = run.occupancy != 255;
+                let has_extra = run.length > 1 || run.water > 0;
+                let flags = (run.material & 0x3f)
+                    | if has_occ { 0x40 } else { 0 }
+                    | if has_extra { 0x80 } else { 0 };
+                raw.push(flags);
+                if has_occ {
+                    raw.push(run.occupancy);
+                }
+                if run.length > 1 && run.water > 0 {
+                    return Err("terrain water run cannot have length > 1".into());
+                } else if run.length > 1 {
+                    raw.push((run.length - 1) as u8);
+                } else if run.water > 0 {
+                    raw.push(0);
+                    raw.push((run.water.saturating_sub(1).min(255)) as u8);
+                }
+            }
+        }
+        let box_count = u8::try_from(chunk.boxes.len()).map_err(|_| "too many terrain boxes")?;
+        raw.push(box_count);
+        for &(offset, extent) in &chunk.boxes {
+            for a in 0..3 {
+                raw.push((offset[a] & 15) | ((extent[a].saturating_sub(1) & 15) << 4));
+            }
+        }
+    }
+    let compressed = zstd::bulk::compress(&raw, 3).map_err(|e| format!("zstd compress terrain: {e}"))?;
+    let mut out = Vec::with_capacity(16 + compressed.len());
+    out.push(crate::replicator::packet_id::TERRAIN);
+    put_reference(&mut out, id);
+    if streaming {
+        out.push(chunks.first().and_then(|c| c.mode).unwrap_or(2));
+    }
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+pub fn has_class(schema: &Schema, class: &str) -> bool {
+    schema.classes.iter().any(|c| c.name == class)
+}
+
+pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
+    match (class, name) {
+        ("Model", "Scale") => "ScaleFactor",
+        ("WeldConstraint", "Part0") => "Part0Internal",
+        ("WeldConstraint", "Part1") => "Part1Internal",
+        ("WeldConstraint", "Enabled") => "State",
+        _ => wire_name(name),
+    }
+}
+
 pub fn wire_name(name: &str) -> &str {
     match name {
         "Attributes"=>"AttributesReplicate",
@@ -137,8 +241,8 @@ pub fn wire_name(name: &str) -> &str {
 fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
     use blake2::digest::{Update,VariableOutput};
     let bytes=match (ty,value) {
-        (0x06 | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
-        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes))=>Some(bytes.as_slice()),
+        (0x06 | 0x2e | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
+        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes) | PropValue::BinaryString(bytes))=>Some(bytes.as_slice()),
         _=>None,
     };
     if let Some(bytes)=bytes {
@@ -508,16 +612,12 @@ pub fn create_partial_with(
     let mut skipped=Vec::new();
     for (name,value) in props {
         let find=|n: &str| cls.props.iter().enumerate().find(|(_,p)| p.name==n);
-        let Some((pi,prop))=find(wire_name(name)).or_else(|| find(name)) else {
+        let Some((pi,prop))=find(wire_name_for(class, name)).or_else(|| find(name)) else {
             skipped.push((name.clone(),format!("{class}.{name} is not replicated by this server")));
             continue;
         };
         if pi>=255 {skipped.push((name.clone(),"Property index exceeds protocol range".into()));continue;}
-        // Any Ref-typed property in a NewObject, nil included, resets the
-        // session (0x104); as a property change after the create it is
-        // applied (live probes on a test place, 2026-11-21). Callers send
-        // references that way (live_sync defers them past every create).
-        if prop.ty==0x1c {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
+        if matches!(prop.ty, 0x1c | 0x45) {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
         let value=match prepare_value(prop.ty,value) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
         if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
@@ -554,7 +654,7 @@ pub fn create_partial_with(
     for (_,_,value,_) in encoded.iter().filter(|(_,ty,_,_)| *ty==0x06).chain(encoded.iter().filter(|(_,ty,_,_)| *ty!=0x06)) {
         append_shared(&mut out,value,sent);
     }
-    put_reference(&mut out, parent);
+    if parent == 0 { out.push(0); } else { put_reference(&mut out, parent); }
     out.push(0);
     Ok((out, skipped))
 }
@@ -1793,4 +1893,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn terrain_packet_roundtrip() {
+        use crate::replicator::{Decoder, RepOp, TerrainChunk, TerrainRun};
+        let chunks = vec![
+            TerrainChunk {
+                mode: Some(0),
+                origin: [16, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: vec![
+                    TerrainRun { length: 256, material: 2, occupancy: 255, water: 0 },
+                    TerrainRun { length: 256, material: 2, occupancy: 200, water: 0 },
+                    // Remaining 4096 - 512 = 3584 voxels as 14 runs of 256 Air
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                ],
+                boxes: vec![([0, 0, 0], [16, 16, 16])],
+            },
+            TerrainChunk {
+                mode: Some(0),
+                origin: [32, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: Vec::new(),
+                boxes: Vec::new(),
+            },
+        ];
+        let frame = terrain(0x42, true, &chunks).expect("encode terrain");
+        assert_eq!(frame[0], 0x8d);
+        let mut dec = Decoder::new();
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            RepOp::Terrain { id, chunks: out } => {
+                assert_eq!(*id, 0x42);
+                assert_eq!(out.len(), 2);
+                assert_eq!(out[0].origin, [16, 0, -32]);
+                assert_eq!(out[0].runs.len(), 16);
+                assert_eq!(out[0].runs[0].material, 2);
+                assert_eq!(out[0].runs[1].occupancy, 200);
+                assert_eq!(out[0].boxes, vec![([0, 0, 0], [16, 16, 16])]);
+                assert_eq!(out[1].origin, [32, 0, -32]);
+                assert!(out[1].runs.is_empty());
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
 }

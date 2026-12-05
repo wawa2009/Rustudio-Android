@@ -545,7 +545,7 @@ impl Editor {
             // Dragging near the top or bottom edge scrolls the list.
             if dragging {
                 let clip = ui.clip_rect();
-                if let Some(p) = ui.ctx().pointer_hover_pos() {
+                if let Some(p) = ui.ctx().pointer_latest_pos() {
                     if clip.x_range().contains(p.x) {
                         if p.y < clip.min.y + AUTO_SCROLL_EDGE && p.y > clip.min.y - AUTO_SCROLL_EDGE {
                             ui.scroll_with_delta(Vec2::new(0.0, 6.0));

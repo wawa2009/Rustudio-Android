@@ -1043,9 +1043,8 @@ public class RustudioActivity extends NativeActivity {
                     pickedRoot.mkdirs();
                     pruneOldPickedDirs(pickedRoot, 60);
                     String batchTag = String.valueOf(System.currentTimeMillis());
-                    String[] copyError = new String[1];
                     for (int i = 0; i < uris.size(); i++) {
-                        File copied = copyUriToPickedCache(uris.get(i), pickedRoot, batchTag, i, copyError);
+                        File copied = copyUriToPickedCache(uris.get(i), pickedRoot, batchTag, i);
                         if (copied != null) {
                             if (joined.length() > 0) {
                                 joined.append('\n');
@@ -1053,31 +1052,18 @@ public class RustudioActivity extends NativeActivity {
                             joined.append(copied.getAbsolutePath());
                         }
                     }
-                    if (joined.length() == 0 && copyError[0] != null) {
-                        String cleanErr = copyError[0].replace('\n', ' ').replace('\r', ' ');
-                        nativeOnSafDocumentOpened("ERR:" + cleanErr);
-                    } else if (joined.length() == 0) {
-                        nativeOnSafDocumentOpened("ERR:Failed to copy selected document");
-                    } else {
-                        nativeOnSafDocumentOpened(joined.toString());
-                    }
+                    nativeOnSafDocumentOpened(joined.toString());
                 }
             }, "rustudio-saf-copy").start();
         }
     }
 
-    private File copyUriToPickedCache(Uri uri, File pickedRoot, String batchTag, int index, String[] errorOut) {
+    private File copyUriToPickedCache(Uri uri, File pickedRoot, String batchTag, int index) {
         if (uri == null) {
-            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
-                errorOut[0] = "Selected document URI is null";
-            }
             return null;
         }
         ContentResolver resolver = getContentResolver();
         if (resolver == null) {
-            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
-                errorOut[0] = "ContentResolver unavailable";
-            }
             return null;
         }
         String fileName = queryDisplayName(resolver, uri);
@@ -1117,13 +1103,6 @@ public class RustudioActivity extends NativeActivity {
         try (InputStream in = resolver.openInputStream(uri);
              FileOutputStream out = new FileOutputStream(dest)) {
             if (in == null) {
-                if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
-                    errorOut[0] = "Unable to open input stream for selected document";
-                }
-                try {
-                    dest.delete();
-                } catch (Throwable ignored) {
-                }
                 return null;
             }
             byte[] buf = new byte[65536];
@@ -1133,15 +1112,10 @@ public class RustudioActivity extends NativeActivity {
             }
             out.flush();
             return dest;
-        } catch (Throwable e) {
+        } catch (Throwable t) {
             try {
                 dest.delete();
             } catch (Throwable ignored) {
-            }
-            if (errorOut != null && errorOut.length > 0 && errorOut[0] == null) {
-                errorOut[0] = (e.getMessage() != null && !e.getMessage().isEmpty())
-                        ? e.getMessage()
-                        : e.getClass().getSimpleName();
             }
             return null;
         }

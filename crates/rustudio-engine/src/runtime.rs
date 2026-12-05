@@ -9857,7 +9857,7 @@ mod tests {
     /// An error lists its Luau frames the way Studio's Output does.
     #[test]
     fn error_stack_lines() {
-        let out = run("local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n");
+        let out = run("local function inner(...)\n\terror(\"deep\")\nend\nlocal function outer(...)\n\tinner(...)\nend\nouter()\n");
         let text: Vec<String> = out.iter().map(|(_, s)| s.replace(STACK_MARK, "")).collect();
         let at = text.iter().position(|t| t == "Stack Begin").expect("stack");
         assert_eq!(

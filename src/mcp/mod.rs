@@ -24,12 +24,15 @@
 
 pub mod bridge;
 mod exec;
+mod exec_extra;
 pub mod project_apply;
 pub mod server;
 pub mod sessions;
 pub mod settings;
 pub mod tools;
+pub mod tools_extra;
 pub mod tree;
+pub mod tunnel;
 pub mod ui;
 
 use std::collections::VecDeque;
@@ -162,6 +165,7 @@ pub struct Mcp {
     /// Calls waiting for the person: (job, activity id, asked at).
     pub(crate) confirm: VecDeque<(Job, u64, Instant)>,
     pub panel_open: bool,
+    pub tunnel: Option<tunnel::PublicTunnel>,
     pub tab: ui::Tab,
     pub output: OutputMirror,
     next_id: u64,
@@ -191,6 +195,7 @@ impl Default for Mcp {
             pending: Vec::new(),
             confirm: VecDeque::new(),
             panel_open: false,
+            tunnel: None,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
             next_id: 1,
@@ -263,6 +268,24 @@ impl Mcp {
                 self.error = Some(format!("Could not save the MCP settings: {e}"));
             }
         }
+    }
+
+    pub fn toggle_public_tunnel(&mut self) {
+        if self.tunnel.is_some() {
+            self.tunnel = None;
+            return;
+        }
+        if let Some(port) = self.port() {
+            if !self.settings.require_token {
+                self.settings.require_token = true;
+                self.save_settings();
+            }
+            self.tunnel = Some(tunnel::PublicTunnel::start(port));
+        }
+    }
+
+    pub fn tunnel_state(&self) -> tunnel::TunnelState {
+        self.tunnel.as_ref().map(|t| t.snapshot()).unwrap_or_default()
     }
 
     pub fn port(&self) -> Option<u16> {

@@ -70,9 +70,12 @@ fn is_always_on_top(d: &Document, a: Ref) -> bool {
     if boolp(d, a, "AlwaysOnTop", false) {
         return true;
     }
-    let always_val = doc::enum_item_by_name("AdornShading", "AlwaysOnTop")
-        .map(|(_, v)| v)
-        .unwrap_or(4);
+    static ALWAYS_VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let always_val = *ALWAYS_VAL.get_or_init(|| {
+        doc::enum_item_by_name("AdornShading", "AlwaysOnTop")
+            .map(|(_, v)| v)
+            .unwrap_or(4)
+    });
     enum_u32(d.prop(a, "Shading")) == Some(always_val)
 }
 
@@ -81,6 +84,11 @@ fn then(a: &Xform, b: &Xform) -> Xform {
 }
 
 impl Gui {
+    /// Journal-maintained list of active 3D adornment instances (Workspace + CoreGui).
+    pub fn adorn_refs(&self) -> &std::collections::HashSet<Ref> {
+        &self.adorn_roots
+    }
+
     /// Adornments the scripts made, under the LocalPlayer's PlayerGui and in
     /// Workspace (found with `sync_roots`' scan: `adorn_roots`).
     pub(super) fn draw_adornments(&mut self, d: &Document, cam: &Camera, rect: Rect, painter: &egui::Painter) {
@@ -278,13 +286,22 @@ impl Gui {
                         if !axes.contains(flag) {
                             continue;
                         }
-                        let pts: Vec<Pos2> = (0..=64)
-                            .filter_map(|i| {
-                                let t = i as f32 / 64.0 * std::f32::consts::TAU;
-                                proj(cf.apply((u * t.cos() + v * t.sin()) * radius))
-                            })
-                            .collect();
-                        painter.add(Shape::line(pts, Stroke::new(1.0, c)));
+                        let ring_stroke = Stroke::new(2.5, c);
+                        let mut seg: Vec<Pos2> = Vec::with_capacity(48);
+                        const RING_STEPS: usize = 40;
+                        for i in 0..=RING_STEPS {
+                            let t = i as f32 / RING_STEPS as f32 * std::f32::consts::TAU;
+                            if let Some(p) = proj(cf.apply((u * t.cos() + v * t.sin()) * radius)) {
+                                seg.push(p);
+                            } else if seg.len() >= 2 {
+                                painter.add(Shape::line(std::mem::take(&mut seg), ring_stroke));
+                            } else {
+                                seg.clear();
+                            }
+                        }
+                        if seg.len() >= 2 {
+                            painter.add(Shape::line(seg, ring_stroke));
+                        }
                         let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
                         sphere(cf.apply(spot * radius), HANDLE_R, c);
                         sphere(cf.apply(-spot * radius), HANDLE_R, c);

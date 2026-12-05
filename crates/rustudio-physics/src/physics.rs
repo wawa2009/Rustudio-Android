@@ -364,16 +364,19 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         let id = mesh_id_prop(doc, r);
         let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
             .unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        // A MeshPart (anchored or moving) collides with the convex pieces
-        // stored in its inline PhysicalConfigData (CSGPHS), at the fidelity
-        // they were made for, so map meshes get exact convex collision on
-        // frame 0 without waiting for HTTP mesh downloads.
-        fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
-                let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
-                piece_scale = crate::physics_mesh::scale(initial, size);
+        // A moving MeshPart collides as Studio's physics does: with the
+        // convex pieces stored in its PhysicalConfigData, at the fidelity
+        // they were made for (a place file doesn't save CollisionFidelity
+        // for MeshParts: Studio takes it from the blob, so a Box blob is a
+        // box). Anchored ones keep the decomposition of the mesh for now.
+        if !anchored {
+            fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
+            if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
+                if p.fidelity == fid && pid != 0 {
+                    pieces = pid;
+                    let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
+                    piece_scale = crate::physics_mesh::scale(initial, size);
+                }
             }
         }
         (
@@ -1365,7 +1368,6 @@ pub struct Physics {
     /// teleports.
     union_offsets: HashMap<rp::ColliderHandle, rp::Pose>,
     mesh_checked: Option<std::time::Instant>,
-    mesh_gen_seen: u64,
     controller: KinematicCharacterController,
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
@@ -1610,7 +1612,6 @@ impl Physics {
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
             mesh_checked: None,
-            mesh_gen_seen: 0,
             controller,
             gravity,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
@@ -2315,92 +2316,6 @@ impl Physics {
         }
     }
 
-    /// Whether any solid `mesh_pending` collider intersects the vertical spawn column
-    /// around `pos` down to `pos.y - max_drop`.
-    pub fn has_pending_mesh_in_column(&self, pos: Vec3, max_drop: f32) -> bool {
-        if self.mesh_pending.is_empty() {
-            return false;
-        }
-        let lo = Vec3::new(pos.x - 1.5, pos.y - max_drop, pos.z - 1.5);
-        let hi = Vec3::new(pos.x + 1.5, pos.y + 2.0, pos.z + 1.5);
-        let col = rp::Aabb::new(rv(lo), rv(hi));
-        let qp = self
-            .world
-            .query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors());
-        for (h, co) in qp.intersect_aabb_conservative(col) {
-            if let Some(r) = self.by_collider.get(&h) {
-                if self.mesh_pending.contains_key(r) {
-                    let b = co.compute_aabb();
-                    if b.mins.x < hi.x
-                        && b.maxs.x > lo.x
-                        && b.mins.y < hi.y
-                        && b.maxs.y > lo.y
-                        && b.mins.z < hi.z
-                        && b.maxs.z > lo.z
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Whether any solid part currently marked unstreamed intersects the vertical
-    /// spawn column beneath `pos` down to `pos.y - max_drop`.
-    pub fn has_unstreamed_floor_below(&self, pos: Vec3, max_drop: f32) -> bool {
-        if !self.link.has_unstreamed() {
-            return false;
-        }
-        let lo = Vec3::new(pos.x - 1.5, pos.y - max_drop, pos.z - 1.5);
-        let hi = Vec3::new(pos.x + 1.5, pos.y + 2.0, pos.z + 1.5);
-        let col = rp::Aabb::new(rv(lo), rv(hi));
-        let qp = self
-            .world
-            .query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors());
-        for (h, co) in qp.intersect_aabb_conservative(col) {
-            if let Some(r) = self.by_collider.get(&h) {
-                if self.link.is_unstreamed(r) {
-                    let b = co.compute_aabb();
-                    if b.mins.x < hi.x
-                        && b.maxs.x > lo.x
-                        && b.mins.y < hi.y
-                        && b.maxs.y > lo.y
-                        && b.mins.z < hi.z
-                        && b.maxs.z > lo.z
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Whether a solid collider exists within `max_drop` studs beneath `pos`,
-    /// ignoring `own` parts and parts hidden from the player.
-    pub fn has_solid_floor_below<S: std::hash::BuildHasher>(
-        &self,
-        pos: Vec3,
-        max_drop: f32,
-        own: &std::collections::HashSet<Ref, S>,
-    ) -> bool {
-        let not_own = |h: rp::ColliderHandle, _: &rp::Collider| {
-            !self
-                .by_collider
-                .get(&h)
-                .is_some_and(|r| own.contains(r) || self.link.hides_part(r))
-        };
-        let qp = self.world.query_pipeline_with_filter(
-            rp::QueryFilter::default()
-                .exclude_sensors()
-                .groups(self.interaction(&self.char_group))
-                .predicate(&not_own),
-        );
-        qp.cast_ray(&rp::Ray::new(rv(pos), rv(-Vec3::Y)), max_drop, true)
-            .is_some()
-    }
-
     /// Applies what changed in the document since the last sync: moved
     /// parts are teleported, anything else rebuilds just their assemblies.
     pub fn sync(&mut self, doc: &mut Document) {
@@ -2420,31 +2335,26 @@ impl Physics {
             }
             doc::Marks::Some(m) => m,
         };
-        // Decompositions that finished since (or new mesh assets arrived): rebuild those parts.
-        if !self.mesh_pending.is_empty() {
-            let mesh_gen = rustudio_core::assets::mesh_generation();
-            let gen_advanced = mesh_gen != self.mesh_gen_seen;
-            if gen_advanced
-                || self
-                    .mesh_checked
-                    .is_none_or(|t| t.elapsed().as_secs_f32() > 0.25)
-            {
-                self.mesh_gen_seen = mesh_gen;
-                self.mesh_checked = Some(std::time::Instant::now());
-                let done: Vec<Ref> = self
-                    .mesh_pending
-                    .iter()
-                    .filter(|(_, (id, fid))| {
-                        let lk = crate::collision::hulls(id, *fid);
-                        !matches!(lk, crate::collision::Lookup::Pending)
-                            && !crate::collision::is_missing(id, *fid)
-                    })
-                    .map(|(r, _)| *r)
-                    .collect();
-                for r in done {
-                    self.mesh_pending.remove(&r);
-                    self.queued.insert(r);
-                }
+        // Decompositions that finished since: rebuild those parts with them.
+        if !self.mesh_pending.is_empty()
+            && self
+                .mesh_checked
+                .is_none_or(|t| t.elapsed().as_secs_f32() > 0.25)
+        {
+            self.mesh_checked = Some(std::time::Instant::now());
+            let done: Vec<Ref> = self
+                .mesh_pending
+                .iter()
+                .filter(|(_, (id, fid))| {
+                    let lk = crate::collision::hulls(id, *fid);
+                    !matches!(lk, crate::collision::Lookup::Pending)
+                        && !crate::collision::is_missing(id, *fid)
+                })
+                .map(|(r, _)| *r)
+                .collect();
+            for r in done {
+                self.mesh_pending.remove(&r);
+                self.queued.insert(r);
             }
         }
         if marks.is_empty() && self.queued.is_empty() {
@@ -3693,9 +3603,6 @@ impl Physics {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
-            if b.is_sleeping() {
-                continue;
-            }
             let v = gv(b.linvel());
             for r in &a.parts {
                 out.insert(*r, v);
@@ -3705,9 +3612,6 @@ impl Physics {
             let Some(b) = self.world.bodies.get(h.body) else {
                 continue;
             };
-            if b.is_sleeping() {
-                continue;
-            }
             let v = gv(b.linvel());
             for p in &h.parts {
                 out.insert(p.part, v);
@@ -4310,10 +4214,10 @@ impl Physics {
                 };
                 if changed {
                     doc.mark_prop(*r, cframe);
-                    out.moved.push((*r, xf));
                 } else {
                     same += 1;
                 }
+                out.moved.push((*r, xf));
             }
         }
         rustudio_core::bench::add("ph_publish_unchanged", 0.0, same);

@@ -1252,7 +1252,7 @@ impl CloudApi {
                     let s = get_str(&["action", "Action"]);
                     if s.is_empty() { "Edit".to_string() } else { s }
                 };
-                if subject_id != 0 || !name.is_empty() {
+                if subject_id != 0 {
                     out.push(UniverseCollaborator {
                         subject_type,
                         subject_id,
@@ -1510,6 +1510,9 @@ impl CloudApi {
                     let msg = parse_roblox_error_msg(&text)
                         .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
                     last_err = msg;
+                    if !matches!(status, 404 | 405 | 501) {
+                        break;
+                    }
                 }
                 Err(e) => {
                     last_err = e.to_string();
@@ -1675,12 +1678,24 @@ impl CloudApi {
         )
     }
 
-    /// Reads the experience's configuration (`GET {develop}/v1/universes/{universe_id}/configuration`).
+    /// Reads the experience's configuration (`GET {develop}/v1/universes/{universe_id}/configuration`),
+    /// merging `permissions` from `v2` when omitted by `v1` (e.g. `IsThirdPartyPurchaseAllowed`).
     pub fn get_universe_config(&self, universe_id: u64) -> Result<serde_json::Value> {
-        self.get_json(
+        let mut cfg = self.get_json(
             &format!("{}/v1/universes/{universe_id}/configuration", self.ep.develop),
             "universe configuration",
-        )
+        )?;
+        if cfg.get("permissions").is_none() {
+            if let Ok(v2) = self.get_json(
+                &format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop),
+                "universe configuration v2",
+            ) {
+                if let (Some(dst), Some(perms)) = (cfg.as_object_mut(), v2.get("permissions").cloned()) {
+                    dst.insert("permissions".into(), perms);
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     /// Updates the experience's configuration by sending ONLY the fields present in `patch`
@@ -1826,6 +1841,15 @@ fn upload_asset_with_data(
         let detail = error_message(&body).unwrap_or(body);
         Err(error(format!("HTTP {status}: {}", detail.trim())))
     };
+    // Uploading `assetType: "Model"` via Open Cloud v1 always creates a Package
+    // (which regular accounts cannot distribute on Creator Store). For `.rbxm`/`.rbxmx`
+    // models/kits, try `Data/Upload.ashx?type=Model` first so it publishes as a standard
+    // distributable Model, falling back to v1 if needed.
+    if asset_type == "Model" && matches!(mime, "model/x-rbxm" | "model/x-rbxmx" | "application/octet-stream") {
+        if let Ok(id) = upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
+            return Ok(id);
+        }
+    }
     let url = format!("{apis}{ASSETS_PATH}");
     let (status, text) = session
         .send_csrf_with_timeout("POST", &url, &content_type, &body, Some(Duration::from_secs(120)))
@@ -1890,6 +1914,50 @@ pub fn upload_animation_legacy(
         group_id,
         bytes,
     )
+}
+
+fn upload_model_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    let mut url = format!(
+        "{data_base}/Data/Upload.ashx?assetid=0&type=Model&name={}&description={}&ispublic=False&allowComments=True",
+        url_encode_query(display_name),
+        url_encode_query(description),
+    );
+    if let Some(gid) = group_id {
+        url.push_str(&format!("&groupId={gid}"));
+    }
+    let (status, text) = session
+        .send_csrf_with_timeout("POST", &url, "application/octet-stream", bytes, Some(Duration::from_secs(120)))
+        .map_err(|e| Error::new(format!("Model legacy upload failed: {}", e.0)))?;
+    if !(200..300).contains(&status) {
+        let detail = error_message(&text).unwrap_or(text);
+        return Err(Error::new(format!("Model legacy upload HTTP {status}: {}", detail.trim())));
+    }
+    let trimmed = text.trim();
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id > 0 {
+            return Ok(id);
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(id) = v
+            .get("AssetId")
+            .or_else(|| v.get("assetId"))
+            .or_else(|| v.get("id"))
+            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+        {
+            if id > 0 {
+                return Ok(id);
+            }
+        }
+    }
+    Err(Error::new("Model legacy upload returned no valid assetId"))
 }
 
 fn upload_animation_legacy_at(
@@ -2038,7 +2106,7 @@ pub(crate) fn upload_place(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Place Publishing: completed operation has no valid revisionId"))?;
-    if operation.pointer("/response/isPublished").and_then(Value::as_bool) != Some(published) {
+    if operation.pointer("/response/isPublished").and_then(Value::as_bool).unwrap_or(false) != published {
         return Err(Error::new(format!(
             "Place Publishing: revision {version} did not confirm isPublished={published}"
         )));
@@ -2407,6 +2475,7 @@ impl PlaceCache {
             let mut new_place_name = None;
             if is_root
                 && !is_placeholder_place_name(exp_name)
+                && is_placeholder_place_name(&entry.origin.name)
                 && entry.origin.name != exp_name
             {
                 entry.origin.name = exp_name.to_string();

@@ -66,8 +66,42 @@ pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec
     if top.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
+    // Clone selected roots into a clean temporary DOM and strip `PackageLink`
+    // descendants so published kits/models upload as standard distributable
+    // Models rather than restricted Packages.
+    let mut temp = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    let temp_root = temp.root_ref();
+    fn copy_without_package_links(
+        src: &rbx_dom_weak::WeakDom,
+        r: Ref,
+        dst: &mut rbx_dom_weak::WeakDom,
+        parent: Ref,
+    ) -> Option<Ref> {
+        let inst = src.get_by_ref(r)?;
+        if inst.class.as_str() == "PackageLink" {
+            return None;
+        }
+        let mut builder = rbx_dom_weak::InstanceBuilder::new(inst.class).with_name(inst.name.clone());
+        for (&k, v) in &inst.properties {
+            builder = builder.with_property(k, v.clone());
+        }
+        let nr = dst.insert(parent, builder);
+        for &ch in inst.children() {
+            copy_without_package_links(src, ch, dst, nr);
+        }
+        Some(nr)
+    }
+    let mut out_roots = Vec::with_capacity(top.len());
+    for r in top {
+        if let Some(nr) = copy_without_package_links(&doc.dom, r, &mut temp, temp_root) {
+            out_roots.push(nr);
+        }
+    }
+    if out_roots.is_empty() {
+        return Err("No valid instances to serialize.".into());
+    }
     let mut bytes = Vec::new();
-    rbx_binary::to_writer(&mut bytes, &doc.dom, &top)
+    rbx_binary::to_writer(&mut bytes, &temp, &out_roots)
         .map_err(|e| format!("Serialization failed: {e}"))?;
     Ok(bytes)
 }
@@ -141,6 +175,7 @@ struct GraphDragState {
 /// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
 pub struct AnimEditorState {
     pub anim_open: bool,
+    pub floating_moon_open: bool,
     pub plugin_popup_dismissed: bool,
     pub mode: AnimViewMode,
     pub setup_open: bool,
@@ -218,6 +253,33 @@ pub struct AnimEditorState {
     cached_kfs: Option<((u64, u64, u64, Ref), Rc<Vec<KeyframeData>>)>,
     cached_tree: Option<((u64, u64, Ref, u64), Rc<Vec<JointTreeRow>>)>,
     cached_sel_rig: Option<((u64, u64, Vec<Ref>), Option<Ref>)>,
+    // Camera & VFX Timeline Tracks (RuANIMATOR)
+    pub(crate) cam_vfx_drawer_open: bool,
+    pub(crate) cam_track_preview: bool,
+    pub(crate) cam_keyframes: Vec<CamKeyframe>,
+    pub(crate) vfx_selected: Option<Ref>,
+    pub(crate) vfx_keyframes: Vec<VfxKeyframe>,
+    pub(crate) vfx_draft_enabled: bool,
+    pub(crate) vfx_draft_intensity: f32,
+    pub(crate) vfx_draft_range: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CamKeyframe {
+    pub time: f32,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VfxKeyframe {
+    pub target: Ref,
+    pub time: f32,
+    pub enabled: bool,
+    pub intensity: f32,
+    pub range: f32,
 }
 
 impl AnimEditorState {
@@ -248,12 +310,23 @@ impl AnimEditorState {
     pub fn has_active_rig(&self) -> bool {
         self.rig_ref.is_some()
     }
+
+    /// Releases transient timeline/rig UI caches to reduce peak RAM during Playtest startup.
+    pub fn clear_transient_caches(&mut self) {
+        self.cached_rigs = None;
+        self.cached_clips = None;
+        self.cached_joints = None;
+        self.cached_kfs = None;
+        self.cached_tree = None;
+        self.cached_sel_rig = None;
+    }
 }
 
 impl Default for AnimEditorState {
     fn default() -> Self {
         Self {
             anim_open: false,
+            floating_moon_open: false,
             plugin_popup_dismissed: false,
             mode: AnimViewMode::Clip,
             setup_open: false,
@@ -321,6 +394,14 @@ impl Default for AnimEditorState {
             cached_kfs: None,
             cached_tree: None,
             cached_sel_rig: None,
+            cam_vfx_drawer_open: false,
+            cam_track_preview: true,
+            cam_keyframes: Vec::new(),
+            vfx_selected: None,
+            vfx_keyframes: Vec::new(),
+            vfx_draft_enabled: true,
+            vfx_draft_intensity: 20.0,
+            vfx_draft_range: 16.0,
         }
     }
 }
@@ -3045,8 +3126,127 @@ impl Editor {
             &self.ui.anim.muted_joints,
             self.ui.anim.rest_root,
         );
+        self.apply_cam_and_vfx_tracks();
         self.bump_cached_kfs_journal();
         self.game.scene.sync(&mut self.game.doc);
+    }
+
+    /// Evaluates RuANIMATOR's Camera Track (position, yaw, pitch, FOV) and VFX Track
+    /// (ParticleEmitter, Fire, Smoke, Sparkles, Beam, Trail, Lights, Highlight, Sound)
+    /// at the current playhead time `self.ui.anim.time`.
+    fn apply_cam_and_vfx_tracks(&mut self) {
+        let t = self.ui.anim.time;
+        // 1. Camera Track evaluation
+        if self.ui.anim.cam_track_preview && !self.ui.anim.cam_keyframes.is_empty() {
+            let keys = &self.ui.anim.cam_keyframes;
+            let (pos, yaw, pitch, fov) = if keys.len() == 1 || t <= keys[0].time {
+                let k = &keys[0];
+                (k.pos, k.yaw, k.pitch, k.fov)
+            } else if t >= keys[keys.len() - 1].time {
+                let k = &keys[keys.len() - 1];
+                (k.pos, k.yaw, k.pitch, k.fov)
+            } else {
+                let mut idx = 0;
+                for i in 0..keys.len() - 1 {
+                    if t >= keys[i].time && t <= keys[i + 1].time {
+                        idx = i;
+                        break;
+                    }
+                }
+                let a = &keys[idx];
+                let b = &keys[idx + 1];
+                let span = (b.time - a.time).max(1e-5);
+                let alpha = ((t - a.time) / span).clamp(0.0, 1.0);
+                // Smoothstep easing for cinematic camera transitions
+                let s = alpha * alpha * (3.0 - 2.0 * alpha);
+                let pos = a.pos.lerp(b.pos, s);
+                // Shortest-angle yaw interpolation
+                let mut dyaw = (b.yaw - a.yaw) % std::f32::consts::TAU;
+                if dyaw > std::f32::consts::PI { dyaw -= std::f32::consts::TAU; }
+                if dyaw < -std::f32::consts::PI { dyaw += std::f32::consts::TAU; }
+                let yaw = a.yaw + dyaw * s;
+                let pitch = a.pitch + (b.pitch - a.pitch) * s;
+                let fov = (a.fov + (b.fov - a.fov) * s).clamp(1.0, 120.0);
+                (pos, yaw, pitch, fov)
+            };
+            self.game.cam.pos = pos;
+            self.game.cam.yaw = yaw;
+            self.game.cam.pitch = pitch;
+            self.game.cam.fov_deg = fov;
+            self.game.cam.focus = pos + self.game.cam.forward() * 16.0;
+            self.plugin_ui.sync_camera_fov(fov);
+        }
+
+        // 2. VFX Track evaluation
+        if !self.ui.anim.vfx_keyframes.is_empty() {
+            let mut targets: Vec<Ref> = Vec::new();
+            for k in &self.ui.anim.vfx_keyframes {
+                if !targets.contains(&k.target) && self.game.doc.exists(k.target) {
+                    targets.push(k.target);
+                }
+            }
+            let mut edits: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+            for tgt in targets {
+                let Some(cls) = self.game.doc.class_of(tgt) else { continue };
+                let mut klist: Vec<&VfxKeyframe> = self.ui.anim.vfx_keyframes.iter().filter(|k| k.target == tgt).collect();
+                klist.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if klist.is_empty() { continue; }
+                let (en, inten, rng) = if klist.len() == 1 || t <= klist[0].time {
+                    (klist[0].enabled, klist[0].intensity, klist[0].range)
+                } else if t >= klist[klist.len() - 1].time {
+                    let last = klist[klist.len() - 1];
+                    (last.enabled, last.intensity, last.range)
+                } else {
+                    let mut idx = 0;
+                    for i in 0..klist.len() - 1 {
+                        if t >= klist[i].time && t <= klist[i + 1].time {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    let a = klist[idx];
+                    let b = klist[idx + 1];
+                    let alpha = ((t - a.time) / (b.time - a.time).max(1e-5)).clamp(0.0, 1.0);
+                    (a.enabled, a.intensity + (b.intensity - a.intensity) * alpha, a.range + (b.range - a.range) * alpha)
+                };
+                match cls.as_str() {
+                    "ParticleEmitter" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Rate"), Variant::Float32(inten.max(0.0))));
+                        edits.push((tgt, ustr("TimeScale"), Variant::Float32(rng.clamp(0.0, 10.0))));
+                    }
+                    "Fire" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Heat"), Variant::Float32(inten.clamp(-25.0, 25.0))));
+                        edits.push((tgt, ustr("Size"), Variant::Float32(rng.clamp(2.0, 30.0))));
+                    }
+                    "Smoke" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Opacity"), Variant::Float32(inten.clamp(0.0, 1.0))));
+                        edits.push((tgt, ustr("Size"), Variant::Float32(rng.clamp(0.1, 100.0))));
+                    }
+                    "PointLight" | "SpotLight" | "SurfaceLight" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Brightness"), Variant::Float32(inten.clamp(0.0, 40.0))));
+                        edits.push((tgt, ustr("Range"), Variant::Float32(rng.clamp(0.0, 60.0))));
+                    }
+                    "Highlight" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("FillTransparency"), Variant::Float32(inten.clamp(0.0, 1.0))));
+                    }
+                    "Sound" => {
+                        edits.push((tgt, ustr("Playing"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Volume"), Variant::Float32(inten.clamp(0.0, 10.0))));
+                    }
+                    _ => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                    }
+                }
+            }
+            if !edits.is_empty() {
+                self.game.doc.set_props("RuANIMATOR VFX Preview", edits, Some("ruanim_vfx_preview".into()));
+            }
+        }
     }
 
     /// Snapshots the active rig's rest pose before a 3D gizmo or part drag mutates any limb `CFrame`.
@@ -3058,8 +3258,8 @@ impl Editor {
         if self.ui.anim.active_pose_rig == Some(rig_r) || !self.game.doc.exists(rig_r) {
             return;
         }
-        let rig = Rig::read(&self.game.doc, rig_r);
-        if parts.iter().any(|p| rig.joints.iter().any(|j| j.part1 == *p)) {
+        let joints = self.anim_cached_joints(rig_r);
+        if parts.iter().any(|p| joints.iter().any(|j| j.part1 == *p)) {
             self.ensure_pose_snapshot(rig_r);
         }
     }
@@ -3684,9 +3884,7 @@ impl Editor {
                         pub_dlg.status = PublishStatus::Error("Upload thread disconnected.".into());
                         ctx.request_repaint();
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
         }
@@ -3825,6 +4023,10 @@ impl Editor {
             } else {
                 self.ui.anim.playing = false;
             }
+        }
+
+        if self.ui.anim.floating_moon_open {
+            self.floating_moon_animator_ui(ctx);
         }
 
         // 3. Animation Editor is now hosted as a dockable Tab::AnimEditor (Bottom by default,
@@ -4199,6 +4401,241 @@ impl Editor {
         }
     }
 
+    /// Floating, touch-friendly Moon / Eclipse-style Animator window over the 3D viewport.
+    /// Keeps the default docked RuANIMATOR available while providing large touch targets,
+    /// floating timeline scrubbing, quick +Keyframe / -Delete / Copy / Paste / Reset Pose,
+    /// and a compact Rig + Clip + Joint picker that never covers the whole screen.
+    fn floating_moon_animator_ui(&mut self, ctx: &egui::Context) {
+        self.sync_anim_selection();
+        if self.ui.anim.playing {
+            ctx.request_repaint();
+        }
+        let mut open = self.ui.anim.floating_moon_open;
+        let screen = ctx.content_rect();
+        let w = (screen.width() * 0.78).clamp(320.0, 560.0);
+        let h = 236.0f32.min((screen.height() - 90.0).max(180.0));
+        let pal = anim_pal();
+
+        egui::Window::new("Animator · Floating")
+            .id(egui::Id::new("rustudio_floating_moon_animator"))
+            .open(&mut open)
+            .default_size(Vec2::new(w, h))
+            .default_pos(Pos2::new(
+                (screen.center().x - w * 0.5).max(screen.min.x + 8.0),
+                (screen.max.y - h - 36.0).max(screen.min.y + 44.0),
+            ))
+            .resizable(true)
+            .collapsible(true)
+            .show(ctx, |ui| {
+                let rigs = self.anim_cached_rigs();
+                let rig_r = self.ui.anim.rig_ref;
+                let clips = self.anim_cached_clips(rig_r);
+                let clip_r = self.ui.anim.clip_ref;
+
+                // Row 1: Rig + Clip + New Clip + Auto-Key
+                ui.horizontal_wrapped(|ui| {
+                    let rig_label = rig_r
+                        .and_then(|r| self.game.doc.dom.get_by_ref(r))
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "Select Rig".into());
+                    egui::ComboBox::from_id_salt("float_anim_rig")
+                        .selected_text(rig_label)
+                        .width(108.0)
+                        .show_ui(ui, |ui| {
+                            for (r, name) in rigs.iter() {
+                                if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
+                                    self.stop_anim_preview();
+                                    self.ui.anim.rig_ref = Some(*r);
+                                    self.ui.anim.clip_ref = None;
+                                    self.ui.anim.selected_joint = None;
+                                }
+                            }
+                        });
+
+                    let clip_label = clip_r
+                        .and_then(|c| self.game.doc.dom.get_by_ref(c))
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "Select Clip".into());
+                    egui::ComboBox::from_id_salt("float_anim_clip")
+                        .selected_text(clip_label)
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for (c, name) in clips.iter() {
+                                if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
+                                    self.ui.anim.clip_ref = Some(*c);
+                                    self.ui.anim.time = 0.0;
+                                    self.ui.anim.ping_pong_reverse = false;
+                                    self.sync_timeline_to_clip(*c);
+                                    if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
+                                        self.ui.anim.looping = l;
+                                    }
+                                    if let Some(rr) = rig_r {
+                                        self.apply_live_pose(rr, *c);
+                                    }
+                                }
+                            }
+                        });
+
+                    if let Some(rr) = rig_r {
+                        if ui.add_sized([74.0, 32.0], egui::Button::new("+ Clip")).clicked() {
+                            self.create_new_clip(rr);
+                        }
+                    }
+
+                    let auto_btn = egui::Button::new(if self.ui.anim.auto_key { "AutoKey: ON" } else { "AutoKey" })
+                        .fill(if self.ui.anim.auto_key { pal.anim_accent } else { pal.panel });
+                    if ui.add_sized([82.0, 32.0], auto_btn).clicked() {
+                        self.ui.anim.auto_key = !self.ui.anim.auto_key;
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Row 2: Touch-friendly transport & keyframe actions (36px height)
+                let kfs = clip_r.map(|cr| read_keyframes(&self.game.doc, cr)).unwrap_or_default();
+                let dur = kfs
+                    .iter()
+                    .map(|k| k.time)
+                    .fold(0.0f32, f32::max)
+                    .max(self.ui.anim.timeline_length)
+                    .max(0.1);
+
+                ui.horizontal_wrapped(|ui| {
+                    if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                        if ui.add_sized([38.0, 36.0], egui::Button::new("|<")).on_hover_text("Previous keyframe").clicked() {
+                            self.jump_prev_keyframe(rr, cr, &kfs);
+                        }
+                        let play_lbl = if self.ui.anim.playing { "Pause" } else { "Play" };
+                        let play_btn = egui::Button::new(play_lbl)
+                            .fill(if self.ui.anim.playing { pal.anim_accent } else { pal.panel });
+                        if ui.add_sized([58.0, 36.0], play_btn).clicked() {
+                            self.ui.anim.playing = !self.ui.anim.playing;
+                            self.ui.anim.last_tick = if self.ui.anim.playing { Some(Instant::now()) } else { None };
+                        }
+                        if ui.add_sized([48.0, 36.0], egui::Button::new("Stop")).clicked() {
+                            self.stop_anim_preview();
+                            self.ui.anim.time = 0.0;
+                            self.apply_live_pose(rr, cr);
+                        }
+                        if ui.add_sized([38.0, 36.0], egui::Button::new(">|")).on_hover_text("Next keyframe").clicked() {
+                            self.jump_next_keyframe(rr, cr, &kfs);
+                        }
+
+                        let add_btn = egui::Button::new("+ Keyframe").fill(pal.anim_accent);
+                        if ui.add_sized([92.0, 36.0], add_btn).clicked() {
+                            let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+                            let _ = self.ensure_keyframe_at(cr, t);
+                            if let Some(jname) = self.ui.anim.selected_joint.clone() {
+                                let xf = evaluate_clip(&kfs, t).get(&jname).copied().unwrap_or(Xform {
+                                    pos: Vec3::ZERO,
+                                    rot: Mat3::IDENTITY,
+                                });
+                                self.write_joint_pose_inner(cr, t, &jname, xf, false);
+                            }
+                            self.ui.anim.selected_kf_time = Some(t);
+                            self.apply_live_pose(rr, cr);
+                        }
+
+                        if ui.add_sized([68.0, 36.0], egui::Button::new("- Key")).on_hover_text("Delete keyframe at playhead").clicked() {
+                            let t = self.ui.anim.selected_kf_time.unwrap_or(self.ui.anim.time);
+                            if let Some(kf) = kfs.iter().find(|k| (k.time - t).abs() < 0.015) {
+                                let _ = self.game.doc.remove(&[kf.kf_ref]);
+                                self.ui.anim.selected_kf_time = None;
+                                self.apply_live_pose(rr, cr);
+                            }
+                        }
+
+                        if ui.add_sized([54.0, 36.0], egui::Button::new("Copy")).clicked() {
+                            self.copy_current_keyframe(&kfs);
+                        }
+                        if ui.add_sized([58.0, 36.0], egui::Button::new("Paste")).clicked() {
+                            let t = self.ui.anim.time;
+                            self.paste_keyframe_at_time(rr, cr, t);
+                        }
+                        if ui.add_sized([74.0, 36.0], egui::Button::new("Reset Pose")).clicked() {
+                            self.reset_all_joints_at_playhead(rr, cr);
+                        }
+                    } else {
+                        ui.label("Select a Rig and Clip to animate.");
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Row 3: Joint picker + Loop + Length + Scrubbable Touch Timeline with Keyframe Diamonds
+                if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                    let joints = rig_joints(&self.game.doc, rr);
+                    ui.horizontal(|ui| {
+                        let j_lbl = self.ui.anim.selected_joint.clone().unwrap_or_else(|| "All Joints".into());
+                        egui::ComboBox::from_id_salt("float_anim_joint")
+                            .selected_text(j_lbl)
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for j in &joints {
+                                    if ui.selectable_label(self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str()), &j.part1_name).clicked() {
+                                        self.ui.anim.selected_joint = Some(j.part1_name.clone());
+                                        self.select(vec![j.motor]);
+                                    }
+                                }
+                            });
+                        let fps = self.ui.anim.fps.max(1);
+                        let frame = (self.ui.anim.time * fps as f32).round() as u32;
+                        ui.monospace(format!("{:.2}s (f{frame})", self.ui.anim.time));
+                        if ui.checkbox(&mut self.ui.anim.looping, "Loop").changed() {
+                            self.game.doc.set_props("Toggle Loop", vec![(cr, ustr("Loop"), Variant::Bool(self.ui.anim.looping))], None);
+                        }
+                    });
+
+                    // Custom touch-friendly scrub bar with keyframe diamonds
+                    let avail = ui.available_width().max(180.0);
+                    let (track_rect, resp) = ui.allocate_exact_size(Vec2::new(avail, 36.0), egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(track_rect);
+                    painter.rect_filled(track_rect, 6.0, pal.panel);
+                    painter.rect_stroke(track_rect, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+
+                    let pad = 10.0;
+                    let inner_w = (track_rect.width() - pad * 2.0).max(1.0);
+                    for kf in &kfs {
+                        let kx = track_rect.min.x + pad + (kf.time / dur).clamp(0.0, 1.0) * inner_w;
+                        let cy = track_rect.center().y;
+                        let sel = self.ui.anim.selected_kf_time.is_some_and(|st| (st - kf.time).abs() < 0.015);
+                        let col = if sel { pal.text } else { pal.anim_accent };
+                        let r = 6.0;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(kx, cy - r),
+                                Pos2::new(kx + r, cy),
+                                Pos2::new(kx, cy + r),
+                                Pos2::new(kx - r, cy),
+                            ],
+                            col,
+                            egui::Stroke::new(1.0, pal.border),
+                        ));
+                    }
+                    let px = track_rect.min.x + pad + (self.ui.anim.time / dur).clamp(0.0, 1.0) * inner_w;
+                    painter.line_segment(
+                        [Pos2::new(px, track_rect.min.y + 3.0), Pos2::new(px, track_rect.max.y - 3.0)],
+                        egui::Stroke::new(2.5, Color32::from_rgb(255, 195, 70)),
+                    );
+
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let u = ((pos.x - (track_rect.min.x + pad)) / inner_w).clamp(0.0, 1.0);
+                            let mut t = u * dur;
+                            t = snap_time_to_fps(t, self.ui.anim.fps, self.ui.anim.snap_frames);
+                            self.ui.anim.time = t;
+                            self.ui.anim.selected_kf_time = kfs.iter().find(|k| (k.time - t).abs() < 0.015).map(|k| k.time);
+                            self.ui.anim.playing = false;
+                            self.ui.anim.last_tick = None;
+                            self.apply_live_pose(rr, cr);
+                        }
+                    }
+                }
+            });
+
+        self.ui.anim.floating_moon_open = open;
+    }
+
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
         if self.ui.anim.playing {
@@ -4209,7 +4646,7 @@ impl Editor {
         let is_mobile = cfg!(target_os = "android") || panel_w < 760.0;
         let is_narrow = panel_w < 580.0;
         // Compact ~24px toolbar rows (22px mobile / 20px desktop controls + 1px top/bottom margin).
-        let btn_h = if is_mobile { 22.0 } else { 20.0 };
+        let btn_h = if is_mobile { 30.0 } else { 20.0 };
         let sq = Vec2::new(if is_mobile { 26.0 } else { 22.0 }, btn_h);
         let rigs = self.anim_cached_rigs();
         let rig_r = self.ui.anim.rig_ref;
@@ -4227,7 +4664,7 @@ impl Editor {
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row1")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4407,6 +4844,23 @@ impl Editor {
                                         self.save_clip_to_anim_saves(rr, cr);
                                     }
                                 }
+                            }
+
+                            ui.separator();
+
+                            if icon_label_btn(
+                                ui,
+                                "layers",
+                                "Float UI",
+                                self.ui.anim.floating_moon_open,
+                                anim_pal().anim_accent,
+                                true,
+                                btn_h,
+                            )
+                            .on_hover_text("Open floating touch-friendly Moon/Eclipse-style Animator over the viewport")
+                            .clicked()
+                            {
+                                self.ui.anim.floating_moon_open = !self.ui.anim.floating_moon_open;
                             }
 
                             ui.separator();
@@ -4608,7 +5062,7 @@ impl Editor {
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row2")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4947,7 +5401,25 @@ impl Editor {
                                 self.ui.anim.timeline_zoom = 1.0;
                                 self.ui.anim.timeline_pan = 0.0;
                             }
+                            ui.separator();
+                            let cv_open = self.ui.anim.cam_vfx_drawer_open;
+                            let cv_btn = egui::Button::new(
+                                RichText::new("Cam / VFX")
+                                    .small()
+                                    .strong()
+                                    .color(if cv_open { anim_pal().text_on_accent } else { anim_pal().text }),
+                            )
+                            .fill(if cv_open { anim_pal().anim_accent } else { anim_pal().anim_bg })
+                            .stroke(Stroke::new(1.0, anim_pal().border))
+                            .min_size(Vec2::new(0.0, btn_h));
+                            if ui.add(cv_btn).on_hover_text("Toggle Camera & VFX animation tracks").clicked() {
+                                self.ui.anim.cam_vfx_drawer_open = !self.ui.anim.cam_vfx_drawer_open;
+                            }
                         });
+                        if self.ui.anim.cam_vfx_drawer_open {
+                            ui.add_space(4.0);
+                            self.cam_and_vfx_drawer_ui(ui);
+                        }
                     });
             });
 
@@ -5248,7 +5720,7 @@ impl Editor {
                             scrub_to = Some(snap_time_to_fps(
                                 raw_t,
                                 self.ui.anim.fps,
-                                self.ui.anim.snap_frames && r_resp.clicked(),
+                                self.ui.anim.snap_frames,
                             ));
                         }
                     }
@@ -6271,7 +6743,7 @@ impl Editor {
         // Compact single-line header bar: Joint selector + channel toggles
         egui::ScrollArea::horizontal()
             .id_salt("ruanim_graph_hdr_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -7431,6 +7903,7 @@ impl Editor {
             .default_width(360.0)
             .show(ctx, |ui| {
             if !rustudio_core::studio_content::builtin_plugins_installed() {
+                if self.ui.anim.publish.as_ref().is_some_and(|d| d.asset_type == "Animation") {
                 egui::Frame::new()
                     .fill(anim_pal().card)
                     .corner_radius(4.0)
@@ -7449,6 +7922,7 @@ impl Editor {
                         });
                     });
                 ui.add_space(4.0);
+                }
             }
 
                 let d = self.ui.anim.publish.as_mut().unwrap();
@@ -7638,6 +8112,192 @@ impl Editor {
 
 
 impl Editor {
+    /// Renders the collapsible Camera & VFX animation track editor inside RuANIMATOR.
+    fn cam_and_vfx_drawer_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = anim_pal();
+        let cur_t = self.ui.anim.time;
+        let fps = self.ui.anim.fps;
+
+        egui::Frame::new()
+            .fill(pal.anim_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    // Left column: Camera Animation Track
+                    cols[0].vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Camera Track").strong().size(12.5).color(pal.text));
+                            ui.checkbox(&mut self.ui.anim.cam_track_preview, "Preview");
+                            if ui.small_button("+ Key Cam").on_hover_text("Capture current viewport Camera position, rotation & FOV at playhead").clicked() {
+                                let kf = CamKeyframe {
+                                    time: cur_t,
+                                    pos: self.game.cam.pos,
+                                    yaw: self.game.cam.yaw,
+                                    pitch: self.game.cam.pitch,
+                                    fov: self.game.cam.fov_deg,
+                                };
+                                if let Some(existing) = self.ui.anim.cam_keyframes.iter_mut().find(|k| (k.time - cur_t).abs() < 0.015) {
+                                    *existing = kf;
+                                } else {
+                                    self.ui.anim.cam_keyframes.push(kf);
+                                    self.ui.anim.cam_keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                }
+                            }
+                            if ui.small_button("Import Shakify").on_hover_text("Import baked frames from ReplicatedStorage.CameraShakifyTrack").clicked() {
+                                let root = self.game.doc.dom.root_ref();
+                                let rs = self.game.doc.dom.get_by_ref(root).and_then(|r| {
+                                    r.children().iter().copied().find(|&c| self.game.doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "ReplicatedStorage"))
+                                });
+                                if let Some(track) = rs.and_then(|r| self.game.doc.find_child(r, "CameraShakifyTrack")) {
+                                    let mut imported = Vec::new();
+                                    let kids: Vec<Ref> = self.game.doc.dom.get_by_ref(track).map(|i| i.children().to_vec()).unwrap_or_default();
+                                    for (idx, kr) in kids.into_iter().enumerate() {
+                                        let Some(Variant::CFrame(cf)) = self.game.doc.prop(kr, "Value") else { continue };
+                                        let xf = rustudio_core::math::Xform::from_cframe(&cf);
+                                        let fwd = (-xf.rot.z_axis).normalize_or_zero();
+                                        let yaw = (-fwd.x).atan2(-fwd.z);
+                                        let pitch = fwd.y.clamp(-0.999, 0.999).asin();
+                                        let mut kt = idx as f32 / fps.max(1) as f32;
+                                        let mut fov = 70.0_f32;
+                                        if let Some(Variant::Attributes(at)) = self.game.doc.prop(kr, "Attributes") {
+                                            if let Some(Variant::Float64(v)) = at.get("Time") { kt = *v as f32; }
+                                            if let Some(Variant::Float32(v)) = at.get("Time") { kt = *v; }
+                                            if let Some(Variant::Float64(v)) = at.get("FieldOfView") { fov = (*v as f32).clamp(1.0, 120.0); }
+                                            if let Some(Variant::Float32(v)) = at.get("FieldOfView") { fov = v.clamp(1.0, 120.0); }
+                                        }
+                                        imported.push(CamKeyframe { time: kt, pos: xf.pos, yaw, pitch, fov });
+                                    }
+                                    if !imported.is_empty() {
+                                        imported.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                        self.ui.anim.cam_keyframes = imported;
+                                        self.ui.anim.cam_track_preview = true;
+                                    }
+                                }
+                            }
+                            if !self.ui.anim.cam_keyframes.is_empty() && ui.small_button("Clear").clicked() {
+                                self.ui.anim.cam_keyframes.clear();
+                            }
+                        });
+                        if self.ui.anim.cam_keyframes.is_empty() {
+                            ui.label(RichText::new("Move viewport camera & tap '+ Key Cam' to animate camera CFrame + FOV.").small().color(pal.text_muted));
+                        } else {
+                            let mut jump_t: Option<f32> = None;
+                            let mut del_idx: Option<usize> = None;
+                            egui::ScrollArea::horizontal().id_salt("ruanim_cam_kf_strip").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (i, k) in self.ui.anim.cam_keyframes.iter().enumerate() {
+                                        let f = time_to_frame(k.time, fps);
+                                        if ui.small_button(format!("F{f} ({:.1}°)", k.fov)).clicked() {
+                                            jump_t = Some(k.time);
+                                        }
+                                        if ui.small_button("x").on_hover_text("Delete camera keyframe").clicked() {
+                                            del_idx = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some(di) = del_idx {
+                                self.ui.anim.cam_keyframes.remove(di);
+                            }
+                            if let Some(jt) = jump_t {
+                                self.ui.anim.time = jt;
+                                self.ui.anim.playing = false;
+                                self.apply_cam_and_vfx_tracks();
+                            }
+                        }
+                    });
+
+                    // Right column: VFX Animation Track
+                    cols[1].vertical(|ui| {
+                        let root = self.game.doc.dom.root_ref();
+                        let mut vfx_items: Vec<(Ref, String)> = Vec::new();
+                        for inst in self.game.doc.dom.descendants_of(root) {
+                            if matches!(
+                                inst.class.as_str(),
+                                "ParticleEmitter" | "Fire" | "Smoke" | "Sparkles" | "Beam" | "Trail"
+                                    | "PointLight" | "SpotLight" | "SurfaceLight" | "Highlight" | "Sound"
+                            ) {
+                                vfx_items.push((inst.referent(), format!("{} ({})", inst.name, inst.class.as_str())));
+                            }
+                        }
+                        if self.ui.anim.vfx_selected.is_none_or(|r| !self.game.doc.exists(r)) {
+                            self.ui.anim.vfx_selected = vfx_items.first().map(|(r, _)| *r);
+                        }
+                        let cur_vfx_lbl = self.ui.anim.vfx_selected
+                            .and_then(|r| vfx_items.iter().find(|(vr, _)| *vr == r).map(|(_, l)| l.clone()))
+                            .unwrap_or_else(|| "No VFX in place".into());
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("VFX Track").strong().size(12.5).color(pal.text));
+                            egui::ComboBox::from_id_salt("ruanim_vfx_picker")
+                                .selected_text(cur_vfx_lbl)
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for (vr, lbl) in &vfx_items {
+                                        if ui.selectable_label(self.ui.anim.vfx_selected == Some(*vr), lbl).clicked() {
+                                            self.ui.anim.vfx_selected = Some(*vr);
+                                        }
+                                    }
+                                });
+                            if let Some(tgt) = self.ui.anim.vfx_selected {
+                                if ui.small_button("+ Key VFX").on_hover_text("Keyframe Enabled, Rate/Brightness & Range/Size at playhead").clicked() {
+                                    let kf = VfxKeyframe {
+                                        target: tgt,
+                                        time: cur_t,
+                                        enabled: self.ui.anim.vfx_draft_enabled,
+                                        intensity: self.ui.anim.vfx_draft_intensity,
+                                        range: self.ui.anim.vfx_draft_range,
+                                    };
+                                    if let Some(existing) = self.ui.anim.vfx_keyframes.iter_mut().find(|k| k.target == tgt && (k.time - cur_t).abs() < 0.015) {
+                                        *existing = kf;
+                                    } else {
+                                        self.ui.anim.vfx_keyframes.push(kf);
+                                        self.ui.anim.vfx_keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                    }
+                                    self.apply_cam_and_vfx_tracks();
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.ui.anim.vfx_draft_enabled, "Enabled");
+                            ui.label("Rate/Val:");
+                            ui.add(egui::DragValue::new(&mut self.ui.anim.vfx_draft_intensity).speed(0.25).range(-25.0..=500.0));
+                            ui.label("Range/Size:");
+                            ui.add(egui::DragValue::new(&mut self.ui.anim.vfx_draft_range).speed(0.25).range(0.0..=100.0));
+                        });
+                        if let Some(tgt) = self.ui.anim.vfx_selected {
+                            let mut jump_t: Option<f32> = None;
+                            let mut del_kf: Option<(Ref, f32)> = None;
+                            egui::ScrollArea::horizontal().id_salt("ruanim_vfx_kf_strip").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for k in self.ui.anim.vfx_keyframes.iter().filter(|k| k.target == tgt) {
+                                        let f = time_to_frame(k.time, fps);
+                                        let state_s = if k.enabled { "ON" } else { "OFF" };
+                                        if ui.small_button(format!("F{f} {state_s} {:.1}", k.intensity)).clicked() {
+                                            jump_t = Some(k.time);
+                                        }
+                                        if ui.small_button("x").clicked() {
+                                            del_kf = Some((k.target, k.time));
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some((dr, dt)) = del_kf {
+                                self.ui.anim.vfx_keyframes.retain(|k| !(k.target == dr && (k.time - dt).abs() < 1e-4));
+                            }
+                            if let Some(jt) = jump_t {
+                                self.ui.anim.time = jt;
+                                self.ui.anim.playing = false;
+                                self.apply_cam_and_vfx_tracks();
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
     /// Renders RuANIMATOR inside a dockable/floating `Tab::AnimEditor`
     /// with pinned top toolbars and synchronized multi-track timeline scrolling.
     pub fn anim_editor_panel_ui(&mut self, ui: &mut egui::Ui) {
@@ -7646,6 +8306,423 @@ impl Editor {
     }
 }
 
+impl Editor {
+    pub(crate) fn mcp_anim_rig_ref(&self) -> Option<Ref> {
+        self.ui.anim.rig_ref
+    }
+
+    pub(crate) fn mcp_anim_clip_ref(&self) -> Option<Ref> {
+        self.ui.anim.clip_ref
+    }
+
+    pub(crate) fn mcp_anim_fps(&self) -> u32 {
+        self.ui.anim.fps
+    }
+
+    pub(crate) fn mcp_anim_time(&self) -> f32 {
+        self.ui.anim.time
+    }
+
+    /// MCP: Discover all rigs in the DataModel (Models containing Motor6D/Bone joints).
+    pub(crate) fn mcp_anim_list_rigs(&self) -> serde_json::Value {
+        let mut rigs = Vec::new();
+        let root = self.game.doc.dom.root_ref();
+        for inst in self.game.doc.dom.descendants_of(root) {
+            if inst.class.as_str() != "Model" {
+                continue;
+            }
+            let r = inst.referent();
+            let joints = rig_joints(&self.game.doc, r);
+            if joints.is_empty() {
+                continue;
+            }
+            let path = crate::mcp::tree::path(&self.game.doc, r);
+            let joint_names: Vec<String> = joints.iter().map(|j| j.part1_name.clone()).collect();
+            rigs.push(serde_json::json!({
+                "path": path,
+                "name": inst.name,
+                "joint_count": joints.len(),
+                "joints": joint_names,
+                "is_active": self.ui.anim.rig_ref == Some(r),
+            }));
+        }
+        serde_json::json!({ "rigs": rigs, "count": rigs.len() })
+    }
+
+    /// MCP: List all Motor6D/Bone joints of a rig.
+    pub(crate) fn mcp_anim_list_joints(&mut self, rig_r: Ref) -> serde_json::Value {
+        let joints = self.anim_cached_joints(rig_r);
+        let list: Vec<serde_json::Value> = joints
+            .iter()
+            .map(|j| {
+                serde_json::json!({
+                    "motor": j.motor_name,
+                    "part0": j.part0_name,
+                    "part1": j.part1_name,
+                    "is_bone": j.is_bone,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "joints": list,
+            "count": list.len(),
+        })
+    }
+
+    /// MCP: List all KeyframeSequence / CurveAnimation clips in the place or under a rig.
+    pub(crate) fn mcp_anim_list_clips(&self, scope: Option<Ref>) -> serde_json::Value {
+        let root = scope.unwrap_or_else(|| self.game.doc.dom.root_ref());
+        let mut clips = Vec::new();
+        for inst in self.game.doc.dom.descendants_of(root) {
+            if matches!(inst.class.as_str(), "KeyframeSequence" | "CurveAnimation") {
+                let r = inst.referent();
+                let looped = matches!(self.game.doc.prop(r, "Loop"), Some(Variant::Bool(true)));
+                clips.push(serde_json::json!({
+                    "path": crate::mcp::tree::path(&self.game.doc, r),
+                    "name": inst.name,
+                    "class": inst.class.as_str(),
+                    "loop": looped,
+                    "is_active": self.ui.anim.clip_ref == Some(r),
+                }));
+            }
+        }
+        serde_json::json!({ "clips": clips, "count": clips.len() })
+    }
+
+    /// MCP: Bind RuANIMATOR to a rig and/or clip and apply the live pose preview.
+    pub(crate) fn mcp_anim_select(&mut self, rig_r: Option<Ref>, clip_r: Option<Ref>) -> serde_json::Value {
+        if let Some(rr) = rig_r {
+            if self.ui.anim.rig_ref != Some(rr) {
+                self.stop_anim_preview();
+            }
+            self.ui.anim.rig_ref = Some(rr);
+            self.ui.anim.anim_open = true;
+        }
+        if let Some(cr) = clip_r {
+            self.ui.anim.clip_ref = Some(cr);
+            self.sync_timeline_to_clip(cr);
+            if let Some(Variant::Bool(l)) = self.game.doc.prop(cr, "Loop") {
+                self.ui.anim.looping = l;
+            }
+        }
+        if let (Some(rr), Some(cr)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
+            if self.game.doc.exists(rr) && self.game.doc.exists(cr) {
+                self.apply_live_pose(rr, cr);
+            }
+        }
+        self.mcp_anim_get_state()
+    }
+
+    /// MCP: Create a new KeyframeSequence clip under rig.AnimSaves and bind it to RuANIMATOR.
+    pub(crate) fn mcp_anim_create_clip(&mut self, rig_r: Ref, name: &str, duration: f32, looped: bool, priority: Option<u32>) -> serde_json::Value {
+        let saves = self.game.doc.find_child(rig_r, "AnimSaves").unwrap_or_else(|| {
+            self.game.doc.insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+        });
+        let mut builder = InstanceBuilder::new("KeyframeSequence")
+            .with_name(name)
+            .with_property("Loop", Variant::Bool(looped));
+        if let Some(p) = priority {
+            builder = builder.with_property("Priority", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(p)));
+        }
+        let clip_r = self.game.doc.insert(saves, builder);
+        let _ = self.game.doc.insert(
+            clip_r,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        self.ui.anim.rig_ref = Some(rig_r);
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = 0.0;
+        self.ui.anim.looping = looped;
+        self.ui.anim.timeline_length = duration.clamp(0.1, 120.0);
+        self.ui.anim.anim_open = true;
+        self.apply_live_pose(rig_r, clip_r);
+        serde_json::json!({
+            "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "duration": self.ui.anim.timeline_length,
+            "loop": looped,
+        })
+    }
+
+    /// MCP: Return full RuANIMATOR state.
+    pub(crate) fn mcp_anim_get_state(&mut self) -> serde_json::Value {
+        let rig_path = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)).map(|r| crate::mcp::tree::path(&self.game.doc, r));
+        let clip_path = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).map(|r| crate::mcp::tree::path(&self.game.doc, r));
+        let kf_count = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).map(|cr| self.anim_cached_kfs(cr).len()).unwrap_or(0);
+        serde_json::json!({
+            "rig": rig_path,
+            "clip": clip_path,
+            "time": self.ui.anim.time,
+            "frame": (self.ui.anim.time * self.ui.anim.fps as f32).round() as i32,
+            "fps": self.ui.anim.fps,
+            "duration": self.ui.anim.timeline_length,
+            "playing": self.ui.anim.playing,
+            "looping": self.ui.anim.looping,
+            "speed": self.ui.anim.speed,
+            "ping_pong": self.ui.anim.ping_pong,
+            "keyframe_count": kf_count,
+        })
+    }
+
+    /// MCP: Seek playhead to exact time (seconds) and apply live pose to the active rig.
+    pub(crate) fn mcp_anim_set_time(&mut self, time: f32) -> Result<serde_json::Value, String> {
+        let rig_r = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active rig selected in RuANIMATOR (call anim_select_rig first)")?;
+        let clip_r = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active clip selected in RuANIMATOR (call anim_select_clip or anim_create_clip first)")?;
+        self.ui.anim.playing = false;
+        self.ui.anim.last_tick = None;
+        self.ui.anim.time = time.max(0.0);
+        if self.ui.anim.time > self.ui.anim.timeline_length {
+            self.ui.anim.timeline_length = self.ui.anim.time;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+        Ok(self.mcp_anim_get_state())
+    }
+
+    /// MCP: Control RuANIMATOR playback (play / pause / stop / loop / speed / fps).
+    pub(crate) fn mcp_anim_playback(&mut self, playing: Option<bool>, stop: bool, looping: Option<bool>, speed: Option<f32>, fps: Option<u32>) -> serde_json::Value {
+        if stop {
+            self.stop_anim_preview();
+            self.ui.anim.time = 0.0;
+        } else if let Some(p) = playing {
+            self.ui.anim.playing = p;
+            self.ui.anim.last_tick = if p { Some(Instant::now()) } else { None };
+        }
+        if let Some(l) = looping {
+            self.ui.anim.looping = l;
+            if let Some(cr) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) {
+                self.game.doc.set_props("Set Animation Loop", vec![(cr, ustr("Loop"), Variant::Bool(l))], None);
+            }
+        }
+        if let Some(s) = speed {
+            self.ui.anim.speed = s.clamp(0.05, 8.0);
+        }
+        if let Some(f) = fps {
+            self.ui.anim.fps = f.clamp(1, 240);
+        }
+        self.mcp_anim_get_state()
+    }
+
+    /// MCP: List all keyframes and their posed joints in a clip.
+    pub(crate) fn mcp_anim_list_keyframes(&mut self, clip_r: Ref) -> serde_json::Value {
+        let kfs = self.anim_cached_kfs(clip_r);
+        let list: Vec<serde_json::Value> = kfs
+            .iter()
+            .map(|k| {
+                let kf_name = self.game.doc.dom.get_by_ref(k.kf_ref).map(|i| i.name.clone()).unwrap_or_else(|| "Keyframe".into());
+                let poses: Vec<serde_json::Value> = k
+                    .poses
+                    .iter()
+                    .map(|(jname, pd)| {
+                        let (ry, rx, rz) = pd.xform.rot.to_euler(glam::EulerRot::YXZ);
+                        serde_json::json!({
+                            "joint": jname,
+                            "pos": [pd.xform.pos.x, pd.xform.pos.y, pd.xform.pos.z],
+                            "rot_deg": [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                            "weight": pd.weight,
+                            "easing_style": format!("{:?}", pd.easing_style),
+                            "easing_direction": format!("{:?}", pd.easing_dir),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "time": k.time,
+                    "frame": (k.time * self.ui.anim.fps as f32).round() as i32,
+                    "name": kf_name,
+                    "pose_count": poses.len(),
+                    "poses": poses,
+                })
+            })
+            .collect();
+        serde_json::json!({ "keyframes": list, "count": list.len() })
+    }
+
+    /// MCP: Set one or more joint poses at a specific timestamp (or frame) in one atomic step,
+    /// building the exact Roblox Keyframe -> root Pose -> child Pose hierarchy and updating live preview.
+    pub(crate) fn mcp_anim_set_frame_poses(
+        &mut self,
+        rig_r: Ref,
+        clip_r: Ref,
+        time: f32,
+        poses: &[(String, [f32; 3], [f32; 3], Option<u32>, Option<u32>, Option<f32>)],
+    ) -> Result<serde_json::Value, String> {
+        let t = time.max(0.0);
+        let kf_r = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .and_then(|c| {
+                c.children().iter().copied().find(|&kr| {
+                    self.game.doc.dom.get_by_ref(kr).is_some_and(|ki| {
+                        ki.class.as_str() == "Keyframe"
+                            && match self.game.doc.prop(kr, "Time") {
+                                Some(Variant::Float32(kt)) => (kt - t).abs() < 0.002,
+                                Some(Variant::Float64(kt)) => (kt as f32 - t).abs() < 0.002,
+                                _ => false,
+                            }
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                self.game.doc.insert(
+                    clip_r,
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Keyframe")
+                        .with_property("Time", Variant::Float32(t)),
+                )
+            });
+
+        let joints = self.anim_cached_joints(rig_r);
+        let mut parent_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for j in joints.iter() {
+            if !j.part0_name.is_empty() && !j.part1_name.is_empty() {
+                parent_map.insert(j.part1_name.clone(), j.part0_name.clone());
+            }
+        }
+
+        let ensure_pose = |doc: &mut rustudio_core::doc::Document, joint_name: &str| -> Ref {
+            for inst in doc.dom.descendants_of(kf_r) {
+                if inst.class.as_str() == "Pose" && inst.name == joint_name {
+                    return inst.referent();
+                }
+            }
+            let mut chain = vec![joint_name.to_string()];
+            let mut cur = joint_name.to_string();
+            let mut guard = 0;
+            while let Some(par) = parent_map.get(&cur) {
+                if chain.contains(par) || guard > 32 {
+                    break;
+                }
+                chain.push(par.clone());
+                cur = par.clone();
+                guard += 1;
+            }
+            chain.reverse();
+            let mut parent_ref = kf_r;
+            for node_name in chain {
+                let existing = doc.dom.get_by_ref(parent_ref).and_then(|p| {
+                    p.children().iter().copied().find(|&c| {
+                        doc.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Pose" && ci.name == node_name)
+                    })
+                });
+                parent_ref = existing.unwrap_or_else(|| {
+                    doc.insert(
+                        parent_ref,
+                        InstanceBuilder::new("Pose")
+                            .with_name(&node_name)
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    )
+                });
+            }
+            parent_ref
+        };
+
+        let mut edits = Vec::new();
+        for (jname, pos, rot_deg, style, dir, weight) in poses {
+            let pose_r = ensure_pose(&mut self.game.doc, jname);
+            let rot = glam::Mat3::from_euler(
+                glam::EulerRot::YXZ,
+                rot_deg[1].to_radians(),
+                rot_deg[0].to_radians(),
+                rot_deg[2].to_radians(),
+            );
+            let xf = rustudio_core::math::Xform {
+                pos: glam::Vec3::new(pos[0], pos[1], pos[2]),
+                rot,
+            };
+            edits.push((pose_r, ustr("CFrame"), Variant::CFrame(xf.to_cframe())));
+            if let Some(w) = weight {
+                edits.push((pose_r, ustr("Weight"), Variant::Float32(*w)));
+            }
+            if let Some(es) = style {
+                edits.push((pose_r, ustr("EasingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*es))));
+            }
+            if let Some(ed) = dir {
+                edits.push((pose_r, ustr("EasingDirection"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*ed))));
+            }
+        }
+        if !edits.is_empty() {
+            self.game.doc.set_props("RuANIMATOR Set Frame Poses", edits, None);
+        }
+        self.ui.anim.rig_ref = Some(rig_r);
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = t;
+        if t > self.ui.anim.timeline_length {
+            self.ui.anim.timeline_length = t;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+        Ok(serde_json::json!({
+            "time": t,
+            "frame": (t * self.ui.anim.fps as f32).round() as i32,
+            "poses_written": poses.len(),
+            "keyframe_path": crate::mcp::tree::path(&self.game.doc, kf_r),
+        }))
+    }
+
+    /// MCP: Delete a keyframe at timestamp `time`.
+    pub(crate) fn mcp_anim_delete_keyframe(&mut self, clip_r: Ref, time: f32) -> Result<serde_json::Value, String> {
+        let target = self.game.doc.dom.get_by_ref(clip_r).and_then(|c| {
+            c.children().iter().copied().find(|&kr| {
+                self.game.doc.dom.get_by_ref(kr).is_some_and(|ki| {
+                    ki.class.as_str() == "Keyframe"
+                        && match self.game.doc.prop(kr, "Time") {
+                            Some(Variant::Float32(kt)) => (kt - time).abs() < 0.005,
+                            Some(Variant::Float64(kt)) => (kt as f32 - time).abs() < 0.005,
+                            _ => false,
+                        }
+                })
+            })
+        }).ok_or_else(|| format!("No keyframe found near time {time}"))?;
+        self.game.doc.remove(&[target]);
+        if let Some(rr) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
+            self.apply_live_pose(rr, clip_r);
+        }
+        Ok(serde_json::json!({ "deleted_time": time }))
+    }
+
+    /// MCP: Open RuANIMATOR's Roblox Publish Animation dialog for a clip.
+    pub(crate) fn mcp_anim_open_publish(&mut self, clip_r: Ref, title: Option<&str>) -> serde_json::Value {
+        self.ui.anim.clip_ref = Some(clip_r);
+        let clip_name = title
+            .map(str::to_string)
+            .or_else(|| self.game.doc.dom.get_by_ref(clip_r).map(|i| i.name.clone()))
+            .unwrap_or_else(|| "Animation".into());
+        self.ui.anim.publish = Some(PublishDialog {
+            asset_type: "Animation",
+            target_refs: vec![clip_r],
+            name: clip_name.clone(),
+            description: String::new(),
+            creator_group_id: None,
+            groups: Vec::new(),
+            groups_loading: false,
+            groups_rx: None,
+            status: PublishStatus::Idle,
+            rx: None,
+        });
+        serde_json::json!({
+            "opened_publish_dialog": true,
+            "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
+            "title": clip_name,
+        })
+    }
+
+    /// MCP: Import a Roblox animation by numeric asset ID into RuANIMATOR.
+    pub(crate) fn mcp_anim_import_asset(&mut self, asset_id: u64, rig_r: Option<Ref>) -> serde_json::Value {
+        if let Some(rr) = rig_r {
+            self.ui.anim.rig_ref = Some(rr);
+        }
+        self.ui.anim.import_asset_input = asset_id.to_string();
+        self.start_import_animation();
+        serde_json::json!({
+            "import_started": true,
+            "asset_id": asset_id,
+            "status": self.ui.anim.import_status,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

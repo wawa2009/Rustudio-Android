@@ -1437,7 +1437,8 @@ local function ray_sphere(o, d, c, r)
     if t < 0 then t = -b + math.sqrt(h) end
     return t >= 0 and t or nil
 end
-local function ray_box(o, d, cf, size)
+local ADORN_H = {}
+function ADORN_H.ray_box(o, d, cf, size)
     local lo = cf:PointToObjectSpace(o)
     local ld = cf:VectorToObjectSpace(d)
     local h = size / 2
@@ -1456,10 +1457,9 @@ local function ray_box(o, d, cf, size)
     if tmax < 0 then return nil end
     return math.max(tmin, 0)
 end
-local FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
-local ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
-local AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
-local ADORN_H = {}
+ADORN_H.FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
+ADORN_H.ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
+ADORN_H.AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
 function ADORN_H.ring_point(o, d, c, n)
     local dn = d:Dot(n)
     if math.abs(dn) < 1e-6 then return nil end
@@ -1467,11 +1467,18 @@ function ADORN_H.ring_point(o, d, c, n)
     if t < 0 then return nil end
     return o + d * t
 end
-function ADORN_H.world_slop(o, p)
+ADORN_H._slop_scale = nil
+function ADORN_H.update_slop_scale()
     local _, vh = G.view()
     if not vh or vh < 1 then vh = 720 end
+    local cam = workspace.CurrentCamera
+    local fov = (cam and cam.FieldOfView) or 70
+    ADORN_H._slop_scale = 2 * math.tan(math.rad(fov) * 0.5) * (32 / vh)
+end
+function ADORN_H.world_slop(o, p)
+    if not ADORN_H._slop_scale then ADORN_H.update_slop_scale() end
     local dist = (p - o).Magnitude
-    return math.max(0.12, dist * (26 / vh))
+    return math.max(0.14, dist * ADORN_H._slop_scale)
 end
 function ADORN_H.ray_point_perp(o, d, c)
     local along = math.max(0, (c - o):Dot(d))
@@ -1568,13 +1575,13 @@ end
 -- Distance along the ray to `a`, which part of it (face / axis name), and
 -- perpendicular ray error (0 for exact hit, >0 for touch-padded hit so overlapping
 -- gizmo axes pick the one nearest the ray).
-local function adorn_hit(a, o, d)
+function ADORN_H.adorn_hit(a, o, d)
     if not a.Visible then return nil end
     local cf, size = adornee_cf(a)
     if not cf then return nil end
     if a:IsA("Handles") then
         local best, best_err, which
-        for name, n in FACES do
+        for name, n in ADORN_H.FACES do
             if a.Faces[name] then
                 local c = cf:PointToWorldSpace(n * (math.abs(n:Dot(size)) / 2 + 2))
                 local slop = ADORN_H.world_slop(o, c)
@@ -1593,7 +1600,7 @@ local function adorn_hit(a, o, d)
     elseif a:IsA("ArcHandles") then
         local radius = (size / 2).Magnitude + 2
         local best, best_err, which
-        for name, spots in ARC_SPOTS do
+        for name, spots in ADORN_H.ARC_SPOTS do
             if a.Axes[name] then
                 for _, n in spots do
                     local c = cf:PointToWorldSpace(n * radius)
@@ -1608,7 +1615,7 @@ local function adorn_hit(a, o, d)
                         best, best_err, which = t, err, name
                     end
                 end
-                local axis_n = cf:VectorToWorldSpace(AXIS_VEC[name])
+                local axis_n = cf:VectorToWorldSpace(ADORN_H.AXIS_VEC[name])
                 local q = ADORN_H.ring_point(o, d, cf.Position, axis_n)
                 if q then
                     local t = (q - o):Dot(d)
@@ -1634,7 +1641,7 @@ local function adorn_hit(a, o, d)
     if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
         local s = a.Size
         if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
-        local t = ray_box(o, d, base, s)
+        local t = ADORN_H.ray_box(o, d, base, s)
         if t then return t, nil, 0 end
         return nil
     end
@@ -1668,10 +1675,10 @@ local function adorn_hit(a, o, d)
     end
     if a:IsA("ConeHandleAdornment") then
         local cone_cf = base * CFrame.new(0, 0, -a.Height / 2)
-        local t = ray_box(o, d, cone_cf, Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+        local t = ADORN_H.ray_box(o, d, cone_cf, Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
         if t then return t, nil, 0 end
         local slop = ADORN_H.world_slop(o, cone_cf.Position)
-        t = ray_box(o, d, cone_cf, Vector3.new((a.Radius + slop) * 2, (a.Radius + slop) * 2, a.Height + slop))
+        t = ADORN_H.ray_box(o, d, cone_cf, Vector3.new((a.Radius + slop) * 2, (a.Radius + slop) * 2, a.Height + slop))
         if t then
             local p1 = base:PointToWorldSpace(Vector3.new(0, 0, -a.Height))
             return t, nil, ADORN_H.ray_seg_dist(o, d, base.Position, p1)
@@ -1679,17 +1686,17 @@ local function adorn_hit(a, o, d)
         return nil
     end
     if a:IsA("PyramidHandleAdornment") then
-        local t = ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
+        local t = ADORN_H.ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
         if t then return t, nil, 0 end
         return nil
     end
     if a:IsA("LineHandleAdornment") then
         local line_cf = base * CFrame.new(0, 0, -a.Length / 2)
-        local t = ray_box(o, d, line_cf, Vector3.new(0.2, 0.2, a.Length))
+        local t = ADORN_H.ray_box(o, d, line_cf, Vector3.new(0.2, 0.2, a.Length))
         if t then return t, nil, 0 end
         local slop = ADORN_H.world_slop(o, line_cf.Position)
         local pad = math.max(0.2, slop * 2)
-        t = ray_box(o, d, line_cf, Vector3.new(pad, pad, a.Length + slop))
+        t = ADORN_H.ray_box(o, d, line_cf, Vector3.new(pad, pad, a.Length + slop))
         if t then
             local p1 = base:PointToWorldSpace(Vector3.new(0, 0, -a.Length))
             return t, nil, ADORN_H.ray_seg_dist(o, d, base.Position, p1)
@@ -1700,16 +1707,16 @@ local function adorn_hit(a, o, d)
 end
 local hover_a, hover_part = nil, nil
 local press = nil
-local function enum_of(a, part)
+function ADORN_H.enum_of(a, part)
     if part == nil then return nil end
     if a:IsA("Handles") then return Enum.NormalId[part] end
     return Enum.Axis[part]
 end
-local function adorn_fire(a, ev, part, ...)
-    if a:IsA("HandleAdornment") then fire(a, ev) else fire(a, ev, enum_of(a, part), ...) end
+function ADORN_H.adorn_fire(a, ev, part, ...)
+    if a:IsA("HandleAdornment") then fire(a, ev) else fire(a, ev, ADORN_H.enum_of(a, part), ...) end
 end
 -- Where the ray passes the axis line through p along n: studs along n.
-local function along_axis(o, d, p, n)
+function ADORN_H.along_axis(o, d, p, n)
     local w = o - p
     local b = d:Dot(n)
     local denom = 1 - b * b
@@ -1717,6 +1724,7 @@ local function along_axis(o, d, p, n)
     return (w:Dot(n) - b * w:Dot(d)) / denom
 end
 local function step_adorns()
+    ADORN_H.update_slop_scale()
     if next(tracked.Adorn) == nil then
         if hover_a or press then G.set_adorn_hot(false) end
         hover_a = nil press = nil
@@ -1724,53 +1732,77 @@ local function step_adorns()
     end
     local o, d = G.mouse_ray()
     if d.Magnitude < 0.5 then return end
-    local best, best_err, ba, bp
-    for a in tracked.Adorn do
-        if a.Parent then
-            local ok, t, part, err = pcall(adorn_hit, a, o, d)
-            err = err or 0
-            if ok and t and ADORN_H.better_hit(t, err, best, best_err) then
-                local hidden = false
-                if not ADORN_H.is_always_on_top(a) then
-                    local params = RaycastParams.new()
-                    params.FilterType = Enum.RaycastFilterType.Exclude
-                    local ex = {}
-                    local p = local_player()
-                    if p and p.Character then table.insert(ex, p.Character) end
-                    local ad = a.Adornee or a.Parent
-                    if ad and ad ~= workspace then table.insert(ex, ad) end
-                    params.FilterDescendantsInstances = ex
-                    local r = workspace:Raycast(o, d * t, params)
-                    hidden = r ~= nil and r.Distance < t - 0.01
+    if not press then
+        local best, best_err, ba, bp
+        for a in tracked.Adorn do
+            if a.Parent then
+                local ok, t, part, err = pcall(ADORN_H.adorn_hit, a, o, d)
+                err = err or 0
+                if ok and t and ADORN_H.better_hit(t, err, best, best_err) then
+                    local hidden = false
+                    if not ADORN_H.is_always_on_top(a) then
+                        local params = RaycastParams.new()
+                        params.FilterType = Enum.RaycastFilterType.Exclude
+                        local ex = {}
+                        local p = local_player()
+                        if p and p.Character then table.insert(ex, p.Character) end
+                        local ad = a.Adornee or a.Parent
+                        if ad and ad ~= workspace then table.insert(ex, ad) end
+                        params.FilterDescendantsInstances = ex
+                        local r = workspace:Raycast(o, d * t, params)
+                        hidden = r ~= nil and r.Distance < t - 0.01
+                    end
+                    if not hidden then best, best_err, ba, bp = t, err, a, part end
                 end
-                if not hidden then best, best_err, ba, bp = t, err, a, part end
             end
         end
+        if ba ~= hover_a or bp ~= hover_part then
+            if hover_a and hover_a.Parent then ADORN_H.adorn_fire(hover_a, "MouseLeave", hover_part) end
+            hover_a, hover_part = ba, bp
+            if ba then ADORN_H.adorn_fire(ba, "MouseEnter", bp) end
+        end
     end
-    if ba ~= hover_a or bp ~= hover_part then
-        if hover_a and hover_a.Parent then adorn_fire(hover_a, "MouseLeave", hover_part) end
-        hover_a, hover_part = ba, bp
-        if ba then adorn_fire(ba, "MouseEnter", bp) end
+    local function project_ring_vec(ro, rd, c, n)
+        local dn = rd:Dot(n)
+        if math.abs(dn) >= 0.12 then
+            local q = ADORN_H.ring_point(ro, rd, c, n)
+            if q then
+                local v = q - c
+                if v.Magnitude > 1e-4 then return v end
+            end
+        end
+        local along = math.max(0, (c - ro):Dot(rd))
+        local closest = ro + rd * along
+        local v = closest - c
+        v = v - n * v:Dot(n)
+        if v.Magnitude > 1e-4 then return v end
+        return nil
     end
     local function begin()
         local a, part = hover_a, hover_part
         press = { a = a, part = part }
         local cf, size = adornee_cf(a)
         if cf and a:IsA("Handles") then
-            local n = cf:VectorToWorldSpace(FACES[part])
+            local n = cf:VectorToWorldSpace(ADORN_H.FACES[part]).Unit
             press.p, press.n = cf.Position, n
-            press.t0 = along_axis(o, d, cf.Position, n)
+            press.t0 = ADORN_H.along_axis(o, d, cf.Position, n) or 0
         elseif cf and a:IsA("ArcHandles") then
-            local n = cf:VectorToWorldSpace(AXIS_VEC[part])
+            local n = cf:VectorToWorldSpace(ADORN_H.AXIS_VEC[part]).Unit
             press.c, press.n = cf.Position, n
             press.radius = (size / 2).Magnitude + 2
-            local q = ADORN_H.ring_point(o, d, cf.Position, n)
-            press.v0 = q and (q - cf.Position)
+            local v0 = project_ring_vec(o, d, cf.Position, n)
+            if not v0 then
+                local fallback_axis = math.abs(n.Y) < 0.9 and Vector3.yAxis or Vector3.xAxis
+                v0 = n:Cross(fallback_axis).Unit * press.radius
+            end
+            press.v0 = v0
+            press.prev_v = v0
+            press.acc_ang = 0
         end
-        adorn_fire(a, "MouseButton1Down", part)
+        ADORN_H.adorn_fire(a, "MouseButton1Down", part)
     end
     local function finish()
-        if press.a.Parent then adorn_fire(press.a, "MouseButton1Up", press.part) end
+        if press.a.Parent then ADORN_H.adorn_fire(press.a, "MouseButton1Up", press.part) end
         press = nil
     end
     for _, e in G.mouse_edges() do
@@ -1783,20 +1815,22 @@ local function step_adorns()
         local a = press.a
         if a.Parent and press.n then
             if press.t0 then
-                local t = along_axis(o, d, press.p, press.n)
+                local t = ADORN_H.along_axis(o, d, press.p, press.n)
                 if t and t ~= press.last then
                     press.last = t
-                    adorn_fire(a, "MouseDrag", press.part, t - press.t0)
+                    ADORN_H.adorn_fire(a, "MouseDrag", press.part, t - press.t0)
                 end
             elseif press.v0 then
-                local q = ADORN_H.ring_point(o, d, press.c, press.n)
-                if q then
-                    local v = q - press.c
+                local v = project_ring_vec(o, d, press.c, press.n)
+                if v then
                     local key = v.X .. "," .. v.Y .. "," .. v.Z
                     if key ~= press.last then
                         press.last = key
-                        local ang = math.atan2(press.v0:Cross(v):Dot(press.n), press.v0:Dot(v))
-                        adorn_fire(a, "MouseDrag", press.part, ang, v.Magnitude - press.radius)
+                        local prev = press.prev_v or press.v0
+                        local step = math.atan2(prev:Cross(v):Dot(press.n), prev:Dot(v))
+                        press.acc_ang = (press.acc_ang or 0) + step
+                        press.prev_v = v
+                        ADORN_H.adorn_fire(a, "MouseDrag", press.part, press.acc_ang, v.Magnitude - press.radius)
                     end
                 end
             end
@@ -4012,7 +4046,6 @@ local function step_all(dt)
         or press ~= nil
         or mouse_moved
         or focused ~= nil
-        or next(tracked.Adorn) ~= nil
 end
 
 -- The Play server's plugin widgets (plugin_host/widgets_ui.rs, GUI
