@@ -384,7 +384,7 @@ impl Editor {
                     None => (false, None),
                 }
             }
-            "test" | "test_here" | "run" => (!playing, None),
+            "test" | "test_here" | "run" | "server_clients" => (!playing, None),
             "break_never" => (false, Some(true)),
             "toggle_client_server" => (
                 self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
@@ -1128,6 +1128,7 @@ impl Editor {
             "test" => self.start_run(RunType::Test),
             "test_here" => self.start_run(RunType::TestHere),
             "run" => self.start_run(RunType::Run),
+            "server_clients" => self.start_run(RunType::ServerClients),
             // Studio's Client / Server button: the other side of the running
             // Play in front (Explorer, viewport, the plugins' toolbars and
             // widgets); each Play still starts on the client.
@@ -1393,7 +1394,11 @@ impl Editor {
                 self.game.play_here = None;
                 self.start_play(RunMode::Run);
             }
-            RunType::ServerClients => {}
+            RunType::ServerClients => {
+                self.game.play_here = None;
+                let count = self.ui.server_client_count.clamp(1, 4);
+                self.start_play_with_clients(RunMode::Play, count);
+            }
         }
 
         // switch window to main viewport when playtesting

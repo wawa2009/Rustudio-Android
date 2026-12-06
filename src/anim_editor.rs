@@ -61,14 +61,11 @@ struct PublishDialog {
 
 /// Serializes the selected top-level instances (e.g. a `KeyframeSequence` or `Model`)
 /// into Roblox binary `.rbxm` bytes for publishing to Roblox Cloud.
-pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec<u8>, String> {
+pub(crate) fn build_publish_dom(doc: &Document, refs: &[Ref]) -> Result<(rbx_dom_weak::WeakDom, Vec<Ref>), String> {
     let top = doc.top_level(refs);
     if top.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
-    // Clone selected roots into a clean temporary DOM and strip `PackageLink`
-    // descendants so published kits/models upload as standard distributable
-    // Models rather than restricted Packages.
     let mut temp = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     let temp_root = temp.root_ref();
     fn copy_without_package_links(
@@ -100,10 +97,20 @@ pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec
     if out_roots.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
+    Ok((temp, out_roots))
+}
+
+pub(crate) fn serialize_publish_dom(dom: &mut rbx_dom_weak::WeakDom, roots: &[Ref]) -> Result<Vec<u8>, String> {
+    rustudio_core::doc::sanitize_dom_for_serialization(dom, roots);
     let mut bytes = Vec::new();
-    rbx_binary::to_writer(&mut bytes, &temp, &out_roots)
+    rbx_binary::to_writer(&mut bytes, dom, roots)
         .map_err(|e| format!("Serialization failed: {e}"))?;
     Ok(bytes)
+}
+
+pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    let (mut temp, out_roots) = build_publish_dom(doc, refs)?;
+    serialize_publish_dom(&mut temp, &out_roots)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +179,33 @@ struct GraphDragState {
     cur_val: f32,
 }
 
+const ANIM_HISTORY_LIMIT: usize = 64;
+
+#[derive(Clone)]
+struct AnimPoseSnapshot {
+    xform: Xform,
+    weight: f32,
+    easing_style: PoseEasingStyle,
+    easing_dir: PoseEasingDirection,
+}
+
+#[derive(Clone)]
+struct AnimKeyframeSnapshot {
+    time: f32,
+    poses: HashMap<String, AnimPoseSnapshot>,
+    markers: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct AnimClipSnapshot {
+    clip_ref: Ref,
+    time: f32,
+    selected_kf_time: Option<f32>,
+    keyframes: Vec<AnimKeyframeSnapshot>,
+    cam_keyframes: Vec<CamKeyframe>,
+    vfx_keyframes: Vec<VfxKeyframe>,
+}
+
 /// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
 pub struct AnimEditorState {
     pub anim_open: bool,
@@ -206,6 +240,8 @@ pub struct AnimEditorState {
     fps: u32,
     snap_frames: bool,
     auto_key: bool,
+    pub floor_collision: bool,
+    floor_y_override: Option<f32>,
     ruler_in_frames: bool,
     timeline_zoom: f32,
     timeline_pan: f32, // 0.0..=1.0 normalized pan offset when zoomed in
@@ -253,6 +289,7 @@ pub struct AnimEditorState {
     cached_kfs: Option<((u64, u64, u64, Ref), Rc<Vec<KeyframeData>>)>,
     cached_tree: Option<((u64, u64, Ref, u64), Rc<Vec<JointTreeRow>>)>,
     cached_sel_rig: Option<((u64, u64, Vec<Ref>), Option<Ref>)>,
+    cached_floor_y: Option<((u64, u64, Ref), f32)>,
     // Camera & VFX Timeline Tracks (RuANIMATOR)
     pub(crate) cam_vfx_drawer_open: bool,
     pub(crate) cam_track_preview: bool,
@@ -262,6 +299,11 @@ pub struct AnimEditorState {
     pub(crate) vfx_draft_enabled: bool,
     pub(crate) vfx_draft_intensity: f32,
     pub(crate) vfx_draft_range: f32,
+
+    // RuANIMATOR dedicated undo / redo history stack
+    undo_stack: Vec<AnimClipSnapshot>,
+    redo_stack: Vec<AnimClipSnapshot>,
+    pose_slider_undo_pushed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +361,7 @@ impl AnimEditorState {
         self.cached_kfs = None;
         self.cached_tree = None;
         self.cached_sel_rig = None;
+        self.cached_floor_y = None;
     }
 }
 
@@ -354,6 +397,8 @@ impl Default for AnimEditorState {
             fps: 30,
             snap_frames: true,
             auto_key: true,
+            floor_collision: false,
+            floor_y_override: None,
             ruler_in_frames: true,
             timeline_zoom: 1.0,
             timeline_pan: 0.0,
@@ -394,6 +439,7 @@ impl Default for AnimEditorState {
             cached_kfs: None,
             cached_tree: None,
             cached_sel_rig: None,
+            cached_floor_y: None,
             cam_vfx_drawer_open: false,
             cam_track_preview: true,
             cam_keyframes: Vec::new(),
@@ -402,6 +448,9 @@ impl Default for AnimEditorState {
             vfx_draft_enabled: true,
             vfx_draft_intensity: 20.0,
             vfx_draft_range: 16.0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pose_slider_undo_pushed: false,
         }
     }
 }
@@ -508,6 +557,34 @@ fn is_rig_model(doc: &Document, r: Ref) -> bool {
     false
 }
 
+fn is_animatable_target(doc: &Document, r: Ref) -> bool {
+    if is_rig_model(doc, r) {
+        return true;
+    }
+    let Some(inst) = doc.dom.get_by_ref(r) else {
+        return false;
+    };
+    if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+        return true;
+    }
+    if inst.class == "Model" {
+        let mut stack: Vec<Ref> = inst.children().to_vec();
+        while let Some(cur) = stack.pop() {
+            let Some(d) = doc.dom.get_by_ref(cur) else {
+                continue;
+            };
+            if is_anim_data_subtree_class(d.class.as_str()) {
+                continue;
+            }
+            if rustudio_core::doc::is_a(d.class.as_str(), "BasePart") {
+                return true;
+            }
+            stack.extend_from_slice(d.children());
+        }
+    }
+    false
+}
+
 fn find_all_rigs(doc: &Document) -> Vec<(Ref, String)> {
     let Some(ws) = doc.workspace() else {
         return Vec::new();
@@ -542,6 +619,11 @@ fn detect_selected_rig(doc: &Document) -> Option<Ref> {
                 return Some(cur);
             }
             cur = doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+        }
+    }
+    for &sel in &doc.selection {
+        if is_animatable_target(doc, sel) {
+            return Some(sel);
         }
     }
     None
@@ -619,6 +701,7 @@ struct RigJointInfo {
     part0_name: String,
     part1_name: String,
     is_bone: bool,
+    is_part: bool,
     /// Additional `Bone` instances in sibling `MeshPart`s sharing `part1_name`
     /// (deduplicated from the timeline UI while kept synchronized during posing/playback).
     sibling_bones: Vec<Ref>,
@@ -662,6 +745,7 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             part0_name: p0,
             part1_name: p1,
             is_bone: false,
+            is_part: false,
             sibling_bones: Vec::new(),
             norm_name,
             stripped_name,
@@ -714,6 +798,7 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                     part0_name: p0,
                     part1_name: p1,
                     is_bone: false,
+                    is_part: false,
                     sibling_bones: Vec::new(),
                     norm_name,
                     stripped_name,
@@ -740,6 +825,7 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                         part0_name: p0,
                         part1_name: inst.name.clone(),
                         is_bone: true,
+                        is_part: false,
                         sibling_bones: Vec::new(),
                         norm_name: norm_name.clone(),
                         stripped_name: stripped_name.clone(),
@@ -750,6 +836,102 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             }
             for &ch in inst.children().iter().rev() {
                 stack.push(ch);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(root_inst) = doc.dom.get_by_ref(rig_r) {
+            let push_part = |out: &mut Vec<RigJointInfo>, r: Ref, name: String, part0_name: String| {
+                let norm_name = normalize_joint_key(&name);
+                let stripped_name = strip_rig_prefix_key(&name);
+                out.push(RigJointInfo {
+                    motor: r,
+                    part1: r,
+                    motor_name: name.clone(),
+                    part0_name,
+                    part1_name: name,
+                    is_bone: false,
+                    is_part: true,
+                    sibling_bones: Vec::new(),
+                    norm_name: norm_name.clone(),
+                    stripped_name: stripped_name.clone(),
+                    motor_norm: norm_name,
+                    motor_stripped: stripped_name,
+                });
+            };
+            if rustudio_core::doc::is_a(root_inst.class.as_str(), "BasePart") {
+                if seen_refs.insert(rig_r) {
+                    push_part(&mut out, rig_r, root_inst.name.clone(), String::new());
+                }
+                let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
+                while let Some(cur) = stack.pop() {
+                    let Some(inst) = doc.dom.get_by_ref(cur) else {
+                        continue;
+                    };
+                    if is_anim_data_subtree_class(inst.class.as_str()) {
+                        continue;
+                    }
+                    if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart")
+                        && seen_refs.insert(cur)
+                    {
+                        let p0 = doc
+                            .dom
+                            .get_by_ref(inst.parent())
+                            .map(|i| i.name.clone())
+                            .unwrap_or_else(|| root_inst.name.clone());
+                        push_part(&mut out, cur, inst.name.clone(), p0);
+                    }
+                    for &ch in inst.children().iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            } else if root_inst.class == "Model" {
+                let primary_part = match doc.prop(rig_r, "PrimaryPart") {
+                    Some(Variant::Ref(pp))
+                        if pp.is_some()
+                            && doc.exists(pp)
+                            && doc
+                                .class_of(pp)
+                                .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) =>
+                    {
+                        Some(pp)
+                    }
+                    _ => None,
+                };
+                if let Some(pp) = primary_part {
+                    if let Some(pp_inst) = doc.dom.get_by_ref(pp) {
+                        if seen_refs.insert(pp) {
+                            let p0 = doc
+                                .dom
+                                .get_by_ref(pp_inst.parent())
+                                .map(|i| i.name.clone())
+                                .unwrap_or_else(|| root_inst.name.clone());
+                            push_part(&mut out, pp, pp_inst.name.clone(), p0);
+                        }
+                    }
+                }
+                let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
+                while let Some(cur) = stack.pop() {
+                    let Some(inst) = doc.dom.get_by_ref(cur) else {
+                        continue;
+                    };
+                    if is_anim_data_subtree_class(inst.class.as_str()) {
+                        continue;
+                    }
+                    if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart")
+                        && seen_refs.insert(cur)
+                    {
+                        let p0 = doc
+                            .dom
+                            .get_by_ref(inst.parent())
+                            .map(|i| i.name.clone())
+                            .unwrap_or_else(|| root_inst.name.clone());
+                        push_part(&mut out, cur, inst.name.clone(), p0);
+                    }
+                    for &ch in inst.children().iter().rev() {
+                        stack.push(ch);
+                    }
+                }
             }
         }
     }
@@ -1588,7 +1770,8 @@ fn read_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
         if kf_inst.class != "Keyframe" {
             continue;
         }
-        let time = read_f32_prop(doc, child, "Time", 0.0);
+        let raw_time = read_f32_prop(doc, child, "Time", 0.0);
+        let time = if raw_time.is_finite() { raw_time.max(0.0) } else { 0.0 };
         let mut poses: HashMap<String, PoseData> = HashMap::new();
         for desc in doc.dom.descendants_of(child) {
             if desc.class == "Pose" {
@@ -1648,8 +1831,33 @@ fn read_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
         }
         kfs.push(KeyframeData::new(child, time, poses, markers));
     }
-    kfs.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
-    kfs
+    kfs.sort_by(|a, b| a.time.total_cmp(&b.time));
+    // Merge duplicate keyframes that share the same timestamp (e.g. an empty t=0 Keyframe
+    // paired with an AI-created t=0 Keyframe) so timeline evaluation and playback are deterministic.
+    let mut merged: Vec<KeyframeData> = Vec::with_capacity(kfs.len());
+    for kf in kfs {
+        if let Some(last) = merged.last_mut() {
+            if (last.time - kf.time).abs() < 1e-4 {
+                let mut poses = std::mem::take(&mut last.poses);
+                for (name, pd) in kf.poses {
+                    let should_insert = match poses.get(&name) {
+                        Some(existing) => pd.weight > 0.0 || existing.weight <= 0.0,
+                        None => true,
+                    };
+                    if should_insert {
+                        poses.insert(name, pd);
+                    }
+                }
+                let mut markers = std::mem::take(&mut last.markers);
+                markers.extend(kf.markers);
+                let keep_ref = if last.kf_ref.is_some() { last.kf_ref } else { kf.kf_ref };
+                *last = KeyframeData::new(keep_ref, last.time, poses, markers);
+                continue;
+            }
+        }
+        merged.push(kf);
+    }
+    merged
 }
 
 fn parse_roblox_asset_id(input: &str) -> Option<u64> {
@@ -1697,7 +1905,22 @@ fn safe_quat_from_mat3(m: &Mat3) -> Quat {
     if !m.is_finite() {
         return Quat::IDENTITY;
     }
-    let q = Quat::from_mat3(m);
+    // Gram-Schmidt orthonormalization prevents Quat::from_mat3 panics or mangled limbs
+    // when an imported or AI-authored Pose.CFrame has scaled, skewed, or zero basis columns.
+    let x_len = m.x_axis.length();
+    if !x_len.is_finite() || x_len < 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let x = m.x_axis / x_len;
+    let y_raw = m.y_axis - x * m.y_axis.dot(x);
+    let y_len = y_raw.length();
+    if !y_len.is_finite() || y_len < 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let y = y_raw / y_len;
+    let z = x.cross(y);
+    let ortho = Mat3::from_cols(x, y, z);
+    let q = Quat::from_mat3(&ortho);
     if q.is_finite() && q.length_squared() > 1e-8 {
         q.normalize()
     } else {
@@ -1735,25 +1958,27 @@ fn slerp_xform(a: Xform, b: Xform, alpha: f32) -> Xform {
 /// Evaluates the KeyframeSequence at time `t`, returning per-joint-name Xform
 /// with per-keyframe PoseEasingStyle and PoseEasingDirection curves.
 fn evaluate_clip(kfs: &[KeyframeData], t: f32) -> HashMap<String, Xform> {
-    // Track only the bracketing keyframe pair (prev <= t, next >= t) per joint in a single pass
-    // instead of allocating a Vec of every keyframe sample for every joint.
-    let mut bracket: HashMap<&str, (Option<(f32, &PoseData)>, Option<(f32, &PoseData)>)> =
+    // Track only the bracketing keyframe pair (prev <= t, next >= t) per joint in a single pass,
+    // grouping by normalized key so slight casing/spacing differences across keyframes still interpolate.
+    let mut bracket: HashMap<String, (&str, Option<(f32, &PoseData)>, Option<(f32, &PoseData)>)> =
         HashMap::new();
     for kf in kfs {
         for (name, p) in &kf.poses {
             if p.weight <= 0.0 {
                 continue;
             }
-            let entry = bracket.entry(name.as_str()).or_insert((None, None));
+            let norm = normalize_joint_key(name);
+            let key = if norm.is_empty() { name.clone() } else { norm };
+            let entry = bracket.entry(key).or_insert((name.as_str(), None, None));
             if kf.time <= t {
-                entry.0 = Some((kf.time, p));
-            } else if entry.1.is_none() {
                 entry.1 = Some((kf.time, p));
+            } else if entry.2.is_none() {
+                entry.2 = Some((kf.time, p));
             }
         }
     }
     let mut out = HashMap::with_capacity(bracket.len());
-    for (name, (prev, next)) in bracket {
+    for (_, (canonical_name, prev, next)) in bracket {
         let xf = match (prev, next) {
             (Some((t0, p0)), Some((t1, p1))) => {
                 let span = (t1 - t0).max(1e-5);
@@ -1765,7 +1990,7 @@ fn evaluate_clip(kfs: &[KeyframeData], t: f32) -> HashMap<String, Xform> {
             (None, Some((_, p1))) => p1.xform,
             (None, None) => continue,
         };
-        out.insert(name.to_string(), xf);
+        out.insert(canonical_name.to_string(), xf);
     }
     out
 }
@@ -1816,6 +2041,157 @@ fn part_cframe(doc: &Document, r: Ref) -> Xform {
             pos: Vec3::ZERO,
             rot: Mat3::IDENTITY,
         },
+    }
+}
+
+fn part_size(doc: &Document, r: Ref) -> Vec3 {
+    match doc.prop(r, "Size").or_else(|| doc.prop(r, "size")) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x.abs(), v.y.abs(), v.z.abs()),
+        _ => Vec3::ONE,
+    }
+}
+
+/// Exact world-space `(min_y, max_y)` bounds of an oriented bounding box.
+fn obb_y_bounds(xf: &Xform, size: Vec3) -> (f32, f32) {
+    let half = size.abs() * 0.5;
+    let ext_y = xf.rot.x_axis.y.abs() * half.x
+        + xf.rot.y_axis.y.abs() * half.y
+        + xf.rot.z_axis.y.abs() * half.z;
+    (xf.pos.y - ext_y, xf.pos.y + ext_y)
+}
+
+/// Exact world-space `(min_x, max_x, min_z, max_z)` bounds of an oriented bounding box.
+fn obb_xz_bounds(xf: &Xform, size: Vec3) -> (f32, f32, f32, f32) {
+    let half = size.abs() * 0.5;
+    let ext_x = xf.rot.x_axis.x.abs() * half.x
+        + xf.rot.y_axis.x.abs() * half.y
+        + xf.rot.z_axis.x.abs() * half.z;
+    let ext_z = xf.rot.x_axis.z.abs() * half.x
+        + xf.rot.y_axis.z.abs() * half.y
+        + xf.rot.z_axis.z.abs() * half.z;
+    (
+        xf.pos.x - ext_x,
+        xf.pos.x + ext_x,
+        xf.pos.z - ext_z,
+        xf.pos.z + ext_z,
+    )
+}
+
+/// Scans `Workspace` descendants (skipping `rig_r`'s subtree and `CanCollide == false` parts)
+/// for collidable `BasePart`s supporting `(rest_root.pos.x, rest_root.pos.z)` within a 1.5-stud
+/// stance margin whose `top_y <= rest_root.pos.y + 0.05`, returning the highest supporting surface
+/// (e.g. `SpawnLocation` over `Baseplate`), falling back to `Workspace > Baseplate` top Y or `0.0`.
+fn detect_rig_floor_y(doc: &Document, rig_r: Ref, rest_root: Xform) -> f32 {
+    const STANCE_MARGIN: f32 = 1.5;
+    let Some(ws) = doc.workspace() else {
+        return 0.0;
+    };
+    let Some(ws_inst) = doc.dom.get_by_ref(ws) else {
+        return 0.0;
+    };
+
+    let mut stack: Vec<Ref> = ws_inst.children().to_vec();
+    let mut best_y: Option<f32> = None;
+    let mut baseplate_top_y: Option<f32> = None;
+
+    while let Some(r) = stack.pop() {
+        if r == rig_r {
+            continue;
+        }
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if !is_anim_data_subtree_class(inst.class.as_str()) {
+            stack.extend_from_slice(inst.children());
+        }
+        if !rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+            continue;
+        }
+        if matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false))) {
+            continue;
+        }
+
+        let xf = part_cframe(doc, r);
+        let size = part_size(doc, r);
+        let (_, top_y) = obb_y_bounds(&xf, size);
+        if !top_y.is_finite() {
+            continue;
+        }
+
+        if inst.parent() == ws && inst.name.eq_ignore_ascii_case("Baseplate") {
+            baseplate_top_y = Some(baseplate_top_y.map_or(top_y, |cur| cur.max(top_y)));
+        }
+
+        if top_y > rest_root.pos.y + 0.05 {
+            continue;
+        }
+
+        let (min_x, max_x, min_z, max_z) = obb_xz_bounds(&xf, size);
+        if rest_root.pos.x >= min_x - STANCE_MARGIN
+            && rest_root.pos.x <= max_x + STANCE_MARGIN
+            && rest_root.pos.z >= min_z - STANCE_MARGIN
+            && rest_root.pos.z <= max_z + STANCE_MARGIN
+        {
+            best_y = Some(best_y.map_or(top_y, |cur| cur.max(top_y)));
+        }
+    }
+
+    best_y.or(baseplate_top_y).unwrap_or(0.0)
+}
+
+/// Computes the exact minimum Y across all physical `BasePart`s in `solved` + `extra_solved`
+/// (excluding `root_part` when other limbs exist). If `min_y < floor_y`, uniformly lifts all
+/// `solved` and `extra_solved` transforms by `floor_y - min_y` in `+Y` without mutating
+/// `Motor6D.Transform` or exported `KeyframeSequence` data. Returns the applied Y lift.
+fn enforce_floor_contact(
+    doc: &Document,
+    root_part: Ref,
+    solved: &mut [(Ref, Xform)],
+    extra_solved: &mut [(Ref, Xform)],
+    floor_y: f32,
+) -> f32 {
+    if !floor_y.is_finite() {
+        return 0.0;
+    }
+    let has_non_root_limb = solved
+        .iter()
+        .chain(extra_solved.iter())
+        .any(|&(r, _)| {
+            r != root_part
+                && doc
+                    .class_of(r)
+                    .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
+        });
+
+    let mut min_y = f32::INFINITY;
+    for &(r, xf) in solved.iter().chain(extra_solved.iter()) {
+        if has_non_root_limb && r == root_part {
+            continue;
+        }
+        if !doc
+            .class_of(r)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
+        {
+            continue;
+        }
+        let size = part_size(doc, r);
+        let (part_min_y, _) = obb_y_bounds(&xf, size);
+        if part_min_y.is_finite() {
+            min_y = min_y.min(part_min_y);
+        }
+    }
+
+    if min_y.is_finite() && min_y < floor_y {
+        let lift = floor_y - min_y;
+        for (_, xf) in solved.iter_mut() {
+            xf.pos.y += lift;
+        }
+        for (_, xf) in extra_solved.iter_mut() {
+            xf.pos.y += lift;
+        }
+        lift
+    } else {
+        0.0
     }
 }
 
@@ -2419,8 +2795,9 @@ fn apply_pose_to_rig(
     evaluated: &HashMap<String, Xform>,
     muted_joints: &HashSet<String>,
     rest_root: Option<Xform>,
+    floor_y: Option<f32>,
 ) -> usize {
-    apply_pose_to_rig_with_joints(doc, rig_r, None, evaluated, muted_joints, rest_root)
+    apply_pose_to_rig_with_joints(doc, rig_r, None, evaluated, muted_joints, rest_root, floor_y, &[])
 }
 
 fn apply_pose_to_rig_with_joints(
@@ -2430,6 +2807,8 @@ fn apply_pose_to_rig_with_joints(
     evaluated: &HashMap<String, Xform>,
     muted_joints: &HashSet<String>,
     rest_root: Option<Xform>,
+    floor_y: Option<f32>,
+    saved_part_cframes: &[(Ref, CFrame)],
 ) -> usize {
     let eval_idx = EvaluatedLookup::new(evaluated);
     let owned_joints;
@@ -2440,7 +2819,7 @@ fn apply_pose_to_rig_with_joints(
             &owned_joints
         }
     };
-    let has_motor_joints = joints.iter().any(|j| !j.is_bone);
+    let has_motor_joints = joints.iter().any(|j| !j.is_bone && !j.is_part);
 
     let mut posed_count = 0usize;
     if has_motor_joints {
@@ -2480,29 +2859,28 @@ fn apply_pose_to_rig_with_joints(
         }
 
         let mut world_parts: HashMap<Ref, Xform> = HashMap::new();
+        let mut solved: Vec<(Ref, Xform)> = Vec::new();
         if rig.root.is_some() && !rig.joints.is_empty() {
             let root_xf = rest_root.unwrap_or_else(|| part_cframe(doc, rig.root));
-            let solved = rig.solve(root_xf, &transforms);
+            solved = rig.solve(root_xf, &transforms);
             for &(r, xf) in &solved {
                 world_parts.insert(r, xf);
             }
-            posed_count += solved.len();
-            write_pose(doc, &solved, None);
         }
 
         // Fallback FK propagation for any Motor6D / AnimationConstraint under `rig_r`
         // that `Rig::read` could not chain from `rig.root`.
         let mut extra_joints: Vec<(Ref, String, Ref, Ref, Xform, Xform)> = Vec::new();
         for j in joints {
-            if j.is_bone || handled_motors.contains(&j.motor) {
+            if j.is_bone || j.is_part || handled_motors.contains(&j.motor) {
                 continue;
             }
             if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(doc, j.motor) {
                 extra_joints.push((j.motor, j.motor_name.clone(), p0, p1, c0, c1));
             }
         }
+        let mut extra_solved: Vec<(Ref, Xform)> = Vec::new();
         if !extra_joints.is_empty() {
-            let mut extra_solved: Vec<(Ref, Xform)> = Vec::new();
             let mut remaining = extra_joints;
             let mut guard = 0usize;
             while !remaining.is_empty() && guard < 32 {
@@ -2558,10 +2936,18 @@ fn apply_pose_to_rig_with_joints(
                 }
                 remaining = next_remaining;
             }
-            if !extra_solved.is_empty() {
-                posed_count += extra_solved.len();
-                write_pose(doc, &extra_solved, None);
-            }
+        }
+
+        if let Some(fy) = floor_y {
+            enforce_floor_contact(doc, rig.root, &mut solved, &mut extra_solved, fy);
+        }
+        if !solved.is_empty() {
+            posed_count += solved.len();
+            write_pose(doc, &solved, None);
+        }
+        if !extra_solved.is_empty() {
+            posed_count += extra_solved.len();
+            write_pose(doc, &extra_solved, None);
         }
     }
 
@@ -2590,6 +2976,36 @@ fn apply_pose_to_rig_with_joints(
             doc.set_prop_live(sb, tr_prop, Variant::CFrame(safe_cf));
             posed_count += 1;
         }
+    }
+
+    // Apply delta CFrames for standalone BasePart / MeshPart / unrigged Model targets.
+    let mut part_solved: Vec<(Ref, Xform)> = Vec::new();
+    for j in joints {
+        if !j.is_part || !doc.exists(j.part1) {
+            continue;
+        }
+        let delta_xf = if muted_joints.contains(&j.part1_name) {
+            Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            }
+        } else {
+            eval_idx.get_joint(j).unwrap_or(Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            })
+        };
+        let rest_xf = saved_part_cframes
+            .iter()
+            .find(|(r, _)| *r == j.part1)
+            .map(|(_, cf)| Xform::from_cframe(cf))
+            .unwrap_or_else(|| part_cframe(doc, j.part1));
+        let world_xf = rustudio_engine::ltypes::cf_mul(&rest_xf, &sanitize_xform(delta_xf));
+        part_solved.push((j.part1, world_xf));
+    }
+    if !part_solved.is_empty() {
+        posed_count += part_solved.len();
+        write_pose(doc, &part_solved, None);
     }
 
     posed_count
@@ -2675,6 +3091,21 @@ impl Editor {
         v
     }
 
+    fn anim_cached_floor_y(&mut self, rig_r: Ref, rest_root: Xform) -> f32 {
+        if let Some(fy) = self.ui.anim.floor_y_override {
+            return fy;
+        }
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        if let Some((k, fy)) = self.ui.anim.cached_floor_y {
+            if k == key {
+                return fy;
+            }
+        }
+        let fy = detect_rig_floor_y(&self.game.doc, rig_r, rest_root);
+        self.ui.anim.cached_floor_y = Some((key, fy));
+        fy
+    }
+
     fn anim_cached_kfs(&mut self, clip_r: Ref) -> Rc<Vec<KeyframeData>> {
         let key = (
             self.game.doc.id,
@@ -2751,7 +3182,7 @@ impl Editor {
             .ui
             .anim
             .rig_ref
-            .is_none_or(|r| !self.game.doc.exists(r) || !is_rig_model(&self.game.doc, r))
+            .is_none_or(|r| !self.game.doc.exists(r) || !is_animatable_target(&self.game.doc, r))
         {
             let rigs = self.anim_cached_rigs();
             self.ui.anim.rig_ref = rigs.first().map(|(r, _)| *r);
@@ -2799,7 +3230,8 @@ impl Editor {
         self.ui.anim.playing = was_playing;
         self.ui.anim.last_tick = was_tick;
         let joints = self.anim_cached_joints(rig_r);
-        let has_motor = joints.iter().any(|j| !j.is_bone);
+        let has_motor = joints.iter().any(|j| !j.is_bone && !j.is_part);
+        let has_part = joints.iter().any(|j| j.is_part);
         let root_xf = if has_motor {
             let rig = Rig::read(&self.game.doc, rig_r);
             if rig.root.is_some() {
@@ -2810,6 +3242,14 @@ impl Editor {
                     rot: Mat3::IDENTITY,
                 }
             }
+        } else if has_part
+            && self
+                .game
+                .doc
+                .class_of(rig_r)
+                .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
+        {
+            part_cframe(&self.game.doc, rig_r)
         } else {
             Xform {
                 pos: Vec3::ZERO,
@@ -2817,8 +3257,13 @@ impl Editor {
             }
         };
         let mut saved = Vec::new();
-        if has_motor {
+        if has_motor || has_part {
             if let Some(root_inst) = self.game.doc.dom.get_by_ref(rig_r) {
+                if rustudio_core::doc::is_a(root_inst.class.as_str(), "BasePart") {
+                    if let Some(Variant::CFrame(cf)) = self.game.doc.prop(rig_r, "CFrame") {
+                        saved.push((rig_r, cf));
+                    }
+                }
                 let mut stack: Vec<Ref> = root_inst.children().to_vec();
                 while let Some(cur) = stack.pop() {
                     let Some(desc) = self.game.doc.dom.get_by_ref(cur) else {
@@ -2899,15 +3344,40 @@ impl Editor {
 
     /// Returns the world-space joint pivot (`Part0.CFrame * C0`) and joint-space axes for `part_r`.
     pub(crate) fn active_rig_joint_pivot(&self, part_r: Ref) -> Option<(Vec3, Mat3)> {
-        let (_rig_r, j) = self.active_rig_joint_for_part(part_r)?;
-        let p0 = self
-            .game
-            .scene
-            .get(j.part0)
-            .map(|sp| sp.xf)
-            .unwrap_or_else(|| part_cframe(&self.game.doc, j.part0));
-        let pivot = rustudio_engine::ltypes::cf_mul(&p0, &j.c0);
-        Some((pivot.pos, pivot.rot))
+        if let Some((_rig_r, j)) = self.active_rig_joint_for_part(part_r) {
+            let p0 = self
+                .game
+                .scene
+                .get(j.part0)
+                .map(|sp| sp.xf)
+                .unwrap_or_else(|| part_cframe(&self.game.doc, j.part0));
+            let pivot = rustudio_engine::ltypes::cf_mul(&p0, &j.c0);
+            return Some((pivot.pos, pivot.rot));
+        }
+        if !self.ui.anim.anim_open || !self.is_active_rig_part(part_r) {
+            return None;
+        }
+        let rig_r = self.ui.anim.rig_ref?;
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        let is_part_joint = match self.ui.anim.cached_joints.as_ref() {
+            Some((k, v)) if *k == key => v.iter().any(|j| j.is_part && j.part1 == part_r),
+            _ => rig_joints(&self.game.doc, rig_r)
+                .iter()
+                .any(|j| j.is_part && j.part1 == part_r),
+        };
+        if is_part_joint {
+            let rest_xf = self
+                .ui
+                .anim
+                .saved_part_cframes
+                .iter()
+                .find(|(r, _)| *r == part_r)
+                .map(|(_, cf)| Xform::from_cframe(cf))
+                .or_else(|| self.game.scene.get(part_r).map(|sp| sp.xf))
+                .unwrap_or_else(|| part_cframe(&self.game.doc, part_r));
+            return Some((rest_xf.pos, rest_xf.rot));
+        }
+        None
     }
 
     /// Syncs 3D viewport selection of a rig limb to `selected_joint` by `Ref` and auto-switches
@@ -2931,20 +3401,44 @@ impl Editor {
 
     /// Begins a joint-space 3D gizmo drag on `part_r`, returning `(rig_r, motor, part1, part1_name, start_transform)`.
     pub(crate) fn begin_rig_joint_drag(&mut self, part_r: Ref) -> Option<(Ref, Ref, Ref, String, Xform)> {
-        let (rig_r, j) = self.active_rig_joint_for_part(part_r)?;
-        let p1_name = self.game.doc.dom.get_by_ref(j.part1)?.name.clone();
+        if let Some((rig_r, j)) = self.active_rig_joint_for_part(part_r) {
+            let p1_name = self.game.doc.dom.get_by_ref(j.part1)?.name.clone();
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+            self.ui.anim.pose_euler_cache = None;
+            self.ensure_pose_snapshot(rig_r);
+            let start_transform = match self.game.doc.prop(j.motor, "Transform") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                },
+            };
+            return Some((rig_r, j.motor, j.part1, p1_name, start_transform));
+        }
+        if !self.ui.anim.anim_open || !self.is_active_rig_part(part_r) {
+            return None;
+        }
+        let rig_r = self.ui.anim.rig_ref?;
+        let joints = self.anim_cached_joints(rig_r);
+        let pj = joints.iter().find(|j| j.is_part && j.part1 == part_r)?;
+        let p1_name = pj.part1_name.clone();
         self.ui.anim.playing = false;
         self.ui.anim.last_tick = None;
         self.ui.anim.pose_euler_cache = None;
         self.ensure_pose_snapshot(rig_r);
-        let start_transform = match self.game.doc.prop(j.motor, "Transform") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
-        Some((rig_r, j.motor, j.part1, p1_name, start_transform))
+        let rest_xf = self
+            .ui
+            .anim
+            .saved_part_cframes
+            .iter()
+            .find(|(r, _)| *r == part_r)
+            .map(|(_, cf)| Xform::from_cframe(cf))
+            .unwrap_or_else(|| part_cframe(&self.game.doc, part_r));
+        let cur_xf = part_cframe(&self.game.doc, part_r);
+        let start_transform =
+            rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&rest_xf), &cur_xf);
+        Some((rig_r, part_r, part_r, p1_name, start_transform))
     }
 
     /// Updates `Motor6D.Transform` live during a 3D gizmo drag and propagates FK to all child limbs.
@@ -2957,6 +3451,25 @@ impl Editor {
             pos: if xf.pos.is_finite() { xf.pos } else { Vec3::ZERO },
             rot: Mat3::from_quat(safe_quat_from_mat3(&xf.rot)),
         };
+        if self
+            .game
+            .doc
+            .class_of(motor)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
+        {
+            let rest_xf = self
+                .ui
+                .anim
+                .saved_part_cframes
+                .iter()
+                .find(|(r, _)| *r == motor)
+                .map(|(_, cf)| Xform::from_cframe(cf))
+                .unwrap_or_else(|| part_cframe(&self.game.doc, motor));
+            let world_xf = rustudio_engine::ltypes::cf_mul(&rest_xf, &safe_xf);
+            write_pose(&mut self.game.doc, &[(motor, world_xf)], None);
+            self.game.scene.sync(&mut self.game.doc);
+            return;
+        }
         let safe_cf = safe_xf.to_cframe();
         self.game
             .doc
@@ -3014,7 +3527,11 @@ impl Editor {
                 .anim
                 .rest_root
                 .unwrap_or_else(|| part_cframe(&self.game.doc, rig.root));
-            let solved = rig.solve(root_xf, &transforms);
+            let mut solved = rig.solve(root_xf, &transforms);
+            if self.ui.anim.floor_collision {
+                let fy = self.anim_cached_floor_y(rig_r, root_xf);
+                enforce_floor_contact(&self.game.doc, rig.root, &mut solved, &mut [], fy);
+            }
             write_pose(&mut self.game.doc, &solved, None);
             self.game.scene.sync(&mut self.game.doc);
         }
@@ -3022,6 +3539,307 @@ impl Editor {
 
     /// Commits a clean undo step for a 3D joint gizmo pose edit, auto-creating a default clip
     /// if `clip_ref` is `None` so the rig is never permanently corrupted.
+    /// Captures a complete, ref-independent snapshot of `clip_r` plus camera/VFX tracks for RuANIMATOR undo/redo.
+    fn capture_anim_snapshot(&self, clip_r: Ref) -> AnimClipSnapshot {
+        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let keyframes = kfs
+            .into_iter()
+            .filter(|k| k.kf_ref.is_some())
+            .map(|k| {
+                let poses = k
+                    .poses
+                    .into_iter()
+                    .map(|(name, p)| {
+                        (
+                            name,
+                            AnimPoseSnapshot {
+                                xform: p.xform,
+                                weight: p.weight,
+                                easing_style: p.easing_style,
+                                easing_dir: p.easing_dir,
+                            },
+                        )
+                    })
+                    .collect();
+                let markers = k.markers.into_iter().map(|m| (m.name, m.value)).collect();
+                AnimKeyframeSnapshot {
+                    time: k.time,
+                    poses,
+                    markers,
+                }
+            })
+            .collect();
+        AnimClipSnapshot {
+            clip_ref: clip_r,
+            time: self.ui.anim.time,
+            selected_kf_time: self.ui.anim.selected_kf_time,
+            keyframes,
+            cam_keyframes: self.ui.anim.cam_keyframes.clone(),
+            vfx_keyframes: self.ui.anim.vfx_keyframes.clone(),
+        }
+    }
+
+    /// Pushes the current state of `clip_r` onto RuANIMATOR's bounded undo stack and clears redo.
+    fn push_anim_undo(&mut self, clip_r: Ref) {
+        if !self.game.doc.exists(clip_r) {
+            return;
+        }
+        if self
+            .ui
+            .anim
+            .undo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref != clip_r)
+        {
+            self.ui.anim.undo_stack.clear();
+        }
+        let snap = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.undo_stack.push(snap);
+        if self.ui.anim.undo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.undo_stack.remove(0);
+        }
+        self.ui.anim.redo_stack.clear();
+    }
+
+    fn build_keyframe_builder_from_snapshot(
+        &self,
+        rig_r: Option<Ref>,
+        snap: &AnimKeyframeSnapshot,
+    ) -> InstanceBuilder {
+        let mut root_name = "HumanoidRootPart".to_string();
+        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_part1s: Vec<String> = Vec::new();
+        if let Some(rr) = rig_r {
+            let rig = Rig::read(&self.game.doc, rr);
+            if let Some(rn) = self.game.doc.dom.get_by_ref(rig.root).map(|i| i.name.clone()) {
+                root_name = rn;
+            } else if let Some(rn) = self.game.doc.dom.get_by_ref(rr).map(|i| i.name.clone()) {
+                root_name = rn;
+            }
+            for j in rig_joints(&self.game.doc, rr) {
+                children_map
+                    .entry(j.part0_name.clone())
+                    .or_default()
+                    .push(j.part1_name.clone());
+                all_part1s.push(j.part1_name);
+            }
+        }
+
+        fn build_pose(
+            name: &str,
+            children_map: &HashMap<String, Vec<String>>,
+            poses: &HashMap<String, AnimPoseSnapshot>,
+            visited: &mut std::collections::HashSet<String>,
+        ) -> InstanceBuilder {
+            visited.insert(name.to_string());
+            let (xf, weight, style, dir) = match poses.get(name) {
+                Some(p) => (p.xform, p.weight, p.easing_style, p.easing_dir),
+                None => (
+                    Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    },
+                    0.0,
+                    PoseEasingStyle::Linear,
+                    PoseEasingDirection::In,
+                ),
+            };
+            let mut b = InstanceBuilder::new("Pose")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
+                .with_property("Weight", Variant::Float32(weight))
+                .with_property("EasingStyle", style.to_variant())
+                .with_property("EasingDirection", dir.to_variant());
+            if let Some(kids) = children_map.get(name) {
+                for kid in kids {
+                    if !visited.contains(kid) {
+                        b.add_child(build_pose(kid, children_map, poses, visited));
+                    }
+                }
+            }
+            b
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        let mut root_pose = build_pose(&root_name, &children_map, &snap.poses, &mut visited);
+        for p1 in &all_part1s {
+            if !visited.contains(p1) && snap.poses.contains_key(p1) {
+                root_pose.add_child(build_pose(p1, &children_map, &snap.poses, &mut visited));
+            }
+        }
+        for name in snap.poses.keys() {
+            if !visited.contains(name) {
+                root_pose.add_child(build_pose(name, &children_map, &snap.poses, &mut visited));
+            }
+        }
+
+        let mut kf_builder = InstanceBuilder::new("Keyframe")
+            .with_name("Keyframe")
+            .with_property("Time", Variant::Float32(snap.time))
+            .with_child(root_pose);
+        for (mname, mval) in &snap.markers {
+            kf_builder.add_child(
+                InstanceBuilder::new("KeyframeMarker")
+                    .with_name(mname.clone())
+                    .with_property("Value", Variant::String(mval.clone())),
+            );
+        }
+        kf_builder
+    }
+
+    fn restore_anim_snapshot(&mut self, snap: &AnimClipSnapshot) -> bool {
+        let clip_r = snap.clip_ref;
+        if !self.game.doc.exists(clip_r) {
+            return false;
+        }
+        let existing_kfs: Vec<Ref> = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .map(|inst| {
+                inst.children()
+                    .iter()
+                    .copied()
+                    .filter(|&c| self.game.doc.class_of(c).as_deref() == Some("Keyframe"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !existing_kfs.is_empty() {
+            self.game.doc.remove(&existing_kfs);
+        }
+        for kf in &snap.keyframes {
+            let builder = self.build_keyframe_builder_from_snapshot(self.ui.anim.rig_ref, kf);
+            self.game.doc.insert(clip_r, builder);
+        }
+        self.ui.anim.time = snap.time;
+        self.ui.anim.selected_kf_time = snap.selected_kf_time;
+        self.ui.anim.cam_keyframes = snap.cam_keyframes.clone();
+        self.ui.anim.vfx_keyframes = snap.vfx_keyframes.clone();
+        self.ui.anim.dragging_kf = None;
+        self.ui.anim.graph_drag = None;
+        self.ui.anim.pose_euler_cache = None;
+        self.ui.anim.pose_slider_undo_pushed = false;
+        self.ui.anim.cached_kfs = None;
+        self.ui.anim.playing = false;
+        self.ui.anim.last_tick = None;
+        if let Some(rig_r) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
+            if snap.keyframes.is_empty() {
+                self.stop_anim_preview();
+            } else {
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+        true
+    }
+
+    /// True when RuANIMATOR has an animation undo step available for the active clip.
+    pub fn can_anim_undo(&self) -> bool {
+        self.ui.anim.clip_ref.is_some_and(|cr| {
+            self.game.doc.exists(cr)
+                && self
+                    .ui
+                    .anim
+                    .undo_stack
+                    .last()
+                    .is_some_and(|s| s.clip_ref == cr)
+        })
+    }
+
+    /// True when RuANIMATOR has an animation redo step available for the active clip.
+    pub fn can_anim_redo(&self) -> bool {
+        self.ui.anim.clip_ref.is_some_and(|cr| {
+            self.game.doc.exists(cr)
+                && self
+                    .ui
+                    .anim
+                    .redo_stack
+                    .last()
+                    .is_some_and(|s| s.clip_ref == cr)
+        })
+    }
+
+    /// Undoes the last RuANIMATOR clip edit (pose, keyframe, retime, paste, mirror, etc.).
+    pub fn anim_undo(&mut self) -> bool {
+        let Some(clip_r) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) else {
+            return false;
+        };
+        if !self
+            .ui
+            .anim
+            .undo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref == clip_r)
+        {
+            return false;
+        }
+        let Some(prev) = self.ui.anim.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.redo_stack.push(cur);
+        if self.ui.anim.redo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.redo_stack.remove(0);
+        }
+        self.restore_anim_snapshot(&prev)
+    }
+
+    /// Redoes the last undone RuANIMATOR clip edit.
+    pub fn anim_redo(&mut self) -> bool {
+        let Some(clip_r) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) else {
+            return false;
+        };
+        if !self
+            .ui
+            .anim
+            .redo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref == clip_r)
+        {
+            return false;
+        }
+        let Some(next) = self.ui.anim.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.undo_stack.push(cur);
+        if self.ui.anim.undo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.undo_stack.remove(0);
+        }
+        self.restore_anim_snapshot(&next)
+    }
+
+    fn handle_anim_undo_redo_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let redo_shortcut = self.can_anim_redo()
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(cs, egui::Key::Z))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Y,
+                    ))
+            });
+        if redo_shortcut {
+            self.anim_redo();
+            ctx.request_repaint();
+            return;
+        }
+        let undo_shortcut = self.can_anim_undo()
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Z,
+                ))
+            });
+        if undo_shortcut {
+            self.anim_undo();
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn commit_joint_pose_edit(&mut self, rig_r: Ref, joint_name: &str, xf: Xform) {
         if !self.game.doc.exists(rig_r) || self.ui.anim.locked_joints.contains(joint_name) {
             return;
@@ -3033,6 +3851,7 @@ impl Editor {
             return;
         };
         if self.ui.anim.auto_key {
+            self.push_anim_undo(clip_r);
             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
             self.write_joint_pose_inner(clip_r, t, joint_name, xf, false);
             self.ui.anim.selected_kf_time = Some(t);
@@ -3118,6 +3937,20 @@ impl Editor {
         let kfs = self.anim_cached_kfs(clip_r);
         let joints = self.anim_cached_joints(rig_r);
         let evaluated = evaluate_clip(&kfs, self.ui.anim.time);
+        let floor_y = self.ui.anim.floor_collision.then(|| {
+            let rest_root = self.ui.anim.rest_root.unwrap_or_else(|| {
+                let rig = Rig::read(&self.game.doc, rig_r);
+                if rig.root.is_some() {
+                    part_cframe(&self.game.doc, rig.root)
+                } else {
+                    Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    }
+                }
+            });
+            self.anim_cached_floor_y(rig_r, rest_root)
+        });
         apply_pose_to_rig_with_joints(
             &mut self.game.doc,
             rig_r,
@@ -3125,6 +3958,8 @@ impl Editor {
             &evaluated,
             &self.ui.anim.muted_joints,
             self.ui.anim.rest_root,
+            floor_y,
+            &self.ui.anim.saved_part_cframes,
         );
         self.apply_cam_and_vfx_tracks();
         self.bump_cached_kfs_journal();
@@ -3279,44 +4114,79 @@ impl Editor {
         }
         let Some(clip_r) = self.ui.anim.clip_ref else { return };
         let rig = Rig::read(&self.game.doc, rig_r);
+        let joints = self.anim_cached_joints(rig_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         let mut any_captured = false;
+        let mut undo_pushed = false;
         for &part_r in moved_parts {
-            let Some(j) = rig.joints.iter().find(|j| {
+            if let Some(j) = rig.joints.iter().find(|j| {
                 j.part1 == part_r
                     && self
                         .game
                         .doc
                         .class_of(j.motor)
                         .is_some_and(|c| is_animatable_joint_class(&c))
-            }) else {
-                continue;
-            };
-            let Some(p1_name) = self.game.doc.dom.get_by_ref(j.part1).map(|i| i.name.clone()) else {
-                continue;
-            };
-            if self.ui.anim.locked_joints.contains(&p1_name) {
-                continue;
+            }) {
+                let Some(p1_name) = self.game.doc.dom.get_by_ref(j.part1).map(|i| i.name.clone()) else {
+                    continue;
+                };
+                if self.ui.anim.locked_joints.contains(&p1_name) {
+                    continue;
+                }
+                // Snapshot rest pose before mutating (if not already snapshotted)
+                self.ui.anim.playing = false;
+                self.ui.anim.last_tick = None;
+                if self.ui.anim.active_pose_rig != Some(rig_r) {
+                    self.ensure_pose_snapshot(rig_r);
+                }
+                // Inverse of Rig::solve: Part1 = Part0 * C0 * Transform * C1^-1
+                // => Transform = (Part0 * C0)^-1 * Part1 * C1
+                let p0 = part_cframe(&self.game.doc, j.part0);
+                let p1 = part_cframe(&self.game.doc, j.part1);
+                let p0_c0 = rustudio_engine::ltypes::cf_mul(&p0, &j.c0);
+                let inv_p0_c0 = rustudio_engine::ltypes::cf_inv(&p0_c0);
+                let transform = rustudio_engine::ltypes::cf_mul(
+                    &rustudio_engine::ltypes::cf_mul(&inv_p0_c0, &p1),
+                    &j.c1,
+                );
+                if !undo_pushed {
+                    self.push_anim_undo(clip_r);
+                    undo_pushed = true;
+                }
+                self.write_joint_pose_inner(clip_r, t, &p1_name, transform, false);
+                self.ui.anim.selected_joint = Some(p1_name);
+                any_captured = true;
+            } else if let Some(pj) = joints.iter().find(|j| j.is_part && j.part1 == part_r) {
+                let p1_name = pj.part1_name.clone();
+                if self.ui.anim.locked_joints.contains(&p1_name) {
+                    continue;
+                }
+                self.ui.anim.playing = false;
+                self.ui.anim.last_tick = None;
+                if self.ui.anim.active_pose_rig != Some(rig_r) {
+                    self.ensure_pose_snapshot(rig_r);
+                }
+                let rest_xf = self
+                    .ui
+                    .anim
+                    .saved_part_cframes
+                    .iter()
+                    .find(|(r, _)| *r == part_r)
+                    .map(|(_, cf)| Xform::from_cframe(cf))
+                    .unwrap_or_else(|| part_cframe(&self.game.doc, part_r));
+                let cur_xf = part_cframe(&self.game.doc, part_r);
+                let delta = rustudio_engine::ltypes::cf_mul(
+                    &rustudio_engine::ltypes::cf_inv(&rest_xf),
+                    &cur_xf,
+                );
+                if !undo_pushed {
+                    self.push_anim_undo(clip_r);
+                    undo_pushed = true;
+                }
+                self.write_joint_pose_inner(clip_r, t, &p1_name, delta, false);
+                self.ui.anim.selected_joint = Some(p1_name);
+                any_captured = true;
             }
-            // Snapshot rest pose before mutating (if not already snapshotted)
-            self.ui.anim.playing = false;
-            self.ui.anim.last_tick = None;
-            if self.ui.anim.active_pose_rig != Some(rig_r) {
-                self.ensure_pose_snapshot(rig_r);
-            }
-            // Inverse of Rig::solve: Part1 = Part0 * C0 * Transform * C1^-1
-            // => Transform = (Part0 * C0)^-1 * Part1 * C1
-            let p0 = part_cframe(&self.game.doc, j.part0);
-            let p1 = part_cframe(&self.game.doc, j.part1);
-            let p0_c0 = rustudio_engine::ltypes::cf_mul(&p0, &j.c0);
-            let inv_p0_c0 = rustudio_engine::ltypes::cf_inv(&p0_c0);
-            let transform = rustudio_engine::ltypes::cf_mul(
-                &rustudio_engine::ltypes::cf_mul(&inv_p0_c0, &p1),
-                &j.c1,
-            );
-            self.write_joint_pose_inner(clip_r, t, &p1_name, transform, false);
-            self.ui.anim.selected_joint = Some(p1_name);
-            any_captured = true;
         }
         if any_captured {
             self.apply_live_pose(rig_r, clip_r);
@@ -3378,6 +4248,8 @@ impl Editor {
         if let Some(rr) = rig_r {
             let rig = Rig::read(&self.game.doc, rr);
             if let Some(rn) = self.game.doc.dom.get_by_ref(rig.root).map(|i| i.name.clone()) {
+                root_name = rn;
+            } else if let Some(rn) = self.game.doc.dom.get_by_ref(rr).map(|i| i.name.clone()) {
                 root_name = rn;
             }
             for j in rig_joints(&self.game.doc, rr) {
@@ -3630,8 +4502,8 @@ impl Editor {
             }
             return;
         }
-        let bytes = match serialize_publish_rbxm(&self.game.doc, &refs) {
-            Ok(b) => b,
+        let (mut temp_dom, out_roots) = match build_publish_dom(&self.game.doc, &refs) {
+            Ok(v) => v,
             Err(e) => {
                 if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
                     pub_dlg.status = PublishStatus::Error(e);
@@ -3639,6 +4511,12 @@ impl Editor {
                 return;
             }
         };
+        let doc_dir = self
+            .game
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
 
         let (tx, rx) = mpsc::channel();
         let safe_name: String = name
@@ -3654,17 +4532,37 @@ impl Editor {
                 rustudio_account::cloud::Endpoints::default(),
                 None,
             );
-            let res = api
-                .upload_asset(
-                    asset_type,
-                    &name,
-                    &desc,
-                    creator_group_id,
-                    &filename,
-                    "model/x-rbxm",
-                    &bytes,
-                )
-                .map_err(|e| e.0);
+            if asset_type == "Model" {
+                let (uploaded_count, warnings) =
+                    crate::cloud_ui::materialize_local_assets_for_publish_with_dir(
+                        &api,
+                        creator_group_id,
+                        &mut temp_dom,
+                        doc_dir.as_deref(),
+                    );
+                for warn in warnings {
+                    log::warn!("{warn}");
+                }
+                if uploaded_count > 0 {
+                    log::info!(
+                        "Uploaded {uploaded_count} local asset(s) to Roblox before publishing Model"
+                    );
+                }
+            }
+            let res = match serialize_publish_dom(&mut temp_dom, &out_roots) {
+                Ok(bytes) => api
+                    .upload_asset(
+                        asset_type,
+                        &name,
+                        &desc,
+                        creator_group_id,
+                        &filename,
+                        "model/x-rbxm",
+                        &bytes,
+                    )
+                    .map_err(|e| e.0),
+                Err(e) => Err(e),
+            };
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });
@@ -4265,6 +5163,7 @@ impl Editor {
         } else {
             clip_poses
         };
+        self.push_anim_undo(clip_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         for (joint_name, xf) in &to_apply {
             if !self.ui.anim.locked_joints.contains(joint_name) {
@@ -4310,6 +5209,7 @@ impl Editor {
         if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
             return;
         }
+        self.push_anim_undo(clip_r);
         let t = snap_time_to_fps(target_t, self.ui.anim.fps, self.ui.anim.snap_frames);
         let kf_r = self.ensure_keyframe_at(clip_r, t);
         for (joint_name, (xf, style, dir)) in &cb.poses {
@@ -4364,6 +5264,7 @@ impl Editor {
         if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
             return;
         }
+        self.push_anim_undo(clip_r);
         let joints = rig_joints(&self.game.doc, rig_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         let id_xf = Xform {
@@ -4407,6 +5308,7 @@ impl Editor {
     /// and a compact Rig + Clip + Joint picker that never covers the whole screen.
     fn floating_moon_animator_ui(&mut self, ctx: &egui::Context) {
         self.sync_anim_selection();
+        self.handle_anim_undo_redo_shortcuts(ctx);
         if self.ui.anim.playing {
             ctx.request_repaint();
         }
@@ -4434,6 +5336,7 @@ impl Editor {
 
                 // Row 1: Rig + Clip + New Clip + Auto-Key
                 ui.horizontal_wrapped(|ui| {
+                    let rig_entries = self.anim_rig_combo_entries(&rigs);
                     let rig_label = rig_r
                         .and_then(|r| self.game.doc.dom.get_by_ref(r))
                         .map(|i| i.name.clone())
@@ -4442,7 +5345,7 @@ impl Editor {
                         .selected_text(rig_label)
                         .width(108.0)
                         .show_ui(ui, |ui| {
-                            for (r, name) in rigs.iter() {
+                            for (r, name) in rig_entries.iter() {
                                 if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
                                     self.stop_anim_preview();
                                     self.ui.anim.rig_ref = Some(*r);
@@ -4487,6 +5390,20 @@ impl Editor {
                     if ui.add_sized([82.0, 32.0], auto_btn).clicked() {
                         self.ui.anim.auto_key = !self.ui.anim.auto_key;
                     }
+
+                    let floor_btn = egui::Button::new(if self.ui.anim.floor_collision { "Floor: ON" } else { "Floor" })
+                        .fill(if self.ui.anim.floor_collision { pal.success } else { pal.panel });
+                    if ui
+                        .add_sized([74.0, 32.0], floor_btn)
+                        .on_hover_text("Floor Collision (keep rig feet flush with the ground)")
+                        .clicked()
+                    {
+                        self.ui.anim.floor_collision = !self.ui.anim.floor_collision;
+                        self.ui.anim.cached_floor_y = None;
+                        if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                            self.apply_live_pose(rr, cr);
+                        }
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -4521,8 +5438,26 @@ impl Editor {
                             self.jump_next_keyframe(rr, cr, &kfs);
                         }
 
+                        let can_u = self.can_anim_undo();
+                        let can_r = self.can_anim_redo();
+                        if ui
+                            .add_enabled(can_u, egui::Button::new("Undo").min_size(Vec2::new(54.0, 36.0)))
+                            .on_hover_text("Undo animation edit (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.anim_undo();
+                        }
+                        if ui
+                            .add_enabled(can_r, egui::Button::new("Redo").min_size(Vec2::new(54.0, 36.0)))
+                            .on_hover_text("Redo animation edit (Ctrl+Y / Ctrl+Shift+Z)")
+                            .clicked()
+                        {
+                            self.anim_redo();
+                        }
+
                         let add_btn = egui::Button::new("+ Keyframe").fill(pal.anim_accent);
                         if ui.add_sized([92.0, 36.0], add_btn).clicked() {
+                            self.push_anim_undo(cr);
                             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
                             let _ = self.ensure_keyframe_at(cr, t);
                             if let Some(jname) = self.ui.anim.selected_joint.clone() {
@@ -4539,6 +5474,7 @@ impl Editor {
                         if ui.add_sized([68.0, 36.0], egui::Button::new("- Key")).on_hover_text("Delete keyframe at playhead").clicked() {
                             let t = self.ui.anim.selected_kf_time.unwrap_or(self.ui.anim.time);
                             if let Some(kf) = kfs.iter().find(|k| (k.time - t).abs() < 0.015) {
+                                self.push_anim_undo(cr);
                                 let _ = self.game.doc.remove(&[kf.kf_ref]);
                                 self.ui.anim.selected_kf_time = None;
                                 self.apply_live_pose(rr, cr);
@@ -4556,7 +5492,7 @@ impl Editor {
                             self.reset_all_joints_at_playhead(rr, cr);
                         }
                     } else {
-                        ui.label("Select a Rig and Clip to animate.");
+                        ui.label("Select a Rig, Part, MeshPart, or Model and a Clip to animate.");
                     }
                 });
 
@@ -4636,8 +5572,46 @@ impl Editor {
         self.ui.anim.floating_moon_open = open;
     }
 
+    fn anim_rig_combo_entries(&self, rigs: &[(Ref, String)]) -> Vec<(Ref, String)> {
+        let mut entries: Vec<(Ref, String)> = Vec::with_capacity(rigs.len() + 2);
+        let mut seen: HashSet<Ref> = rigs.iter().map(|(r, _)| *r).collect();
+        let label_for_non_rig = |r: Ref| -> Option<String> {
+            if !self.game.doc.exists(r)
+                || is_rig_model(&self.game.doc, r)
+                || !is_animatable_target(&self.game.doc, r)
+            {
+                return None;
+            }
+            let inst = self.game.doc.dom.get_by_ref(r)?;
+            if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+                Some(format!("{} [Part]", inst.name))
+            } else if inst.class == "Model" {
+                Some(format!("{} [Model]", inst.name))
+            } else {
+                None
+            }
+        };
+        if let Some(bound) = self.ui.anim.rig_ref {
+            if seen.insert(bound) {
+                if let Some(lbl) = label_for_non_rig(bound) {
+                    entries.push((bound, lbl));
+                }
+            }
+        }
+        for &sel in &self.game.doc.selection {
+            if seen.insert(sel) {
+                if let Some(lbl) = label_for_non_rig(sel) {
+                    entries.push((sel, lbl));
+                }
+            }
+        }
+        entries.extend(rigs.iter().cloned());
+        entries
+    }
+
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
+        self.handle_anim_undo_redo_shortcuts(ui.ctx());
         if self.ui.anim.playing {
             ui.ctx().request_repaint();
         }
@@ -4687,7 +5661,38 @@ impl Editor {
                                     );
                                 });
 
+                            // Undo / Redo animation history
+                            let can_undo = self.can_anim_undo();
+                            let can_redo = self.can_anim_redo();
+                            if icon_btn(
+                                ui,
+                                "arrow-back-up",
+                                "Undo animation edit (Ctrl+Z)",
+                                false,
+                                anim_pal().anim_accent,
+                                can_undo,
+                                sq,
+                            )
+                            .clicked()
+                            {
+                                self.anim_undo();
+                            }
+                            if icon_btn(
+                                ui,
+                                "arrow-forward-up",
+                                "Redo animation edit (Ctrl+Y / Ctrl+Shift+Z)",
+                                false,
+                                anim_pal().anim_accent,
+                                can_redo,
+                                sq,
+                            )
+                            .clicked()
+                            {
+                                self.anim_redo();
+                            }
+
                             // Rig Selector
+                            let rig_entries = self.anim_rig_combo_entries(&rigs);
                             let rig_label = rig_r
                                 .and_then(|r| self.game.doc.dom.get_by_ref(r))
                                 .map(|i| i.name.clone())
@@ -4696,7 +5701,7 @@ impl Editor {
                                 .selected_text(rig_label)
                                 .width(if is_mobile { 74.0 } else { 98.0 })
                                 .show_ui(ui, |ui| {
-                                    for (r, name) in rigs.iter() {
+                                    for (r, name) in rig_entries.iter() {
                                         if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
                                             self.stop_anim_preview();
                                             self.ui.anim.rig_ref = Some(*r);
@@ -4991,7 +5996,7 @@ impl Editor {
 
         let Some(rig_r) = self.ui.anim.rig_ref else {
             ui.label(
-                RichText::new("No Rig found in Workspace. Select or insert an R6 / R15 character Model.")
+                RichText::new("No Rig or target selected. Select any Rig, Part, MeshPart, or Model in Workspace to animate.")
                     .color(anim_pal().text_dim),
             );
             return;
@@ -5182,6 +6187,35 @@ impl Editor {
                             {
                                 self.ui.anim.snap_frames = !self.ui.anim.snap_frames;
                             }
+                            let floor_clicked = if is_mobile {
+                                icon_btn(
+                                    ui,
+                                    "arrow-bar-to-down",
+                                    "Floor Collision (keep rig feet flush with the ground)",
+                                    self.ui.anim.floor_collision,
+                                    anim_pal().success,
+                                    true,
+                                    sq,
+                                )
+                                .clicked()
+                            } else {
+                                icon_label_btn(
+                                    ui,
+                                    "arrow-bar-to-down",
+                                    "Floor",
+                                    self.ui.anim.floor_collision,
+                                    anim_pal().success,
+                                    true,
+                                    btn_h,
+                                )
+                                .on_hover_text("Floor Collision (keep rig feet flush with the ground)")
+                                .clicked()
+                            };
+                            if floor_clicked {
+                                self.ui.anim.floor_collision = !self.ui.anim.floor_collision;
+                                self.ui.anim.cached_floor_y = None;
+                                self.apply_live_pose(rig_r, clip_r);
+                            }
 
                             ui.separator();
 
@@ -5260,6 +6294,7 @@ impl Editor {
                             if icon_btn(ui, "keyframe-filled", "Insert keyframe at playhead", false, anim_pal().anim_accent, true, sq)
                                 .clicked()
                             {
+                                self.push_anim_undo(clip_r);
                                 let t = snap_time_to_fps(
                                     self.ui.anim.time,
                                     self.ui.anim.fps,
@@ -5330,8 +6365,11 @@ impl Editor {
                             )
                             .clicked()
                             {
+                                self.push_anim_undo(clip_r);
                                 if reverse_clip_in_doc(&mut self.game.doc, clip_r) {
                                     self.apply_live_pose(rig_r, clip_r);
+                                } else {
+                                    self.ui.anim.undo_stack.pop();
                                 }
                             }
                             if icon_btn(
@@ -5346,6 +6384,7 @@ impl Editor {
                             .clicked()
                             {
                                 if let Some(kr) = near_kf_ref {
+                                    self.push_anim_undo(clip_r);
                                     self.game.doc.remove(&[kr]);
                                     if kfs.len() <= 1 {
                                         self.stop_anim_preview();
@@ -5424,6 +6463,7 @@ impl Editor {
             });
 
         if picked_style.is_some() || picked_dir.is_some() {
+            self.push_anim_undo(clip_r);
             let t = near_kf_time.unwrap_or_else(|| {
                 snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames)
             });
@@ -5875,6 +6915,7 @@ impl Editor {
                         let name = self.ui.anim.new_marker_name.trim().to_string();
                         let val = self.ui.anim.new_marker_value.trim().to_string();
                         if !name.is_empty() {
+                            self.push_anim_undo(clip_r);
                             let t = snap_time_to_fps(
                                 self.ui.anim.time,
                                 self.ui.anim.fps,
@@ -5917,11 +6958,13 @@ impl Editor {
                         });
                     if do_del {
                         if self.game.doc.exists(mr) {
+                            self.push_anim_undo(clip_r);
                             self.game.doc.remove(&[mr]);
                         }
                         self.ui.anim.editing_marker = None;
                     } else if do_save {
                         if self.game.doc.exists(mr) && !mname.trim().is_empty() {
+                            self.push_anim_undo(clip_r);
                             self.game.doc.set_props(
                                 "Edit KeyframeMarker",
                                 vec![
@@ -6437,6 +7480,7 @@ impl Editor {
         }
         if let Some(jname) = quick_key_joint {
             if !self.ui.anim.locked_joints.contains(&jname) {
+                self.push_anim_undo(clip_r);
                 let t = snap_time_to_fps(
                     self.ui.anim.time,
                     self.ui.anim.fps,
@@ -6460,6 +7504,7 @@ impl Editor {
             }
         }
         if let Some((kr, kt)) = start_drag_kf {
+            self.push_anim_undo(clip_r);
             self.ui.anim.dragging_kf = Some((kr, kt, kt));
         }
         if let Some(st) = select_kf_time {
@@ -6486,6 +7531,8 @@ impl Editor {
                             Variant::Float32(new_t),
                         )],
                     );
+                } else {
+                    self.ui.anim.undo_stack.pop();
                 }
                 self.apply_live_pose(rig_r, clip_r);
             }
@@ -6656,9 +7703,16 @@ impl Editor {
             self.ui.anim.pose_euler_cache = Some((joint_name.clone(), rot));
         } else {
             self.ui.anim.pose_euler_cache = None;
+            self.ui.anim.pose_slider_undo_pushed = false;
         }
 
         if changed && !is_locked {
+            if !any_dragging || !self.ui.anim.pose_slider_undo_pushed {
+                self.push_anim_undo(clip_r);
+                if any_dragging {
+                    self.ui.anim.pose_slider_undo_pushed = true;
+                }
+            }
             let new_xf = Xform::from_orientation_deg(pos, rot);
             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
             self.write_joint_pose(clip_r, t, &joint_name, new_xf);
@@ -6705,6 +7759,7 @@ impl Editor {
             }
         }
         if let Some(mr) = del_m {
+            self.push_anim_undo(clip_r);
             self.game.doc.remove(&[mr]);
         }
     }
@@ -7048,6 +8103,7 @@ impl Editor {
                                 .or_else(|| pt_resp.interact_pointer_pos())
                                 .unwrap_or(pt);
                             if !is_locked {
+                                self.push_anim_undo(clip_r);
                                 self.ui.anim.graph_drag = Some(GraphDragState {
                                     kf_ref: s.kf_ref,
                                     pose_ref: s.pose_ref,
@@ -7198,6 +8254,8 @@ impl Editor {
                 }
                 if !records.is_empty() {
                     self.game.doc.record_props("Edit Graph Curve Key", records);
+                } else {
+                    self.ui.anim.undo_stack.pop();
                 }
                 self.apply_live_pose(rig_r, clip_r);
                 ui.ctx().request_repaint();
@@ -8131,6 +9189,9 @@ impl Editor {
                             ui.label(RichText::new("Camera Track").strong().size(12.5).color(pal.text));
                             ui.checkbox(&mut self.ui.anim.cam_track_preview, "Preview");
                             if ui.small_button("+ Key Cam").on_hover_text("Capture current viewport Camera position, rotation & FOV at playhead").clicked() {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 let kf = CamKeyframe {
                                     time: cur_t,
                                     pos: self.game.cam.pos,
@@ -8177,6 +9238,9 @@ impl Editor {
                                 }
                             }
                             if !self.ui.anim.cam_keyframes.is_empty() && ui.small_button("Clear").clicked() {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.cam_keyframes.clear();
                             }
                         });
@@ -8199,6 +9263,9 @@ impl Editor {
                                 });
                             });
                             if let Some(di) = del_idx {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.cam_keyframes.remove(di);
                             }
                             if let Some(jt) = jump_t {
@@ -8243,6 +9310,9 @@ impl Editor {
                                 });
                             if let Some(tgt) = self.ui.anim.vfx_selected {
                                 if ui.small_button("+ Key VFX").on_hover_text("Keyframe Enabled, Rate/Brightness & Range/Size at playhead").clicked() {
+                                    if let Some(cr) = self.ui.anim.clip_ref {
+                                        self.push_anim_undo(cr);
+                                    }
                                     let kf = VfxKeyframe {
                                         target: tgt,
                                         time: cur_t,
@@ -8285,6 +9355,9 @@ impl Editor {
                                 });
                             });
                             if let Some((dr, dt)) = del_kf {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.vfx_keyframes.retain(|k| !(k.target == dr && (k.time - dt).abs() < 1e-4));
                             }
                             if let Some(jt) = jump_t {
@@ -8306,6 +9379,54 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct McpPoseSpec {
+    pub joint: String,
+    pub pos: [f32; 3],
+    pub rot_deg: [f32; 3],
+    pub easing_style: Option<u32>,
+    pub easing_direction: Option<u32>,
+    pub weight: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct McpKeyframeSpec {
+    pub time: f32,
+    pub poses: Vec<McpPoseSpec>,
+    pub markers: Vec<(String, String)>,
+}
+
+/// Resolves a user/AI-supplied joint identifier (`part1_name`, `motor_name`, normalized key,
+/// or prefix-stripped key) to the canonical `part1_name` on the target rig.
+fn resolve_rig_joint_canonical_name(joints: &[RigJointInfo], raw_name: &str) -> Option<String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(j) = joints.iter().find(|j| j.part1_name == trimmed) {
+        return Some(j.part1_name.clone());
+    }
+    if let Some(j) = joints.iter().find(|j| j.motor_name == trimmed) {
+        return Some(j.part1_name.clone());
+    }
+    let norm = normalize_joint_key(trimmed);
+    if !norm.is_empty() {
+        if let Some(j) = joints.iter().find(|j| j.norm_name == norm || j.motor_norm == norm) {
+            return Some(j.part1_name.clone());
+        }
+    }
+    let stripped = strip_rig_prefix_key(trimmed);
+    if !stripped.is_empty() {
+        if let Some(j) = joints
+            .iter()
+            .find(|j| j.stripped_name == stripped || j.motor_stripped == stripped)
+        {
+            return Some(j.part1_name.clone());
+        }
+    }
+    None
+}
+
 impl Editor {
     pub(crate) fn mcp_anim_rig_ref(&self) -> Option<Ref> {
         self.ui.anim.rig_ref
@@ -8323,6 +9444,85 @@ impl Editor {
         self.ui.anim.time
     }
 
+    /// Walks up `clip_r`'s ancestors to locate an enclosing rig Model or animatable target.
+    fn mcp_find_enclosing_rig(&self, clip_r: Ref) -> Option<Ref> {
+        let mut cur = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .map(|i| i.parent())
+            .unwrap_or(Ref::none());
+        while cur.is_some() {
+            if is_rig_model(&self.game.doc, cur) {
+                return Some(cur);
+            }
+            cur = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(cur)
+                .map(|i| i.parent())
+                .unwrap_or(Ref::none());
+        }
+        None
+    }
+
+    /// Locks RuANIMATOR and Editor selection onto `rig_r` so `sync_anim_selection` never
+    /// hijacks playback back to an unrelated selected BasePart (e.g. Baseplate) on the next UI frame.
+    fn mcp_bind_anim_rig(&mut self, rig_r: Ref) {
+        if self.ui.anim.rig_ref != Some(rig_r) {
+            self.stop_anim_preview();
+            self.ui.anim.rig_ref = Some(rig_r);
+            self.ui.anim.selected_joint = None;
+        }
+        self.game.doc.selection = vec![rig_r];
+        self.ui.anim.cached_sel_rig = None;
+        self.ui.anim.anim_open = true;
+    }
+
+    /// Steps live RuANIMATOR playback by `dt` seconds and applies the interpolated pose.
+    /// Returns `true` if playback is still active after stepping.
+    pub(crate) fn step_anim_playback(&mut self, dt: f32) -> bool {
+        if !self.ui.anim.playing {
+            return false;
+        }
+        let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) else {
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+            return false;
+        };
+        if !self.game.doc.exists(rig_r) || !self.game.doc.exists(clip_r) {
+            self.stop_anim_preview();
+            return false;
+        }
+        let kfs = self.anim_cached_kfs(clip_r);
+        let kfs_dur = clip_duration(&kfs);
+        let dur = if kfs_dur > 0.01 {
+            kfs_dur
+        } else {
+            self.ui.anim.timeline_length
+        }
+        .max(0.05);
+        let (new_t, new_rev, still_playing) = advance_playback_time(
+            self.ui.anim.time,
+            dt,
+            self.ui.anim.speed,
+            dur,
+            self.ui.anim.looping,
+            self.ui.anim.ping_pong,
+            self.ui.anim.ping_pong_reverse,
+        );
+        self.ui.anim.time = new_t;
+        self.ui.anim.ping_pong_reverse = new_rev;
+        if !still_playing {
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+        still_playing
+    }
+
     /// MCP: Discover all rigs in the DataModel (Models containing Motor6D/Bone joints).
     pub(crate) fn mcp_anim_list_rigs(&self) -> serde_json::Value {
         let mut rigs = Vec::new();
@@ -8332,6 +9532,9 @@ impl Editor {
                 continue;
             }
             let r = inst.referent();
+            if !is_rig_model(&self.game.doc, r) {
+                continue;
+            }
             let joints = rig_joints(&self.game.doc, r);
             if joints.is_empty() {
                 continue;
@@ -8349,6 +9552,96 @@ impl Editor {
         serde_json::json!({ "rigs": rigs, "count": rigs.len() })
     }
 
+    /// MCP: Inspect a rig in detail — exact canonical joint/part names, hierarchy, rig type,
+    /// rest C0/C1 transforms, part sizes, and existing clips — so AI generates valid local poses.
+    pub(crate) fn mcp_anim_inspect_rig(&mut self, rig_r: Ref) -> serde_json::Value {
+        let joints = self.anim_cached_joints(rig_r);
+        let rig = Rig::read(&self.game.doc, rig_r);
+        let root_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(rig.root)
+            .or_else(|| self.game.doc.dom.get_by_ref(rig_r))
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "HumanoidRootPart".into());
+
+        let has_upper_torso = joints.iter().any(|j| j.part1_name == "UpperTorso");
+        let has_r6_torso = joints.iter().any(|j| j.part1_name == "Torso");
+        let rig_type = if joints.iter().any(|j| j.is_bone) {
+            "Bone"
+        } else if joints.iter().all(|j| j.is_part) && !joints.is_empty() {
+            "Part"
+        } else if has_upper_torso {
+            "R15"
+        } else if has_r6_torso {
+            "R6"
+        } else {
+            "Motor6D"
+        };
+
+        let mut joint_list = Vec::with_capacity(joints.len());
+        let mut valid_joint_names = Vec::with_capacity(joints.len());
+        for j in joints.iter() {
+            valid_joint_names.push(j.part1_name.clone());
+            let kind = if j.is_bone {
+                "Bone"
+            } else if j.is_part {
+                "Part"
+            } else {
+                "Motor6D"
+            };
+            let mut obj = serde_json::json!({
+                "name": j.part1_name,
+                "motor": j.motor_name,
+                "parent": j.part0_name,
+                "kind": kind,
+            });
+            if !j.is_bone && !j.is_part {
+                if let Some((_, _, c0, c1)) = rustudio_core::body::joint_frames(&self.game.doc, j.motor) {
+                    let c0_deg = c0.orientation_deg();
+                    let c1_deg = c1.orientation_deg();
+                    obj["c0_pos"] = serde_json::json!([c0.pos.x, c0.pos.y, c0.pos.z]);
+                    obj["c0_rot_deg"] = serde_json::json!([c0_deg.x, c0_deg.y, c0_deg.z]);
+                    obj["c1_pos"] = serde_json::json!([c1.pos.x, c1.pos.y, c1.pos.z]);
+                    obj["c1_rot_deg"] = serde_json::json!([c1_deg.x, c1_deg.y, c1_deg.z]);
+                }
+            }
+            if self.game.doc.exists(j.part1)
+                && self
+                    .game
+                    .doc
+                    .class_of(j.part1)
+                    .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))
+            {
+                let sz = part_size(&self.game.doc, j.part1);
+                obj["part_size"] = serde_json::json!([sz.x, sz.y, sz.z]);
+            }
+            joint_list.push(obj);
+        }
+
+        let clips = self.mcp_anim_list_clips(Some(rig_r));
+        let rig_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(rig_r)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+
+        serde_json::json!({
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "name": rig_name,
+            "rig_type": rig_type,
+            "root_part": root_name,
+            "joint_count": joint_list.len(),
+            "valid_joint_names": valid_joint_names,
+            "joints": joint_list,
+            "clips": clips["clips"],
+            "pose_convention": "Pass joint names from `valid_joint_names` with LOCAL joint Euler rotations `rot_deg: [rx, ry, rz]` (degrees, YXZ order) and optional LOCAL position offset `pos: [px, py, pz]` (studs) to `anim_create`. Do NOT pass world-space CFrames.",
+        })
+    }
+
     /// MCP: List all Motor6D/Bone joints of a rig.
     pub(crate) fn mcp_anim_list_joints(&mut self, rig_r: Ref) -> serde_json::Value {
         let joints = self.anim_cached_joints(rig_r);
@@ -8360,6 +9653,7 @@ impl Editor {
                     "part0": j.part0_name,
                     "part1": j.part1_name,
                     "is_bone": j.is_bone,
+                    "is_part": j.is_part,
                 })
             })
             .collect();
@@ -8392,15 +9686,16 @@ impl Editor {
 
     /// MCP: Bind RuANIMATOR to a rig and/or clip and apply the live pose preview.
     pub(crate) fn mcp_anim_select(&mut self, rig_r: Option<Ref>, clip_r: Option<Ref>) -> serde_json::Value {
-        if let Some(rr) = rig_r {
-            if self.ui.anim.rig_ref != Some(rr) {
-                self.stop_anim_preview();
-            }
-            self.ui.anim.rig_ref = Some(rr);
-            self.ui.anim.anim_open = true;
+        let resolved_rig = rig_r
+            .or_else(|| clip_r.and_then(|cr| self.mcp_find_enclosing_rig(cr)))
+            .or_else(|| self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)))
+            .or_else(|| find_all_rigs(&self.game.doc).first().map(|(r, _)| *r));
+        if let Some(rr) = resolved_rig {
+            self.mcp_bind_anim_rig(rr);
         }
         if let Some(cr) = clip_r {
             self.ui.anim.clip_ref = Some(cr);
+            self.ui.anim.anim_open = true;
             self.sync_timeline_to_clip(cr);
             if let Some(Variant::Bool(l)) = self.game.doc.prop(cr, "Loop") {
                 self.ui.anim.looping = l;
@@ -8419,12 +9714,11 @@ impl Editor {
         let saves = self.game.doc.find_child(rig_r, "AnimSaves").unwrap_or_else(|| {
             self.game.doc.insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
         });
-        let mut builder = InstanceBuilder::new("KeyframeSequence")
+        let prio = priority.unwrap_or(2); // Default Enum.AnimationPriority.Action (2)
+        let builder = InstanceBuilder::new("KeyframeSequence")
             .with_name(name)
-            .with_property("Loop", Variant::Bool(looped));
-        if let Some(p) = priority {
-            builder = builder.with_property("Priority", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(p)));
-        }
+            .with_property("Loop", Variant::Bool(looped))
+            .with_property("Priority", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(prio)));
         let clip_r = self.game.doc.insert(saves, builder);
         let _ = self.game.doc.insert(
             clip_r,
@@ -8432,19 +9726,281 @@ impl Editor {
                 .with_name("Keyframe")
                 .with_property("Time", Variant::Float32(0.0)),
         );
-        self.ui.anim.rig_ref = Some(rig_r);
+        self.mcp_bind_anim_rig(rig_r);
         self.ui.anim.clip_ref = Some(clip_r);
         self.ui.anim.time = 0.0;
         self.ui.anim.looping = looped;
         self.ui.anim.timeline_length = duration.clamp(0.1, 120.0);
-        self.ui.anim.anim_open = true;
         self.apply_live_pose(rig_r, clip_r);
         serde_json::json!({
             "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
             "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
             "duration": self.ui.anim.timeline_length,
             "loop": looped,
+            "priority": prio,
         })
+    }
+
+    /// MCP: Create a complete, validated `KeyframeSequence` under `rig.AnimSaves` in one atomic
+    /// call from local Euler/offset keyframes, bind it into RuANIMATOR, and optionally start playback.
+    pub(crate) fn mcp_anim_create(
+        &mut self,
+        rig_r: Ref,
+        name: &str,
+        keyframes: &[McpKeyframeSpec],
+        looped: bool,
+        priority: u32,
+        fps: Option<u32>,
+        auto_play: bool,
+        overwrite: bool,
+    ) -> Result<serde_json::Value, String> {
+        if keyframes.is_empty() {
+            return Err("`keyframes` must contain at least one keyframe.".into());
+        }
+        let joints = self.anim_cached_joints(rig_r);
+        if joints.is_empty() {
+            return Err(format!(
+                "Rig '{}' has no animatable Motor6D, Bone, or BasePart joints.",
+                crate::mcp::tree::path(&self.game.doc, rig_r)
+            ));
+        }
+
+        // Validate and canonicalize every joint name BEFORE mutating the DOM.
+        let valid_names: Vec<&str> = joints.iter().map(|j| j.part1_name.as_str()).collect();
+        let mut normalized_kfs: Vec<(f32, Vec<(String, &McpPoseSpec)>, &[(String, String)])> =
+            Vec::with_capacity(keyframes.len());
+        let mut invalid_joints: Vec<String> = Vec::new();
+        for kf in keyframes {
+            let t = if kf.time.is_finite() { kf.time.max(0.0) } else { 0.0 };
+            let mut resolved_poses = Vec::with_capacity(kf.poses.len());
+            for ps in &kf.poses {
+                if let Some(canon) = resolve_rig_joint_canonical_name(&joints, &ps.joint) {
+                    resolved_poses.push((canon, ps));
+                } else if !invalid_joints.contains(&ps.joint) {
+                    invalid_joints.push(ps.joint.clone());
+                }
+            }
+            normalized_kfs.push((t, resolved_poses, &kf.markers));
+        }
+        if !invalid_joints.is_empty() {
+            return Err(format!(
+                "Unknown joint name(s) for rig '{}': {:?}. Valid joint names are: {:?}. Call `anim_inspect_rig` first to inspect exact joint names.",
+                crate::mcp::tree::path(&self.game.doc, rig_r),
+                invalid_joints,
+                valid_names
+            ));
+        }
+
+        // Sort keyframes chronologically.
+        normalized_kfs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Build parent map for proper nested Roblox Pose hierarchy.
+        let rig = Rig::read(&self.game.doc, rig_r);
+        let root_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(rig.root)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "HumanoidRootPart".into());
+        let mut parent_map: HashMap<String, String> = HashMap::new();
+        for j in joints.iter() {
+            if !j.part0_name.is_empty() && !j.part1_name.is_empty() && j.part0_name != j.part1_name {
+                parent_map.insert(j.part1_name.clone(), j.part0_name.clone());
+            }
+        }
+
+        let saves = self.game.doc.find_child(rig_r, "AnimSaves").unwrap_or_else(|| {
+            self.game.doc.insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+        });
+        if overwrite {
+            if let Some(existing) = self.game.doc.find_child(saves, name) {
+                if self.ui.anim.clip_ref == Some(existing) {
+                    self.stop_anim_preview();
+                    self.ui.anim.clip_ref = None;
+                }
+                self.game.doc.remove(&[existing]);
+            }
+        }
+
+        // Build the entire KeyframeSequence subtree in memory for one atomic insert.
+        let mut seq_builder = InstanceBuilder::new("KeyframeSequence")
+            .with_name(name)
+            .with_property("Loop", Variant::Bool(looped))
+            .with_property("Priority", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(priority)));
+
+        // Merge keyframes with matching timestamps (< 1e-4s) while preserving order.
+        let mut merged_kfs: Vec<(f32, HashMap<String, &McpPoseSpec>, Vec<(String, String)>)> = Vec::new();
+        for (t, poses, markers) in normalized_kfs {
+            if let Some(last) = merged_kfs.last_mut() {
+                if (last.0 - t).abs() < 1e-4 {
+                    for (canon, ps) in poses {
+                        last.1.insert(canon, ps);
+                    }
+                    last.2.extend(markers.iter().cloned());
+                    continue;
+                }
+            }
+            let mut pmap = HashMap::new();
+            for (canon, ps) in poses {
+                pmap.insert(canon, ps);
+            }
+            merged_kfs.push((t, pmap, markers.to_vec()));
+        }
+
+        // Build nested Pose tree for each keyframe: structural unkeyed ancestors get Weight = 0.0,
+        // keyed joints get Weight = 1.0 (or explicit weight) and local Euler/offset CFrame.
+        for (t, pmap, markers) in &merged_kfs {
+            // Collect all nodes needed (keyed joints + their ancestors up to root).
+            let mut needed: HashSet<String> = HashSet::new();
+            let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
+            let mut top_level: Vec<String> = Vec::new();
+
+            let mut pose_names: Vec<&String> = pmap.keys().collect();
+            pose_names.sort();
+            for jname in pose_names {
+                let mut chain = vec![jname.clone()];
+                let mut cur = jname.clone();
+                let mut guard = 0;
+                while let Some(par) = parent_map.get(&cur) {
+                    if chain.contains(par) || guard > 32 {
+                        break;
+                    }
+                    chain.push(par.clone());
+                    cur = par.clone();
+                    guard += 1;
+                }
+                chain.reverse();
+                for (idx, node) in chain.iter().enumerate() {
+                    if needed.insert(node.clone()) {
+                        if idx == 0 {
+                            top_level.push(node.clone());
+                        } else {
+                            children_of
+                                .entry(chain[idx - 1].clone())
+                                .or_default()
+                                .push(node.clone());
+                        }
+                    }
+                }
+            }
+
+            fn build_pose_node(
+                name: &str,
+                pmap: &HashMap<String, &McpPoseSpec>,
+                children_of: &HashMap<String, Vec<String>>,
+                visited: &mut HashSet<String>,
+            ) -> InstanceBuilder {
+                visited.insert(name.to_string());
+                let mut b = if let Some(ps) = pmap.get(name) {
+                    let rot = glam::Mat3::from_euler(
+                        glam::EulerRot::YXZ,
+                        ps.rot_deg[1].to_radians(),
+                        ps.rot_deg[0].to_radians(),
+                        ps.rot_deg[2].to_radians(),
+                    );
+                    let xf = sanitize_xform(Xform {
+                        pos: glam::Vec3::new(ps.pos[0], ps.pos[1], ps.pos[2]),
+                        rot,
+                    });
+                    let w = ps.weight.unwrap_or(1.0).clamp(0.0, 1.0);
+                    let mut pb = InstanceBuilder::new("Pose")
+                        .with_name(name)
+                        .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
+                        .with_property("Weight", Variant::Float32(w));
+                    if let Some(es) = ps.easing_style {
+                        pb = pb.with_property(
+                            "EasingStyle",
+                            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(es)),
+                        );
+                    }
+                    if let Some(ed) = ps.easing_direction {
+                        pb = pb.with_property(
+                            "EasingDirection",
+                            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(ed)),
+                        );
+                    }
+                    pb
+                } else {
+                    // Structural ancestor pose: Weight = 0.0 so evaluate_clip does NOT override
+                    // unkeyed ancestor joints with identity CFrame!
+                    InstanceBuilder::new("Pose")
+                        .with_name(name)
+                        .with_property("CFrame", Variant::CFrame(cframe_identity()))
+                        .with_property("Weight", Variant::Float32(0.0))
+                };
+                if let Some(kids) = children_of.get(name) {
+                    for kid in kids {
+                        if !visited.contains(kid) {
+                            b.add_child(build_pose_node(kid, pmap, children_of, visited));
+                        }
+                    }
+                }
+                b
+            }
+
+            let mut kf_builder = InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(*t));
+            let mut visited = HashSet::new();
+            if top_level.is_empty() {
+                // Empty keyframe still gets a structural root pose.
+                kf_builder.add_child(
+                    InstanceBuilder::new("Pose")
+                        .with_name(&root_name)
+                        .with_property("CFrame", Variant::CFrame(cframe_identity()))
+                        .with_property("Weight", Variant::Float32(0.0)),
+                );
+            } else {
+                for top in &top_level {
+                    if !visited.contains(top) {
+                        kf_builder.add_child(build_pose_node(top, pmap, &children_of, &mut visited));
+                    }
+                }
+            }
+            for (mname, mval) in markers {
+                kf_builder.add_child(
+                    InstanceBuilder::new("KeyframeMarker")
+                        .with_name(mname)
+                        .with_property("Value", Variant::String(mval.clone())),
+                );
+            }
+            seq_builder.add_child(kf_builder);
+        }
+
+        let clip_r = self.game.doc.insert(saves, seq_builder);
+
+        if let Some(f) = fps {
+            self.ui.anim.fps = f.clamp(1, 240);
+        }
+        self.mcp_bind_anim_rig(rig_r);
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = 0.0;
+        self.ui.anim.looping = looped;
+        self.ui.anim.ping_pong_reverse = false;
+        self.sync_timeline_to_clip(clip_r);
+        if auto_play {
+            self.ui.anim.playing = true;
+            self.ui.anim.last_tick = Some(Instant::now());
+        } else {
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+
+        let total_poses: usize = merged_kfs.iter().map(|(_, pm, _)| pm.len()).sum();
+        Ok(serde_json::json!({
+            "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "name": name,
+            "keyframe_count": merged_kfs.len(),
+            "pose_count": total_poses,
+            "duration": self.ui.anim.timeline_length,
+            "loop": looped,
+            "priority": priority,
+            "playing": self.ui.anim.playing,
+            "loaded_in_ruanimator": true,
+        }))
     }
 
     /// MCP: Return full RuANIMATOR state.
@@ -8464,13 +10020,15 @@ impl Editor {
             "speed": self.ui.anim.speed,
             "ping_pong": self.ui.anim.ping_pong,
             "keyframe_count": kf_count,
+            "anim_open": self.ui.anim.anim_open,
         })
     }
 
     /// MCP: Seek playhead to exact time (seconds) and apply live pose to the active rig.
     pub(crate) fn mcp_anim_set_time(&mut self, time: f32) -> Result<serde_json::Value, String> {
         let rig_r = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active rig selected in RuANIMATOR (call anim_select_rig first)")?;
-        let clip_r = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active clip selected in RuANIMATOR (call anim_select_clip or anim_create_clip first)")?;
+        let clip_r = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active clip selected in RuANIMATOR (call anim_select_clip or anim_create first)")?;
+        self.mcp_bind_anim_rig(rig_r);
         self.ui.anim.playing = false;
         self.ui.anim.last_tick = None;
         self.ui.anim.time = time.max(0.0);
@@ -8481,15 +10039,61 @@ impl Editor {
         Ok(self.mcp_anim_get_state())
     }
 
-    /// MCP: Control RuANIMATOR playback (play / pause / stop / loop / speed / fps).
-    pub(crate) fn mcp_anim_playback(&mut self, playing: Option<bool>, stop: bool, looping: Option<bool>, speed: Option<f32>, fps: Option<u32>) -> serde_json::Value {
-        if stop {
-            self.stop_anim_preview();
-            self.ui.anim.time = 0.0;
-        } else if let Some(p) = playing {
-            self.ui.anim.playing = p;
-            self.ui.anim.last_tick = if p { Some(Instant::now()) } else { None };
+    /// MCP: Control RuANIMATOR playback (play / pause / stop / scrub / loop / speed / fps).
+    pub(crate) fn mcp_anim_playback(
+        &mut self,
+        playing: Option<bool>,
+        stop: bool,
+        looping: Option<bool>,
+        speed: Option<f32>,
+        fps: Option<u32>,
+    ) -> serde_json::Value {
+        self.mcp_anim_playback_full(None, None, playing, stop, None, looping, speed, fps)
+            .unwrap_or_else(|_| self.mcp_anim_get_state())
+    }
+
+    /// MCP: Full playback control with optional rig/clip binding and scrub time.
+    pub(crate) fn mcp_anim_playback_full(
+        &mut self,
+        rig_override: Option<Ref>,
+        clip_override: Option<Ref>,
+        playing: Option<bool>,
+        stop: bool,
+        scrub_time: Option<f32>,
+        looping: Option<bool>,
+        speed: Option<f32>,
+        fps: Option<u32>,
+    ) -> Result<serde_json::Value, String> {
+        // Resolve rig and clip if provided or missing.
+        if let Some(rr) = rig_override {
+            self.mcp_bind_anim_rig(rr);
         }
+        if let Some(cr) = clip_override {
+            if self.ui.anim.rig_ref.is_none_or(|r| !self.game.doc.exists(r)) {
+                if let Some(enclosing) = self.mcp_find_enclosing_rig(cr) {
+                    self.mcp_bind_anim_rig(enclosing);
+                }
+            }
+            self.ui.anim.clip_ref = Some(cr);
+            self.sync_timeline_to_clip(cr);
+            if let Some(Variant::Bool(l)) = self.game.doc.prop(cr, "Loop") {
+                self.ui.anim.looping = l;
+            }
+        }
+        if self.ui.anim.rig_ref.is_none_or(|r| !self.game.doc.exists(r)) {
+            if let Some((rr, _)) = find_all_rigs(&self.game.doc).first() {
+                self.mcp_bind_anim_rig(*rr);
+            }
+        }
+        if self.ui.anim.clip_ref.is_none_or(|c| !self.game.doc.exists(c)) {
+            if let Some(rr) = self.ui.anim.rig_ref {
+                if let Some((cr, _)) = find_clips(&self.game.doc, Some(rr)).first() {
+                    self.ui.anim.clip_ref = Some(*cr);
+                    self.sync_timeline_to_clip(*cr);
+                }
+            }
+        }
+
         if let Some(l) = looping {
             self.ui.anim.looping = l;
             if let Some(cr) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) {
@@ -8502,7 +10106,78 @@ impl Editor {
         if let Some(f) = fps {
             self.ui.anim.fps = f.clamp(1, 240);
         }
-        self.mcp_anim_get_state()
+
+        if stop {
+            self.stop_anim_preview();
+            self.ui.anim.time = 0.0;
+            return Ok(self.mcp_anim_get_state());
+        }
+
+        if let Some(t) = scrub_time {
+            let rig_r = self
+                .ui
+                .anim
+                .rig_ref
+                .filter(|r| self.game.doc.exists(*r))
+                .ok_or("No active rig in RuANIMATOR (pass `rig` or call `anim_create` first)")?;
+            let clip_r = self
+                .ui
+                .anim
+                .clip_ref
+                .filter(|r| self.game.doc.exists(*r))
+                .ok_or("No active clip in RuANIMATOR (pass `clip` or call `anim_create` first)")?;
+            self.mcp_bind_anim_rig(rig_r);
+            self.ui.anim.time = t.max(0.0);
+            if self.ui.anim.time > self.ui.anim.timeline_length {
+                self.ui.anim.timeline_length = self.ui.anim.time;
+            }
+            if playing != Some(true) {
+                self.ui.anim.playing = false;
+                self.ui.anim.last_tick = None;
+                self.apply_live_pose(rig_r, clip_r);
+                return Ok(self.mcp_anim_get_state());
+            }
+        }
+
+        if let Some(p) = playing {
+            if p {
+                let rig_r = self
+                    .ui
+                    .anim
+                    .rig_ref
+                    .filter(|r| self.game.doc.exists(*r))
+                    .ok_or("Cannot play: no active rig in RuANIMATOR (pass `rig` or call `anim_create` first)")?;
+                let clip_r = self
+                    .ui
+                    .anim
+                    .clip_ref
+                    .filter(|r| self.game.doc.exists(*r))
+                    .ok_or("Cannot play: no active clip in RuANIMATOR (pass `clip` or call `anim_create` first)")?;
+                self.mcp_bind_anim_rig(rig_r);
+                self.sync_timeline_to_clip(clip_r);
+                let kfs = self.anim_cached_kfs(clip_r);
+                let kfs_dur = clip_duration(&kfs);
+                let dur = if kfs_dur > 0.01 { kfs_dur } else { self.ui.anim.timeline_length }.max(0.05);
+                // Rewind if playhead is already sitting at/past the end (e.g. right after writing the last keyframe).
+                if scrub_time.is_none() && self.ui.anim.time >= dur - 1e-4 {
+                    self.ui.anim.time = 0.0;
+                }
+                self.ui.anim.ping_pong_reverse = false;
+                self.ui.anim.playing = true;
+                self.ui.anim.last_tick = Some(Instant::now());
+                self.apply_live_pose(rig_r, clip_r);
+            } else {
+                self.ui.anim.playing = false;
+                self.ui.anim.last_tick = None;
+                if let (Some(rig_r), Some(clip_r)) = (
+                    self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)),
+                    self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)),
+                ) {
+                    self.apply_live_pose(rig_r, clip_r);
+                }
+            }
+        }
+        Ok(self.mcp_anim_get_state())
     }
 
     /// MCP: List all keyframes and their posed joints in a clip.
@@ -8549,6 +10224,35 @@ impl Editor {
         poses: &[(String, [f32; 3], [f32; 3], Option<u32>, Option<u32>, Option<f32>)],
     ) -> Result<serde_json::Value, String> {
         let t = time.max(0.0);
+        let joints = self.anim_cached_joints(rig_r);
+
+        // Validate and canonicalize joint names against the rig so aliases (e.g. Motor6D name)
+        // map to exact `part1_name` and typos fail loudly with valid joint names.
+        let mut canonical_poses = Vec::with_capacity(poses.len());
+        if !joints.is_empty() {
+            let mut invalid = Vec::new();
+            for (jname, pos, rot_deg, style, dir, weight) in poses {
+                if let Some(canon) = resolve_rig_joint_canonical_name(&joints, jname) {
+                    canonical_poses.push((canon, *pos, *rot_deg, *style, *dir, *weight));
+                } else {
+                    invalid.push(jname.clone());
+                }
+            }
+            if !invalid.is_empty() {
+                let valid: Vec<&str> = joints.iter().map(|j| j.part1_name.as_str()).collect();
+                return Err(format!(
+                    "Unknown joint name(s): {:?}. Valid joint names on '{}': {:?}",
+                    invalid,
+                    crate::mcp::tree::path(&self.game.doc, rig_r),
+                    valid
+                ));
+            }
+        } else {
+            for (jname, pos, rot_deg, style, dir, weight) in poses {
+                canonical_poses.push((jname.clone(), *pos, *rot_deg, *style, *dir, *weight));
+            }
+        }
+
         let kf_r = self
             .game
             .doc
@@ -8575,10 +10279,9 @@ impl Editor {
                 )
             });
 
-        let joints = self.anim_cached_joints(rig_r);
         let mut parent_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for j in joints.iter() {
-            if !j.part0_name.is_empty() && !j.part1_name.is_empty() {
+            if !j.part0_name.is_empty() && !j.part1_name.is_empty() && j.part0_name != j.part1_name {
                 parent_map.insert(j.part1_name.clone(), j.part0_name.clone());
             }
         }
@@ -8601,19 +10304,24 @@ impl Editor {
                 guard += 1;
             }
             chain.reverse();
+            let last_idx = chain.len().saturating_sub(1);
             let mut parent_ref = kf_r;
-            for node_name in chain {
+            for (idx, node_name) in chain.into_iter().enumerate() {
                 let existing = doc.dom.get_by_ref(parent_ref).and_then(|p| {
                     p.children().iter().copied().find(|&c| {
                         doc.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Pose" && ci.name == node_name)
                     })
                 });
+                let is_target = idx == last_idx;
                 parent_ref = existing.unwrap_or_else(|| {
+                    // Structural ancestor Poses MUST default to Weight = 0.0 so they do not
+                    // override unkeyed ancestor joints with identity CFrame during interpolation!
                     doc.insert(
                         parent_ref,
                         InstanceBuilder::new("Pose")
                             .with_name(&node_name)
-                            .with_property("Weight", Variant::Float32(1.0)),
+                            .with_property("CFrame", Variant::CFrame(cframe_identity()))
+                            .with_property("Weight", Variant::Float32(if is_target { 1.0 } else { 0.0 })),
                     )
                 });
             }
@@ -8621,7 +10329,7 @@ impl Editor {
         };
 
         let mut edits = Vec::new();
-        for (jname, pos, rot_deg, style, dir, weight) in poses {
+        for (jname, pos, rot_deg, style, dir, weight) in &canonical_poses {
             let pose_r = ensure_pose(&mut self.game.doc, jname);
             let rot = glam::Mat3::from_euler(
                 glam::EulerRot::YXZ,
@@ -8629,14 +10337,12 @@ impl Editor {
                 rot_deg[0].to_radians(),
                 rot_deg[2].to_radians(),
             );
-            let xf = rustudio_core::math::Xform {
+            let xf = sanitize_xform(rustudio_core::math::Xform {
                 pos: glam::Vec3::new(pos[0], pos[1], pos[2]),
                 rot,
-            };
+            });
             edits.push((pose_r, ustr("CFrame"), Variant::CFrame(xf.to_cframe())));
-            if let Some(w) = weight {
-                edits.push((pose_r, ustr("Weight"), Variant::Float32(*w)));
-            }
+            edits.push((pose_r, ustr("Weight"), Variant::Float32(weight.unwrap_or(1.0).clamp(0.0, 1.0))));
             if let Some(es) = style {
                 edits.push((pose_r, ustr("EasingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*es))));
             }
@@ -8647,7 +10353,7 @@ impl Editor {
         if !edits.is_empty() {
             self.game.doc.set_props("RuANIMATOR Set Frame Poses", edits, None);
         }
-        self.ui.anim.rig_ref = Some(rig_r);
+        self.mcp_bind_anim_rig(rig_r);
         self.ui.anim.clip_ref = Some(clip_r);
         self.ui.anim.time = t;
         if t > self.ui.anim.timeline_length {
@@ -8657,7 +10363,7 @@ impl Editor {
         Ok(serde_json::json!({
             "time": t,
             "frame": (t * self.ui.anim.fps as f32).round() as i32,
-            "poses_written": poses.len(),
+            "poses_written": canonical_poses.len(),
             "keyframe_path": crate::mcp::tree::path(&self.game.doc, kf_r),
         }))
     }
@@ -8712,7 +10418,7 @@ impl Editor {
     /// MCP: Import a Roblox animation by numeric asset ID into RuANIMATOR.
     pub(crate) fn mcp_anim_import_asset(&mut self, asset_id: u64, rig_r: Option<Ref>) -> serde_json::Value {
         if let Some(rr) = rig_r {
-            self.ui.anim.rig_ref = Some(rr);
+            self.mcp_bind_anim_rig(rr);
         }
         self.ui.anim.import_asset_input = asset_id.to_string();
         self.start_import_animation();
@@ -9339,7 +11045,7 @@ mod tests {
         let rest_root = Some(part_cframe(&doc, hrp));
 
         let eval0 = evaluate_clip(&frames, 0.0);
-        let count0 = apply_pose_to_rig(&mut doc, rig, &eval0, &muted, rest_root);
+        let count0 = apply_pose_to_rig(&mut doc, rig, &eval0, &muted, rest_root, None);
         assert!(count0 >= 7, "all R6 parts should be posed");
 
         let limbs = [("Torso", torso), ("Head", head), ("Right Arm", r_arm), ("Left Arm", l_arm), ("Right Leg", r_leg), ("Left Leg", l_leg)];
@@ -9347,7 +11053,7 @@ mod tests {
 
         // Advance cursor to t = 0.5s
         let eval1 = evaluate_clip(&frames, 0.5);
-        apply_pose_to_rig(&mut doc, rig, &eval1, &muted, rest_root);
+        apply_pose_to_rig(&mut doc, rig, &eval1, &muted, rest_root, None);
         let cframes_t1: Vec<Xform> = limbs.iter().map(|&(_, r)| part_cframe(&doc, r)).collect();
 
         for (i, &(name, _)) in limbs.iter().enumerate() {
@@ -9465,7 +11171,7 @@ mod tests {
             "player-skip-back-filled", "player-track-prev-filled",
             "player-play-filled", "player-pause-filled", "player-stop-filled",
             "player-track-next-filled", "player-skip-forward-filled",
-            "repeat", "arrows-exchange", "player-record-filled", "magnet",
+            "repeat", "arrows-exchange", "player-record-filled", "magnet", "arrow-bar-to-down",
             "keyframe-filled", "clipboard", "flip-horizontal", "arrows-left-right",
             "trash", "zoom-out", "zoom-in", "arrows-maximize",
             "flag", "diamond-filled", "chevron-right", "chevron-down",
@@ -9552,7 +11258,7 @@ mod tests {
         assert!((single.pos.y - 1.0).abs() < 1e-3);
         assert!((single.orientation_deg().y - 20.0).abs() < 0.5);
 
-        let posed = apply_pose_to_rig_with_joints(&mut doc, rig, Some(&joints), &eval, &HashSet::new(), None);
+        let posed = apply_pose_to_rig_with_joints(&mut doc, rig, Some(&joints), &eval, &HashSet::new(), None, None, &[]);
         assert_eq!(posed, 748, "all 748 Bone instances across 11 MeshParts must be posed");
         for &hr in &head_refs {
             let Some(Variant::CFrame(cf)) = doc.prop(hr, "Transform") else {
@@ -9681,5 +11387,682 @@ mod tests {
         let arm = eval.get("RightUpperArm").expect("evaluated RightUpperArm pose");
         assert!((arm.pos.y - 1.25).abs() < 1e-3);
         assert!((arm.orientation_deg().x - 90.0).abs() < 0.5);
+    }
+    fn build_floor_test_rig(doc: &mut Document, ws: Ref, root_y: f32) -> (Ref, Ref, Ref, Ref, Ref, Ref) {
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("FloorRig"));
+        let make_part = |doc: &mut Document, name: &str, pos: Vec3, size: Vec3| {
+            doc.dom.insert(
+                rig,
+                InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(pos, Vec3::ZERO).to_cframe()))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(size.x, size.y, size.z))),
+            )
+        };
+        let hrp = make_part(doc, "HumanoidRootPart", Vec3::new(0.0, root_y, 0.0), Vec3::new(2.0, 2.0, 1.0));
+        let torso = make_part(doc, "Torso", Vec3::new(0.0, root_y, 0.0), Vec3::new(2.0, 2.0, 1.0));
+        let l_leg = make_part(doc, "Left Leg", Vec3::new(-0.5, root_y - 2.0, 0.0), Vec3::new(1.0, 2.0, 1.0));
+        let r_leg = make_part(doc, "Right Leg", Vec3::new(0.5, root_y - 2.0, 0.0), Vec3::new(1.0, 2.0, 1.0));
+
+        let add_motor = |doc: &mut Document, parent: Ref, name: &str, p0: Ref, p1: Ref, c0: Vec3, c1: Vec3| {
+            doc.dom.insert(
+                parent,
+                InstanceBuilder::new("Motor6D")
+                    .with_name(name)
+                    .with_property("Part0", Variant::Ref(p0))
+                    .with_property("Part1", Variant::Ref(p1))
+                    .with_property("C0", Variant::CFrame(Xform::from_orientation_deg(c0, Vec3::ZERO).to_cframe()))
+                    .with_property("C1", Variant::CFrame(Xform::from_orientation_deg(c1, Vec3::ZERO).to_cframe())),
+            )
+        };
+        let root_joint = add_motor(doc, hrp, "RootJoint", hrp, torso, Vec3::ZERO, Vec3::ZERO);
+        add_motor(doc, torso, "Left Hip", torso, l_leg, Vec3::new(-0.5, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        add_motor(doc, torso, "Right Hip", torso, r_leg, Vec3::new(0.5, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        (rig, hrp, torso, l_leg, r_leg, root_joint)
+    }
+
+    #[test]
+    fn floor_detection_prefers_spawn_location_over_baseplate() {
+        let (mut doc, ws) = test_doc();
+        // Baseplate top at y = 0.0
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Baseplate")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, -2.0, 0.0), Vec3::ZERO).to_cframe()))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(512.0, 4.0, 512.0))),
+        );
+        // SpawnLocation top at y = 1.0
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpawnLocation")
+                .with_name("SpawnLocation")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 0.5, 0.0), Vec3::ZERO).to_cframe()))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(6.0, 1.0, 6.0))),
+        );
+        // Non-collidable trigger volume above SpawnLocation (top at y = 2.5) must be ignored
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("TriggerZone")
+                .with_property("CanCollide", Variant::Bool(false))
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO).to_cframe()))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(6.0, 1.0, 6.0))),
+        );
+        let (rig, _, _, _, _, _) = build_floor_test_rig(&mut doc, ws, 4.0);
+
+        let over_spawn = Xform::from_orientation_deg(Vec3::new(0.0, 4.0, 0.0), Vec3::ZERO);
+        let fy_spawn = detect_rig_floor_y(&doc, rig, over_spawn);
+        assert!((fy_spawn - 1.0).abs() < 1e-4, "expected SpawnLocation top 1.0, got {fy_spawn}");
+
+        let over_baseplate = Xform::from_orientation_deg(Vec3::new(50.0, 4.0, 50.0), Vec3::ZERO);
+        let fy_base = detect_rig_floor_y(&doc, rig, over_baseplate);
+        assert!((fy_base - 0.0).abs() < 1e-4, "expected Baseplate top 0.0, got {fy_base}");
+
+        let off_edge = Xform::from_orientation_deg(Vec3::new(1000.0, 4.0, 1000.0), Vec3::ZERO);
+        let fy_fallback = detect_rig_floor_y(&doc, rig, off_edge);
+        assert!((fy_fallback - 0.0).abs() < 1e-4, "expected Baseplate fallback 0.0, got {fy_fallback}");
+    }
+
+    #[test]
+    fn floor_collision_lifts_dipping_foot_flush_to_floor_without_mutating_motor_transform() {
+        let (mut doc, ws) = test_doc();
+        let (rig, hrp, torso, l_leg, r_leg, root_joint) = build_floor_test_rig(&mut doc, ws, 3.0);
+        let rest_root = part_cframe(&doc, hrp);
+
+        let mut eval = HashMap::new();
+        eval.insert(
+            "Torso".to_string(),
+            Xform::from_orientation_deg(Vec3::new(0.0, -0.75, 0.0), Vec3::ZERO),
+        );
+        let muted = HashSet::new();
+
+        apply_pose_to_rig(&mut doc, rig, &eval, &muted, Some(rest_root), Some(0.0));
+
+        let min_y = [torso, l_leg, r_leg]
+            .iter()
+            .map(|&r| obb_y_bounds(&part_cframe(&doc, r), part_size(&doc, r)).0)
+            .fold(f32::INFINITY, f32::min);
+        assert!((min_y - 0.0).abs() < 1e-3, "lowest limb must sit flush on floor y=0.0, got {min_y}");
+
+        let lifted_hrp_y = part_cframe(&doc, hrp).pos.y;
+        assert!((lifted_hrp_y - 3.75).abs() < 1e-3, "root must lift uniformly by +0.75 to 3.75, got {lifted_hrp_y}");
+
+        let Some(Variant::CFrame(motor_tr)) = doc.prop(root_joint, "Transform") else {
+            panic!("RootJoint Transform missing");
+        };
+        assert!(
+            (motor_tr.position.y - (-0.75)).abs() < 1e-4,
+            "Motor6D.Transform must remain unmutated (-0.75), got {}",
+            motor_tr.position.y
+        );
+    }
+
+    #[test]
+    fn floor_collision_noop_when_rig_is_airborne() {
+        let (mut doc, ws) = test_doc();
+        let (rig, hrp, _, l_leg, _, _) = build_floor_test_rig(&mut doc, ws, 10.0);
+        let rest_root = part_cframe(&doc, hrp);
+
+        let mut eval = HashMap::new();
+        eval.insert(
+            "Torso".to_string(),
+            Xform::from_orientation_deg(Vec3::new(0.0, -0.5, 0.0), Vec3::ZERO),
+        );
+        let muted = HashSet::new();
+
+        apply_pose_to_rig(&mut doc, rig, &eval, &muted, Some(rest_root), Some(0.0));
+
+        assert!((part_cframe(&doc, hrp).pos.y - 10.0).abs() < 1e-4, "airborne rig must not be shifted");
+        let foot_min_y = obb_y_bounds(&part_cframe(&doc, l_leg), part_size(&doc, l_leg)).0;
+        assert!((foot_min_y - 6.5).abs() < 1e-3, "expected airborne foot bottom at 6.5, got {foot_min_y}");
+    }
+
+    #[test]
+    fn floor_collision_off_allows_original_unclamped_pose() {
+        let (mut doc, ws) = test_doc();
+        let (rig, hrp, _, l_leg, _, _) = build_floor_test_rig(&mut doc, ws, 3.0);
+        let rest_root = part_cframe(&doc, hrp);
+
+        let mut eval = HashMap::new();
+        eval.insert(
+            "Torso".to_string(),
+            Xform::from_orientation_deg(Vec3::new(0.0, -0.75, 0.0), Vec3::ZERO),
+        );
+        let muted = HashSet::new();
+
+        apply_pose_to_rig(&mut doc, rig, &eval, &muted, Some(rest_root), None);
+
+        assert!((part_cframe(&doc, hrp).pos.y - 3.0).abs() < 1e-4, "root should stay at rest y=3.0 when floor collision is off");
+        let foot_min_y = obb_y_bounds(&part_cframe(&doc, l_leg), part_size(&doc, l_leg)).0;
+        assert!((foot_min_y - (-0.75)).abs() < 1e-3, "unclamped foot should dip to -0.75, got {foot_min_y}");
+    }
+
+    #[test]
+    fn obb_y_bounds_matches_8_corner_brute_force() {
+        let cases = [
+            (Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 1.0)),
+            (Vec3::new(1.5, -0.5, 3.2), Vec3::new(45.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 1.0)),
+            (Vec3::new(-4.0, 5.25, 2.75), Vec3::new(30.0, 60.0, -25.0), Vec3::new(4.5, 0.7, 2.3)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 90.0), Vec3::new(6.0, 1.0, 2.0)),
+        ];
+        for (pos, deg, size) in cases {
+            let xf = Xform::from_orientation_deg(pos, deg);
+            let (min_y, max_y) = obb_y_bounds(&xf, size);
+            let (min_x, max_x, min_z, max_z) = obb_xz_bounds(&xf, size);
+            let half = size * 0.5;
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for sx in [-1.0f32, 1.0] {
+                for sy in [-1.0f32, 1.0] {
+                    for sz in [-1.0f32, 1.0] {
+                        let c = xf.apply(Vec3::new(sx * half.x, sy * half.y, sz * half.z));
+                        bmin = bmin.min(c);
+                        bmax = bmax.max(c);
+                    }
+                }
+            }
+            assert!((min_y - bmin.y).abs() < 1e-5, "min_y mismatch: {min_y} vs {}", bmin.y);
+            assert!((max_y - bmax.y).abs() < 1e-5, "max_y mismatch: {max_y} vs {}", bmax.y);
+            assert!((min_x - bmin.x).abs() < 1e-5, "min_x mismatch: {min_x} vs {}", bmin.x);
+            assert!((max_x - bmax.x).abs() < 1e-5, "max_x mismatch: {max_x} vs {}", bmax.x);
+            assert!((min_z - bmin.z).abs() < 1e-5, "min_z mismatch: {min_z} vs {}", bmin.z);
+            assert!((max_z - bmax.z).abs() < 1e-5, "max_z mismatch: {max_z} vs {}", bmax.z);
+        }
+    }
+
+    #[test]
+    fn standalone_part_is_animatable_target_but_not_rig_model() {
+        let (mut doc, ws) = test_doc();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Crate"));
+        let mesh = doc.dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("Sword"));
+        let prop_model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("PropModel"));
+        doc.dom.insert(prop_model, InstanceBuilder::new("Part").with_name("Blade"));
+        let empty_model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("EmptyModel"));
+
+        assert!(!is_rig_model(&doc, part));
+        assert!(is_animatable_target(&doc, part));
+        assert!(!is_rig_model(&doc, mesh));
+        assert!(is_animatable_target(&doc, mesh));
+        assert!(!is_rig_model(&doc, prop_model));
+        assert!(is_animatable_target(&doc, prop_model));
+        assert!(!is_rig_model(&doc, empty_model));
+        assert!(!is_animatable_target(&doc, empty_model));
+    }
+
+    #[test]
+    fn rig_joints_emits_is_part_for_meshpart_and_unrigged_model() {
+        let (mut doc, ws) = test_doc();
+        let mesh = doc.dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("HoverBoard"));
+        let thruster = doc.dom.insert(mesh, InstanceBuilder::new("Part").with_name("Thruster"));
+
+        let mp_joints = rig_joints(&doc, mesh);
+        assert_eq!(mp_joints.len(), 2);
+        assert!(mp_joints[0].is_part && !mp_joints[0].is_bone);
+        assert_eq!(mp_joints[0].part1, mesh);
+        assert_eq!(mp_joints[0].part1_name, "HoverBoard");
+        assert!(mp_joints[1].is_part && !mp_joints[1].is_bone);
+        assert_eq!(mp_joints[1].part1, thruster);
+        assert_eq!(mp_joints[1].part0_name, "HoverBoard");
+
+        let door_model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("DoorModel"));
+        let frame = doc.dom.insert(door_model, InstanceBuilder::new("Part").with_name("Frame"));
+        let leaf = doc.dom.insert(door_model, InstanceBuilder::new("Part").with_name("DoorLeaf"));
+        doc.set_prop_live(door_model, ustr("PrimaryPart"), Variant::Ref(leaf));
+
+        let model_joints = rig_joints(&doc, door_model);
+        assert_eq!(model_joints.len(), 2);
+        assert!(model_joints.iter().all(|j| j.is_part && !j.is_bone));
+        assert_eq!(model_joints[0].part1, leaf, "PrimaryPart must be emitted first");
+        assert_eq!(model_joints[1].part1, frame);
+    }
+
+    #[test]
+    fn apply_pose_to_rig_with_joints_moves_standalone_part_by_delta() {
+        let (mut doc, ws) = test_doc();
+        let rest_xf = Xform::from_orientation_deg(Vec3::new(2.0, 5.0, -3.0), Vec3::new(0.0, 90.0, 0.0));
+        let rest_cf = rest_xf.to_cframe();
+        let orb = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FloatingOrb")
+                .with_property("CFrame", Variant::CFrame(rest_cf)),
+        );
+
+        let delta_xf = Xform::from_orientation_deg(Vec3::new(0.0, 3.0, 1.0), Vec3::new(0.0, 0.0, 45.0));
+        let mut eval = HashMap::new();
+        eval.insert("FloatingOrb".to_string(), delta_xf);
+        let muted = HashSet::new();
+        let saved = vec![(orb, rest_cf)];
+
+        let posed = apply_pose_to_rig_with_joints(&mut doc, orb, None, &eval, &muted, None, None, &saved);
+        assert_eq!(posed, 1);
+
+        let expected = rustudio_engine::ltypes::cf_mul(&rest_xf, &delta_xf);
+        let actual = part_cframe(&doc, orb);
+        assert!(
+            (actual.pos - expected.pos).length() < 1e-4,
+            "expected pos {:?}, got {:?}",
+            expected.pos,
+            actual.pos
+        );
+        assert!(
+            (actual.orientation_deg() - expected.orientation_deg()).length() < 0.25,
+            "expected orientation {:?}, got {:?}",
+            expected.orientation_deg(),
+            actual.orientation_deg()
+        );
+    }
+
+    #[test]
+    fn ai_keyframe_sequence_flat_and_nested_omitted_weight_and_unsorted_plays_smoothly() {
+        let (mut doc, ws) = test_doc();
+        let (rig, hrp, torso, _l_leg, _r_leg, _root_motor) = build_floor_test_rig(&mut doc, ws, 3.0);
+        let r_arm = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Right Arm")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 1.0)))
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(1.5, 3.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let r_shoulder = doc.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Right Shoulder")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(r_arm))
+                .with_property("C0", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(1.0, 0.5, 0.0), Vec3::ZERO).to_cframe()))
+                .with_property("C1", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(-0.5, 0.5, 0.0), Vec3::ZERO).to_cframe())),
+        );
+
+        let saves = doc.dom.insert(rig, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+        let clip = doc.dom.insert(
+            saves,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name("AIGeneratedWave")
+                .with_property("Loop", Variant::Bool(true)),
+        );
+
+        // Intentionally unsorted: t=0.5 inserted BEFORE t=0.0, plus an empty duplicate t=0.0 keyframe.
+        let kf_mid = doc.dom.insert(
+            clip,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.5)),
+        );
+        // Flat Pose (no HumanoidRootPart parent) with omitted Weight (must default to 1.0)
+        // and slightly scaled non-orthonormal rotation matrix to test Gram-Schmidt recovery.
+        let mut scaled_rot = Mat3::from_euler(glam::EulerRot::YXZ, 0.0, 90.0f32.to_radians(), 0.0);
+        scaled_rot.x_axis *= 2.0;
+        scaled_rot.y_axis *= 2.0;
+        let bad_cf = Xform { pos: Vec3::ZERO, rot: scaled_rot }.to_cframe();
+        doc.dom.insert(
+            kf_mid,
+            InstanceBuilder::new("Pose")
+                .with_name("Right Arm")
+                .with_property("CFrame", Variant::CFrame(bad_cf)),
+        );
+
+        // Empty duplicate t=0.0 keyframe
+        doc.dom.insert(
+            clip,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Empty0")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+
+        // Nested Pose at t=0.0 with structural HumanoidRootPart (Weight=0) -> Torso -> Right Arm (omitted Weight)
+        let kf_start = doc.dom.insert(
+            clip,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Start")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        let p_hrp = doc.dom.insert(
+            kf_start,
+            InstanceBuilder::new("Pose")
+                .with_name("HumanoidRootPart")
+                .with_property("Weight", Variant::Float32(0.0)),
+        );
+        let p_torso = doc.dom.insert(
+            p_hrp,
+            InstanceBuilder::new("Pose")
+                .with_name("Torso")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)).to_cframe())),
+        );
+        doc.dom.insert(
+            p_torso,
+            InstanceBuilder::new("Pose")
+                .with_name("Right Arm")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::ZERO).to_cframe())),
+        );
+
+        let kfs = read_keyframes(&doc, clip);
+        assert_eq!(kfs.len(), 2, "duplicate t=0.0 keyframes should merge cleanly");
+        assert!((kfs[0].time - 0.0).abs() < 1e-5 && (kfs[1].time - 0.5).abs() < 1e-5, "keyframes must be sorted");
+
+        let rest_root = part_cframe(&doc, hrp);
+        let muted = HashSet::new();
+
+        // Step playback at t=0.25 (halfway between 0° and 90° on Right Arm; Torso holds 20°)
+        let eval_mid = evaluate_clip(&kfs, 0.25);
+        let posed = apply_pose_to_rig(&mut doc, rig, &eval_mid, &muted, Some(rest_root), None);
+        assert!(posed >= 3);
+
+        let tr_mid = match doc.prop(r_shoulder, "Transform") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("expected CFrame Transform on Right Shoulder, got {other:?}"),
+        };
+        assert!(tr_mid.pos.is_finite() && tr_mid.rot.is_finite());
+        let deg_mid = tr_mid.orientation_deg();
+        assert!(
+            (deg_mid.x - 45.0).abs() < 1.0,
+            "Right Shoulder should interpolate smoothly to ~45 deg X at t=0.25, got {deg_mid:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_anim_inspect_rig_create_and_playback_workflow() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        // Helper to run an MCP tool and extract parsed JSON response.
+        let run_tool = |ed: &mut crate::app::Editor, name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            match ed.mcp_call(name, &args) {
+                crate::mcp::Step::Done(res) => {
+                    let txt = res.summary();
+                    let val = serde_json::from_str(&txt).unwrap_or(serde_json::Value::String(txt));
+                    (res.is_error, val)
+                }
+                _ => panic!("expected immediate Step::Done for {name}"),
+            }
+        };
+
+        // 1. Create an R6 rig and also select an unrelated part (Baseplate) to ensure MCP
+        //    animation calls lock selection onto the rig instead of letting sync_anim_selection hijack it.
+        let (err, rig_res) = run_tool(ed, "create_rig_r6", serde_json::json!({ "name": "TestDummy" }));
+        assert!(!err, "create_rig_r6 failed: {rig_res}");
+        let rig_path = rig_res["path"].as_str().unwrap().to_string();
+        if let Some(ws) = ed.game.doc.workspace() {
+            let bp = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("UnrelatedPart"));
+            ed.game.doc.selection = vec![bp];
+        }
+
+        // 2. Inspect rig via anim_inspect_rig
+        let (err, insp) = run_tool(ed, "anim_inspect_rig", serde_json::json!({ "rig": rig_path }));
+        assert!(!err, "anim_inspect_rig failed: {insp}");
+        assert_eq!(insp["rig_type"], "R6");
+        assert_eq!(insp["joint_count"], 6);
+        let valid_names: Vec<&str> = insp["valid_joint_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(valid_names.contains(&"Right Arm") && valid_names.contains(&"Torso"));
+
+        // 3. Reject invalid joint name clearly
+        let (err, bad_res) = run_tool(
+            ed,
+            "anim_create",
+            serde_json::json!({
+                "rig": rig_path,
+                "name": "BadAnim",
+                "keyframes": [
+                    { "time": 0.0, "poses": [{ "joint": "NonExistentLimb", "rot_deg": [45, 0, 0] }] }
+                ]
+            }),
+        );
+        assert!(err, "anim_create should reject unknown joint names");
+        assert!(bad_res.as_str().unwrap_or("").contains("NonExistentLimb"));
+
+        // 4. Create valid animation using canonical + motor alias ("Right Shoulder" -> "Right Arm").
+        //    Key Torso at t=0.0 and t=1.0 (30° Y), and key ONLY Right Arm at t=0.5 (90° X)
+        //    to verify structural ancestor Torso at t=0.5 has Weight=0 and does NOT snap to 0°!
+        let (err, created) = run_tool(
+            ed,
+            "anim_create",
+            serde_json::json!({
+                "rig": rig_path,
+                "name": "WaveClip",
+                "loop": true,
+                "priority": "Action",
+                "keyframes": [
+                    {
+                        "time": 0.0,
+                        "poses": [
+                            { "joint": "Torso", "rot_deg": [0, 30, 0] },
+                            { "joint": "Right Shoulder", "rot_deg": [0, 0, 0] }
+                        ]
+                    },
+                    {
+                        "time": 0.5,
+                        "poses": [
+                            { "joint": "Right Arm", "rot_deg": [90, 0, 0], "easing_style": "Linear" }
+                        ]
+                    },
+                    {
+                        "time": 1.0,
+                        "poses": [
+                            { "joint": "Torso", "rot_deg": [0, 30, 0] },
+                            { "joint": "Right Arm", "rot_deg": [0, 0, 0] }
+                        ]
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "anim_create failed: {created}");
+        assert_eq!(created["loaded_in_ruanimator"], true);
+        assert_eq!(created["keyframe_count"], 3);
+
+        // Verify sync_anim_selection does NOT hijack rig/clip after anim_create
+        ed.sync_anim_selection();
+        assert!(ed.mcp_anim_rig_ref().is_some());
+        assert!(ed.mcp_anim_clip_ref().is_some());
+
+        // 5. Play via anim_playback and step deterministically to t=0.5
+        let (err, play_res) = run_tool(ed, "anim_playback", serde_json::json!({ "action": "play" }));
+        assert!(!err, "anim_playback play failed: {play_res}");
+        assert_eq!(play_res["playing"], true);
+
+        let still_playing = ed.step_anim_playback(0.5);
+        assert!(still_playing, "looping clip should remain playing after 0.5s");
+
+        let rig_r = ed.mcp_anim_rig_ref().unwrap();
+        let joints = rig_joints(&ed.game.doc, rig_r);
+        let r_arm_motor = joints.iter().find(|j| j.part1_name == "Right Arm").unwrap().motor;
+        let torso_motor = joints.iter().find(|j| j.part1_name == "Torso").unwrap().motor;
+
+        let arm_tr = match ed.game.doc.prop(r_arm_motor, "Transform") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("expected CFrame on Right Arm motor, got {other:?}"),
+        };
+        let torso_tr = match ed.game.doc.prop(torso_motor, "Transform") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("expected CFrame on Torso motor, got {other:?}"),
+        };
+        assert!(
+            (arm_tr.orientation_deg().x - 90.0).abs() < 1.0,
+            "Right Arm should be at 90° X at t=0.5, got {:?}",
+            arm_tr.orientation_deg()
+        );
+        assert!(
+            (torso_tr.orientation_deg().y - 30.0).abs() < 1.0,
+            "Torso must stay at 30° Y at t=0.5 (structural ancestor Weight=0), got {:?}",
+            torso_tr.orientation_deg()
+        );
+
+        // 6. Pause, scrub, and stop via anim_playback
+        let (err, pause_res) = run_tool(ed, "anim_playback", serde_json::json!({ "action": "pause" }));
+        assert!(!err && pause_res["playing"] == false);
+
+        let (err, scrub_res) = run_tool(ed, "anim_playback", serde_json::json!({ "action": "scrub", "time": 0.25 }));
+        assert!(!err && (scrub_res["time"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+
+        let (err, stop_res) = run_tool(ed, "anim_playback", serde_json::json!({ "action": "stop" }));
+        assert!(!err && stop_res["playing"] == false && (stop_res["time"].as_f64().unwrap()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mcp_anim_set_frame_poses_rewinds_non_looping_clip_on_play() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let run_tool = |ed: &mut crate::app::Editor, name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            match ed.mcp_call(name, &args) {
+                crate::mcp::Step::Done(res) => {
+                    let txt = res.summary();
+                    let val = serde_json::from_str(&txt).unwrap_or(serde_json::Value::String(txt));
+                    (res.is_error, val)
+                }
+                _ => panic!("expected immediate Step::Done for {name}"),
+            }
+        };
+
+        let (err, rig_res) = run_tool(ed, "create_rig_r6", serde_json::json!({ "name": "PlayDummy" }));
+        assert!(!err);
+        let rig_path = rig_res["path"].as_str().unwrap().to_string();
+
+        let (err, _) = run_tool(
+            ed,
+            "anim_create_clip",
+            serde_json::json!({ "rig": rig_path, "name": "OneShot", "duration": 1.0, "loop": false }),
+        );
+        assert!(!err);
+        let (err, _) = run_tool(
+            ed,
+            "anim_set_frame_poses",
+            serde_json::json!({ "time": 0.0, "poses": [{ "joint": "Right Arm", "rot_deg": [0, 0, 0] }] }),
+        );
+        assert!(!err);
+        let (err, _) = run_tool(
+            ed,
+            "anim_set_frame_poses",
+            serde_json::json!({ "time": 1.0, "poses": [{ "joint": "Right Arm", "rot_deg": [80, 0, 0] }] }),
+        );
+        assert!(!err);
+        // Playhead is now sitting at the end (t=1.0). Calling anim_play must rewind to 0.0 and play!
+        let (err, play_res) = run_tool(ed, "anim_play", serde_json::json!({ "loop": false }));
+        assert!(!err);
+        assert_eq!(play_res["playing"], true);
+        assert!(play_res["time"].as_f64().unwrap() < 0.01, "anim_play should rewind from clip end to t=0.0");
+        assert!(ed.step_anim_playback(0.5), "non-looping clip should still be playing halfway through");
+    }
+
+    #[test]
+    fn ruanimator_undo_redo_restores_poses_keyframes_and_bounds_history() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let rig_r = match ed.mcp_call("create_rig_r6", &serde_json::json!({ "name": "UndoDummy" })) {
+            crate::mcp::Step::Done(res) => {
+                assert!(!res.is_error, "{}", res.summary());
+                find_all_rigs(&ed.game.doc)
+                    .into_iter()
+                    .find(|(_, n)| n == "UndoDummy")
+                    .map(|(r, _)| r)
+                    .expect("UndoDummy rig created")
+            }
+            _ => panic!("expected immediate Step::Done"),
+        };
+
+        ed.ui.anim.anim_open = true;
+        ed.ui.anim.rig_ref = Some(rig_r);
+        ed.ui.anim.auto_key = true;
+        ed.create_new_clip(rig_r);
+        let clip_r = ed.ui.anim.clip_ref.expect("clip created");
+
+        assert!(!ed.can_anim_undo(), "fresh clip starts with empty undo stack");
+        assert!(!ed.can_anim_redo(), "fresh clip starts with empty redo stack");
+
+        // Edit 1: pose Right Arm to 45 deg X at t=0.0
+        ed.ui.anim.time = 0.0;
+        let pose_45 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(45.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_45);
+        assert!(ed.can_anim_undo());
+        assert!(!ed.can_anim_redo());
+
+        // Edit 2: pose Right Arm to 90 deg X at t=0.5 (adds a second keyframe)
+        ed.ui.anim.time = 0.5;
+        let pose_90 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(90.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_90);
+        let kfs_after_2 = read_keyframes(&ed.game.doc, clip_r);
+        assert_eq!(kfs_after_2.len(), 2, "expected 2 keyframes after second pose edit");
+
+        // Undo Edit 2 -> back to 1 keyframe and t=0.5 (playhead captured before Edit 2) with 45 deg pose
+        assert!(ed.anim_undo(), "first undo should succeed");
+        assert!(ed.can_anim_undo(), "one undo step should remain");
+        assert!(ed.can_anim_redo(), "redo should now be available");
+        let kfs_undo1 = read_keyframes(&ed.game.doc, clip_r);
+        assert_eq!(kfs_undo1.len(), 1, "undoing t=0.5 edit should remove the second keyframe");
+        let eval_after_u1 = evaluate_single_joint(&kfs_undo1, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            (eval_after_u1.orientation_deg().x - 45.0).abs() < 1.0,
+            "expected Right Arm restored to 45 deg after first undo, got {:?}",
+            eval_after_u1.orientation_deg()
+        );
+
+        // Undo Edit 1 -> back to rest pose (0 deg)
+        assert!(ed.anim_undo(), "second undo should succeed");
+        assert!(!ed.can_anim_undo(), "undo stack should now be empty");
+        assert!(ed.can_anim_redo(), "redo stack should have 2 entries");
+        let kfs_undo2 = read_keyframes(&ed.game.doc, clip_r);
+        let eval_after_u2 = evaluate_single_joint(&kfs_undo2, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            eval_after_u2.orientation_deg().length() < 1.0,
+            "expected Right Arm restored to 0 deg after second undo, got {:?}",
+            eval_after_u2.orientation_deg()
+        );
+
+        // Redo Edit 1 -> 45 deg restored
+        assert!(ed.anim_redo(), "first redo should succeed");
+        let kfs_redo1 = read_keyframes(&ed.game.doc, clip_r);
+        let eval_after_r1 = evaluate_single_joint(&kfs_redo1, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            (eval_after_r1.orientation_deg().x - 45.0).abs() < 1.0,
+            "expected Right Arm restored to 45 deg after redo, got {:?}",
+            eval_after_r1.orientation_deg()
+        );
+
+        // A new edit clears redo_stack
+        let pose_30 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_30);
+        assert!(!ed.can_anim_redo(), "new edit must clear redo stack");
+
+        // Bounded history limit
+        for i in 0..(ANIM_HISTORY_LIMIT + 10) {
+            let p = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new((i % 90) as f32, 0.0, 0.0));
+            ed.commit_joint_pose_edit(rig_r, "Right Arm", p);
+        }
+        assert!(
+            ed.ui.anim.undo_stack.len() <= ANIM_HISTORY_LIMIT,
+            "undo stack ({}) must be bounded by ANIM_HISTORY_LIMIT ({})",
+            ed.ui.anim.undo_stack.len(),
+            ANIM_HISTORY_LIMIT
+        );
     }
 }

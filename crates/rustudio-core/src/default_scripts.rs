@@ -555,16 +555,64 @@ pub fn insert_character_scripts(
     {
         added.push("Health");
     }
-    let animate = match rig {
-        RigType::R15 => "humanoidAnimateR15_DEPRECATED_20260813.rbxm",
-        RigType::R6 => "humanoidAnimatePlayEmote.rbxm",
-    };
-    if child_named(doc, character, "Animate").is_none()
-        && insert_model(doc, &avatar.join(animate), "Animate", character).is_some()
-    {
-        added.push("Animate");
+    if child_named(doc, character, "Animate").is_none() {
+        let animate_path = match rig {
+            RigType::R15 => resolve_r15_animate_path(&avatar),
+            RigType::R6 => {
+                let p = avatar.join("humanoidAnimatePlayEmote.rbxm");
+                p.is_file().then_some(p)
+            }
+        };
+        match animate_path {
+            Some(path) => {
+                if insert_model(doc, &path, "Animate", character).is_some() {
+                    added.push("Animate");
+                }
+            }
+            None => {
+                log::warn!(
+                    "default_scripts: could not find {:?} Animate script in {}",
+                    rig,
+                    avatar.display()
+                );
+            }
+        }
     }
     added
+}
+
+/// Resolves the R15 `Animate` model file inside `content/avatar/scripts/`:
+/// 1. `humanoidAnimateR15_DEPRECATED_20260813.rbxm`
+/// 2. `humanoidAnimateR15.rbxm`
+/// 3. First `.rbxm` file whose lowercase filename starts with `"humanoidanimater15"` (sorted deterministically)
+fn resolve_r15_animate_path(avatar: &Path) -> Option<PathBuf> {
+    for candidate in [
+        "humanoidAnimateR15_DEPRECATED_20260813.rbxm",
+        "humanoidAnimateR15.rbxm",
+    ] {
+        let path = avatar.join(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut matches: Vec<(String, PathBuf)> = std::fs::read_dir(avatar)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_str()?.to_ascii_lowercase();
+            if name.starts_with("humanoidanimater15") && name.ends_with(".rbxm") {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    matches.into_iter().next().map(|(_, path)| path)
 }
 
 #[cfg(test)]

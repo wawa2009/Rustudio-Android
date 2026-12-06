@@ -17,11 +17,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // (false when the surface lacked Mailbox and fell back to Fifo, e.g. Metal
 // or OpenGL, so native_loop.rs doesn't double-pace Fifo with a software timer).
 static ROOT_SURFACE_MAILBOX: AtomicBool = AtomicBool::new(false);
+static RUNTIME_PRESENT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// rustudio: returns whether the root window's configured surface is actually
 /// presenting in `PresentMode::Mailbox` (as opposed to falling back to `Fifo`).
 pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
+}
+
+pub fn set_runtime_present_mode(mode: wgpu::PresentMode) {
+    let encoded = match mode {
+        wgpu::PresentMode::AutoVsync => 1,
+        wgpu::PresentMode::AutoNoVsync => 2,
+        wgpu::PresentMode::Fifo => 3,
+        wgpu::PresentMode::FifoRelaxed => 4,
+        wgpu::PresentMode::Immediate => 5,
+        wgpu::PresentMode::Mailbox => 6,
+    };
+    RUNTIME_PRESENT_MODE.store(encoded, Ordering::Relaxed);
+}
+
+fn runtime_present_mode() -> Option<wgpu::PresentMode> {
+    match RUNTIME_PRESENT_MODE.load(Ordering::Relaxed) {
+        1 => Some(wgpu::PresentMode::AutoVsync),
+        2 => Some(wgpu::PresentMode::AutoNoVsync),
+        3 => Some(wgpu::PresentMode::Fifo),
+        4 => Some(wgpu::PresentMode::FifoRelaxed),
+        5 => Some(wgpu::PresentMode::Immediate),
+        6 => Some(wgpu::PresentMode::Mailbox),
+        _ => None,
+    }
 }
 
 struct SurfaceState {
@@ -141,6 +166,11 @@ impl Painter {
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
             wgpu::PresentMode::Fifo
+        } else if present_mode == wgpu::PresentMode::AutoNoVsync
+            && !surface_state.present_modes.contains(&wgpu::PresentMode::Immediate)
+            && surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
         } else {
             present_mode
         };
@@ -612,6 +642,19 @@ impl Painter {
             }
         }
 
+        if let Some(mode) = runtime_present_mode()
+            && mode != self.config.surface.present_mode
+        {
+            self.config.surface.present_mode = mode;
+            if let Some(rs) = self.render_state.as_mut() {
+                rs.surface_config.present_mode = mode;
+            }
+            #[expect(clippy::iter_over_hash_type)]
+            for surface in self.surfaces.values_mut() {
+                surface.needs_reconfigure = true;
+            }
+        }
+
         if self.render_state.is_some() {
             let current_size = window.inner_size();
             if let (Some(w), Some(h)) = (
@@ -899,5 +942,28 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_present_mode_round_trips_all_variants() {
+        RUNTIME_PRESENT_MODE.store(0, Ordering::Relaxed);
+        assert_eq!(runtime_present_mode(), None);
+        for mode in [
+            wgpu::PresentMode::AutoVsync,
+            wgpu::PresentMode::AutoNoVsync,
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+        ] {
+            set_runtime_present_mode(mode);
+            assert_eq!(runtime_present_mode(), Some(mode));
+        }
+        RUNTIME_PRESENT_MODE.store(0, Ordering::Relaxed);
     }
 }

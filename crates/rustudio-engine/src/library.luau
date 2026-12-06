@@ -67,22 +67,51 @@ local function fake_signal()
     return { Connect = function() return { Disconnect = function() end, Connected = true } end, Wait = function() return task.wait() end }
 end
 -- A plain Luau signal for objects that aren't Instances.
+local function make_connection(list, fn)
+    local entry = { connected = true, fn = fn }
+    local function disconnect()
+        entry.connected = false
+        local i = table.find(list, entry)
+        if i then table.remove(list, i) end
+    end
+    local c = setmetatable({}, {
+        __type = "RBXScriptConnection",
+        __metatable = "The metatable is locked",
+        __tostring = function() return "Connection" end,
+        __index = function(_, k)
+            if k == "Connected" then return entry.connected end
+            if k == "Disconnect" or k == "disconnect" then return disconnect end
+            error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
+        end,
+        __newindex = function(_, k)
+            error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
+        end,
+    })
+    table.insert(list, entry)
+    return c
+end
+local function under_actor(level)
+    local ok, env = pcall(getfenv, level + 1)
+    local s = ok and type(env) == "table" and env.script
+    if typeof(s) ~= "Instance" then return false end
+    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
+    return ok2 and a ~= nil
+end
 local LuaSignal = {}
 LuaSignal.__index = LuaSignal
 -- A userdata like the engine's signals (typeof "RBXScriptSignal").
 function LuaSignal.new() return __rs_make_signal({ handlers = {} }, LuaSignal) end
 function LuaSignal:Connect(fn)
-    local c = { Connected = true, fn = fn }
-    local list = self.handlers
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    return c
+    return make_connection(self.handlers, fn)
 end
 LuaSignal.connect = LuaSignal.Connect
+function LuaSignal:ConnectParallel(fn)
+    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    return self:Connect(fn)
+end
 function LuaSignal:Once(fn)
     local c
-    c = self:Connect(function(...) c.Disconnect(); fn(...) end)
+    c = self:Connect(function(...) c:Disconnect(); fn(...) end)
     return c
 end
 function LuaSignal:Wait()
@@ -90,9 +119,10 @@ function LuaSignal:Wait()
     self:Once(function(...) task.spawn(th, ...) end)
     return coroutine.yield()
 end
+LuaSignal.wait = LuaSignal.Wait
 function LuaSignal:Fire(...)
-    for _, c in table.clone(self.handlers) do
-        if c.Connected then task.spawn(c.fn, ...) end
+    for _, entry in table.clone(self.handlers) do
+        if entry.connected then task.spawn(entry.fn, ...) end
     end
 end
 
@@ -401,11 +431,7 @@ local function bind_message(actor, topic, fn)
     if not topics then topics = {}; actor_topics[actor] = topics end
     local list = topics[topic]
     if not list then list = {}; topics[topic] = list end
-    local c = { Connected = true, fn = fn }
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    return c
+    return make_connection(list, fn)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
@@ -415,8 +441,8 @@ function M.SendMessage(self, topic, ...)
     task.defer(function()
         local list = actor_topics[actor] and actor_topics[actor][topic]
         if not list then return end
-        for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
+        for _, entry in table.clone(list) do
+            if entry.connected then task.spawn(entry.fn, table.unpack(args, 1, args.n)) end
         end
     end)
 end
@@ -900,8 +926,36 @@ end
 -- and it answers with FireActionButtonFoundSignal(name, button).
 local function cas_fire(...) fire(game:GetService("ContextActionService"), ...) end
 local action_buttons = {}
+local took = {} -- InputObject → the actions that took its Begin
+local new_input_object
+local function cancel_action(tbl, name, a)
+    for io, list in took do
+        for i = #list, 1, -1 do
+            if list[i].tbl == tbl and list[i].name == name and list[i].a == a then
+                table.remove(list, i)
+            end
+        end
+        if #list == 0 then
+            took[io] = nil
+        end
+    end
+    local cancel_io = new_input_object({
+        UserInputType = Enum.UserInputType.None,
+        UserInputState = Enum.UserInputState.Cancel,
+    })
+    local ok, err = rs_call_action(a.ident, a.fn, name, Enum.UserInputState.Cancel, cancel_io)
+    if not ok then
+        task.spawn(error, err, 0)
+    end
+end
 local function bind_in(tbl, name, fn, touch, priority, ...)
-    if tbl[name] then cas_fire("BoundActionRemoved", name, action_info(tbl[name]), tbl == core_actions) end
+    local prev = tbl[name]
+    if prev then
+        tbl[name] = nil
+        action_buttons[name] = nil
+        cas_fire("BoundActionRemoved", name, action_info(prev), tbl == core_actions)
+        cancel_action(tbl, name, prev)
+    end
     action_seq += 1
     tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity() }
     action_buttons[name] = nil
@@ -913,6 +967,7 @@ local function unbind_in(tbl, name)
     tbl[name] = nil
     action_buttons[name] = nil
     cas_fire("BoundActionRemoved", name, action_info(a), tbl == core_actions)
+    cancel_action(tbl, name, a)
 end
 local function bind(name, fn, touch, priority, ...)
     bind_in(actions, name, fn, touch, priority, ...)
@@ -925,7 +980,9 @@ function M.BindActionAtPriority(self, name, fn, touch, priority, ...)
 end
 function M.UnbindAction(self, name) unbind_in(actions, name) end
 function M.UnbindAllActions(self)
-    for name in actions do unbind_in(actions, name) end
+    local names = {}
+    for name in actions do table.insert(names, name) end
+    for _, name in names do unbind_in(actions, name) end
 end
 function M.BindCoreAction(self, name, fn, touch, ...)
     bind_in(core_actions, name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
@@ -989,7 +1046,6 @@ for _, n in { "BindActivate", "UnbindActivate" } do
 end
 
 -- Runs the bound actions for one input; true when one sank it.
-local took = {} -- InputObject → the actions that took its Begin
 local function run_actions(input, state)
     local list
     if state == Enum.UserInputState.Begin or not took[input] then
@@ -1084,7 +1140,7 @@ local keycode_unknown = nil
 for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then keycode_unknown = k break end
 end
-local function new_input_object(fields)
+new_input_object = function(fields)
     local d = {
         KeyCode = keycode_unknown,
         UserInputType = Enum.UserInputType.None,
@@ -1184,7 +1240,7 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe)
     end
     local uis = game:GetService("UserInputService")
     local sunk = false
-    if not gpe then sunk = run_actions(io, io.UserInputState) end
+    if not gpe or (took[io] ~= nil and state ~= "Begin") then sunk = run_actions(io, io.UserInputState) end
     local processed = (gpe == true) or sunk
     local ev = state == "Begin" and "InputBegan" or state == "End" and "InputEnded" or "InputChanged"
     -- UserInputService.LastInputTypeChanged: the kind of input the player
@@ -1229,7 +1285,7 @@ function __rs_touch_event(state, finger, x, y, dx, dy, gpe, began_on)
     local io = __rs_touch_object(finger, state, x, y, dx, dy)
     local uis = game:GetService("UserInputService")
     local sunk = false
-    if not gpe then sunk = run_actions(io, io.UserInputState) end
+    if not gpe or (took[io] ~= nil and state ~= "Begin") then sunk = run_actions(io, io.UserInputState) end
     if last_input() ~= "Touch" then
         last_input_type = "Touch"
         fire(uis, "LastInputTypeChanged", Enum.UserInputType.Touch)

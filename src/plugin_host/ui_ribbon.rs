@@ -109,6 +109,13 @@ pub struct PluginUi {
     last_sync: Option<(Where, u64, u64, u64, bool)>,
 }
 
+impl PluginUi {
+    pub fn clear_textures(&mut self) {
+        self.icons.clear();
+        self.last_sync = None;
+    }
+}
+
 // ------------------------------------------------------------------ icons
 
 enum Icon {
@@ -179,6 +186,12 @@ impl IconCache {
 
     pub fn busy(&self) -> bool {
         self.map.values().any(|i| matches!(i, Icon::Loading))
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.kind.clear();
+        while self.rx.try_recv().is_ok() {}
     }
 
     fn texture(&mut self, ctx: &egui::Context, id: &str) -> Option<Result<egui::TextureHandle, bool>> {

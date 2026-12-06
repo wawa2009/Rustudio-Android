@@ -354,6 +354,7 @@ pub struct OutputState {
     pub sel: OutputSelection,
     rows: OutputRows,
     pub(crate) log_generation: u64,
+    copied_until: Option<f64>,
 }
 
 #[derive(Default)]
@@ -395,6 +396,7 @@ impl OutputState {
     pub fn log_cleared(&mut self) {
         self.rows.clear();
         self.log_generation = self.log_generation.wrapping_add(1);
+        self.copied_until = None;
         let s = &mut self.sel;
         s.anchor = (0, 0);
         s.head = (0, 0);
@@ -420,6 +422,7 @@ impl Default for OutputState {
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
             log_generation: 0,
+            copied_until: None,
         }
     }
 }
@@ -445,6 +448,63 @@ fn wanted(st: &OutputState, filter: &str, s: &Shown, l: &LogLine) -> bool {
     };
     let text_ok = filter.is_empty() || l.text.to_lowercase().contains(filter);
     kind_ok && ctx_ok && text_ok
+}
+
+fn has_visible_output(st: &OutputState, lines: &[LogLine]) -> bool {
+    let filter = st.filter.to_lowercase();
+    lines.iter().any(|line| {
+        let shown = parse(line);
+        wanted(st, &filter, &shown, line)
+    })
+}
+
+/// Formats all currently visible/filtered output lines in chronological order,
+/// applying timestamp, context, source, and duplicate-collapse settings.
+pub fn format_all_visible_output(st: &OutputState, lines: &[LogLine]) -> String {
+    let filter = st.filter.to_lowercase();
+    let mut visible: Vec<(&LogLine, Shown<'_>, usize)> = Vec::new();
+    for line in lines {
+        let shown = parse(line);
+        if !wanted(st, &filter, &shown, line) {
+            continue;
+        }
+        if st.collapse_duplicates {
+            if let Some((prev, _, count)) = visible.last_mut() {
+                if prev.level == line.level && prev.text == line.text {
+                    *count += 1;
+                    continue;
+                }
+            }
+        }
+        visible.push((line, shown, 1));
+    }
+
+    let mut out = String::new();
+    for (idx, (line, shown, count)) in visible.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if count > 1 {
+            out.push_str(&format!("[x{count}] "));
+        }
+        if st.show_timestamp {
+            out.push_str(&line.at);
+            out.push_str("  ");
+        }
+        if st.show_context && shown.context != Context::None {
+            let ctx = if shown.context == Context::Server { "Server" } else { "Client" };
+            out.push_str(ctx);
+            out.push_str(" - ");
+        }
+        out.push_str(shown.message);
+        if st.show_source {
+            if let Some(src) = &shown.source {
+                out.push_str(" - ");
+                out.push_str(src);
+            }
+        }
+    }
+    out
 }
 
 /// The line as one LayoutJob in Studio's colours (bold for warnings / errors),
@@ -597,6 +657,8 @@ impl Editor {
                 };
 
                 let mut cleared = false;
+                let mut copy_all = false;
+                let has_visible = has_visible_output(st, &self.game.log);
                 let mut show_filter_and_actions = |ui: &mut egui::Ui, st: &mut OutputState| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -641,6 +703,27 @@ impl Editor {
                         if clear.clicked() {
                             cleared = true;
                         }
+                        let now = ui.input(|i| i.time);
+                        let copied_recently = st.copied_until.is_some_and(|until| now < until);
+                        if copied_recently {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        } else {
+                            st.copied_until = None;
+                        }
+                        let copy_label = if copied_recently {
+                            RichText::new("Copied!").small().color(pal.success)
+                        } else {
+                            RichText::new("Copy All").small()
+                        };
+                        let copy_btn = ui
+                            .add_enabled(
+                                has_visible,
+                                egui::Button::new(copy_label).min_size(Vec2::new(56.0, 20.0)),
+                            )
+                            .on_hover_text("Copy All Visible Output");
+                        if copy_btn.clicked() {
+                            copy_all = true;
+                        }
                         let filter_w = (ui.available_width() - 4.0).clamp(60.0, 220.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut st.filter)
@@ -682,6 +765,13 @@ impl Editor {
                 if cleared {
                     self.game.log.clear();
                     st.log_cleared();
+                } else if copy_all {
+                    let text = format_all_visible_output(st, &self.game.log);
+                    if !text.is_empty() {
+                        ui.ctx().copy_text(text);
+                        st.copied_until = Some(ui.input(|i| i.time) + 1.5);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
                 }
             });
         ui.add_space(2.0);
@@ -1256,5 +1346,66 @@ mod tests {
         v.drag(p, q);
         v.btn(q, false);
         assert_eq!(v.copy(), "top\nbanner mid\nbanner end - D:4\nsecond");
+    }
+
+    #[test]
+    fn format_all_visible_output_respects_filters_and_flags() {
+        let lines = vec![
+            line(Level::Info, "[Server] boot ok  —  ServerScriptService.Main:10"),
+            line(Level::Info, "[Server] boot ok  —  ServerScriptService.Main:10"),
+            line(Level::Warn, "[Client] low fps  —  Players.Local.Hud:42"),
+            line(Level::Error, "[Server] ServerScriptService.Main:55: nil index"),
+            line(Level::Info, "Engine ready"),
+        ];
+
+        // Default flags: show_source=true, show_timestamp=false, show_context=false, collapse_duplicates=false
+        let mut st = OutputState::default();
+        assert_eq!(
+            format_all_visible_output(&st, &lines),
+            concat!(
+                "boot ok - Main:10\n",
+                "boot ok - Main:10\n",
+                "low fps - Hud:42\n",
+                "ServerScriptService.Main:55: nil index - Main:55\n",
+                "Engine ready",
+            )
+        );
+
+        // Enable timestamp, context, collapse_duplicates; disable source
+        st.show_timestamp = true;
+        st.show_context = true;
+        st.show_source = false;
+        st.collapse_duplicates = true;
+        assert_eq!(
+            format_all_visible_output(&st, &lines),
+            concat!(
+                "[x2] 20:50:23.591  Server - boot ok\n",
+                "20:50:23.591  Client - low fps\n",
+                "20:50:23.591  Server - ServerScriptService.Main:55: nil index\n",
+                "20:50:23.591  Engine ready",
+            )
+        );
+
+        // Context + message + text filtering
+        st.contexts = ContextFilter::Server;
+        st.show_error = false;
+        assert_eq!(
+            format_all_visible_output(&st, &lines),
+            "[x2] 20:50:23.591  Server - boot ok"
+        );
+
+        st.contexts = ContextFilter::All;
+        st.show_error = true;
+        st.messages = MessageFilter::Warnings;
+        st.filter = "FPS".into();
+        assert_eq!(
+            format_all_visible_output(&st, &lines),
+            "20:50:23.591  Client - low fps"
+        );
+
+        // Nothing matches
+        st.filter = "nonexistent".into();
+        assert_eq!(format_all_visible_output(&st, &lines), "");
+        assert!(!has_visible_output(&st, &lines));
     }
 }

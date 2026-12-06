@@ -84,6 +84,41 @@ pub fn content_dir() -> PathBuf {
     link
 }
 
+/// User-managed local `content/` overlay folders checked ahead of the built-in
+/// Studio `content/` folder for `rbxasset://` URIs.
+pub fn user_content_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let mut dirs = vec![crate::paths::data().join("content")];
+        let downloads = PathBuf::from("/storage/emulated/0/Download/Rustudio/content");
+        if downloads.is_dir() {
+            dirs.push(downloads);
+        }
+        dirs
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        vec![crate::paths::data().join("rustudio/content")]
+    }
+}
+
+fn find_in_user_content_dirs(rest_norm: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if rest_norm.is_empty()
+        || !Path::new(rest_norm)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    for dir in dirs {
+        let p = dir.join(rest_norm);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// The asset cache folder: RUSTUDIO_CACHE_DIR, else ~/.cache/rustudio.
 pub fn cache_dir() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTUDIO_CACHE_DIR") {
@@ -202,7 +237,7 @@ fn path_map(
 /// Content made while the program runs (meshes and textures from imported
 /// FBX models), under `rbxtemp://rustudio/...` ids.
 #[cfg(target_os = "android")]
-const GENERATED_MAX_BYTES: usize = 128 << 20;
+const GENERATED_MAX_BYTES: usize = 32 << 20;
 #[cfg(not(target_os = "android"))]
 const GENERATED_MAX_BYTES: usize = 192 << 20;
 const IMPORT_GENERATED_PREFIX: &str = "rbxtemp://rustudio/import/";
@@ -281,37 +316,33 @@ fn should_warn_missing_import_asset(id: &str) -> bool {
         .insert(id.to_string())
 }
 
+fn evict_generated_for(
+    map: &mut HashMap<String, Arc<Vec<u8>>>,
+    keep_id: &str,
+    incoming_bytes: usize,
+) {
+    let mut total: usize = map.values().map(|v| v.len()).sum();
+    if total.saturating_add(incoming_bytes) <= GENERATED_MAX_BYTES {
+        return;
+    }
+    let mut evictable: Vec<(String, usize)> = map
+        .iter()
+        .filter(|(k, v)| k.as_str() != keep_id && Arc::strong_count(v) == 1)
+        .map(|(k, v)| (k.clone(), v.len()))
+        .collect();
+    evictable.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, sz) in evictable {
+        if total.saturating_add(incoming_bytes) <= GENERATED_MAX_BYTES {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
 pub fn register_generated(id: &str, bytes: Vec<u8>) {
     let arc = Arc::new(bytes);
-    {
-        let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        // Evict only unreferenced entries (strong_count == 1) when above the soft budget,
-        // protecting `rbxtemp://rustudio/import/` entries from mid-import eviction so live
-        // imported scene meshes/textures/sounds are never wiped out from under the user.
-        let mut total: usize = map.values().map(|v| v.len()).sum();
-        if total.saturating_add(arc.len()) > GENERATED_MAX_BYTES {
-            let mut evictable: Vec<(String, usize)> = map
-                .iter()
-                .filter(|(k, v)| {
-                    k.as_str() != id
-                        && !k.starts_with(IMPORT_GENERATED_PREFIX)
-                        && Arc::strong_count(v) == 1
-                })
-                .map(|(k, v)| (k.clone(), v.len()))
-                .collect();
-            evictable.sort_by(|a, b| b.1.cmp(&a.1));
-            for (k, sz) in evictable {
-                if total.saturating_add(arc.len()) <= GENERATED_MAX_BYTES {
-                    break;
-                }
-                if map.remove(&k).is_some() {
-                    total = total.saturating_sub(sz);
-                }
-            }
-        }
-        map.insert(id.to_string(), arc.clone());
-    }
     if id.starts_with(IMPORT_GENERATED_PREFIX) {
         if let Ok(mut w) = WARNED_MISSING_IMPORT_ASSETS.lock() {
             if let Some(set) = w.as_mut() {
@@ -320,6 +351,10 @@ pub fn register_generated(id: &str, bytes: Vec<u8>) {
         }
         persist_import_generated(id, &arc);
     }
+    let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    evict_generated_for(map, id, arc.len());
+    map.insert(id.to_string(), arc);
 }
 
 /// Release content whose owning Play DataModel has ended.
@@ -352,8 +387,9 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
         if let Ok(bytes) = std::fs::read(&path) {
             let arc = Arc::new(bytes);
             if let Ok(mut g) = GENERATED.lock() {
-                g.get_or_insert_with(HashMap::new)
-                    .insert(id.to_string(), arc.clone());
+                let map = g.get_or_insert_with(HashMap::new);
+                evict_generated_for(map, id, arc.len());
+                map.insert(id.to_string(), arc.clone());
             }
             return Some(arc);
         }
@@ -399,6 +435,10 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
     }
     if let Some(rest) = s.strip_prefix("rbxasset://") {
+        let rest_norm = normalize_rbxasset(rest);
+        if find_in_user_content_dirs(&rest_norm, &user_content_dirs()).is_some() {
+            return None;
+        }
         return legacy_content(rest).map(|id| AssetRef { id, version: None });
     }
     None
@@ -456,6 +496,9 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
         {
             return None;
+        }
+        if let Some(p) = find_in_user_content_dirs(rest, &user_content_dirs()) {
+            return Some(p);
         }
         let p = content_dir().join(rest);
         // Like Studio: what isn't in content/ may be in StudioContent (built-in
@@ -4130,6 +4173,93 @@ mod tests {
             assert_eq!(resolve(id, None), None, "{id}");
         }
         assert!(resolve("rbxasset://textures/./a.png", None).is_some());
+    }
+
+    #[test]
+    fn user_content_overlay_resolves_and_takes_precedence() {
+        let root = std::env::temp_dir().join(format!("rustudio-user-content-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let user_primary = root.join("user_primary");
+        let user_secondary = root.join("user_secondary");
+        let builtin = root.join("builtin");
+        std::fs::create_dir_all(user_primary.join("textures")).unwrap();
+        std::fs::create_dir_all(user_secondary.join("textures")).unwrap();
+        std::fs::create_dir_all(user_secondary.join("sounds")).unwrap();
+        std::fs::create_dir_all(builtin.join("textures")).unwrap();
+        std::fs::create_dir_all(builtin.join("fonts")).unwrap();
+
+        let primary_tex = user_primary.join("textures/override.png");
+        let secondary_tex = user_secondary.join("textures/override.png");
+        let builtin_tex = builtin.join("textures/override.png");
+        let secondary_sound = user_secondary.join("sounds/custom.ogg");
+        let builtin_font = builtin.join("fonts/SourceSansPro.ttf");
+        std::fs::write(&primary_tex, b"primary").unwrap();
+        std::fs::write(&secondary_tex, b"secondary").unwrap();
+        std::fs::write(&builtin_tex, b"builtin").unwrap();
+        std::fs::write(&secondary_sound, b"ogg").unwrap();
+        std::fs::write(&builtin_font, b"ttf").unwrap();
+
+        let user_dirs = vec![user_primary.clone(), user_secondary.clone()];
+
+        // First user content dir wins over secondary and built-in content dir.
+        let resolved_override = find_in_user_content_dirs(
+            &normalize_rbxasset("textures\\override.png"),
+            &user_dirs,
+        )
+        .or_else(|| {
+            let p = builtin.join("textures/override.png");
+            p.is_file().then_some(p)
+        });
+        assert_eq!(resolved_override, Some(primary_tex));
+
+        // Secondary user content dir resolves when primary does not have the file.
+        assert_eq!(
+            find_in_user_content_dirs(&normalize_rbxasset("sounds/custom.ogg"), &user_dirs),
+            Some(secondary_sound)
+        );
+
+        // Files absent from user content dirs fall through to built-in content.
+        let resolved_builtin = find_in_user_content_dirs(
+            &normalize_rbxasset("fonts/SourceSansPro.ttf"),
+            &user_dirs,
+        )
+        .or_else(|| {
+            let p = builtin.join("fonts/SourceSansPro.ttf");
+            p.is_file().then_some(p)
+        });
+        assert_eq!(resolved_builtin, Some(builtin_font));
+
+        // user_content_dirs() always includes a local `content` directory.
+        assert!(user_content_dirs().iter().any(|d| d.ends_with("content")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_content_overlay_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!("rustudio-user-content-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let user_dir = root.join("content");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(root.join("secret.txt"), b"nope").unwrap();
+
+        let user_dirs = vec![user_dir];
+        for raw in [
+            "../secret.txt",
+            "..\\secret.txt",
+            "textures/../../secret.txt",
+            "textures\\..\\..\\secret.txt",
+            "/../secret.txt",
+            "",
+        ] {
+            let norm = normalize_rbxasset(raw);
+            assert_eq!(find_in_user_content_dirs(&norm, &user_dirs), None, "{raw}");
+            if !raw.is_empty() {
+                assert_eq!(resolve(&format!("rbxasset://{raw}"), None), None, "{raw}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

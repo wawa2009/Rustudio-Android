@@ -23,7 +23,7 @@ use rbx_dom_weak::types::Ref;
 
 use super::{
     draw_key, pass_of, radius_of, shows, sphere_visible, frustum, to_raw, transparent_order, Globals,
-    InstanceRaw, Pass, Renderer, TexMode, DEPTH_FORMAT, HDR_FORMAT,
+    InstanceRaw, Pass, Renderer, TexMode, DEPTH_FORMAT,
 };
 use rustudio_core::math::Xform;
 
@@ -44,17 +44,43 @@ pub struct Request {
     pub background: [f32; 4],
 }
 
+/// Reusable scratch buffers for `draw_vf` and `render_viewport_frames` so
+/// active ViewportFrames avoid per-frame heap allocations on mobile CPUs.
+#[derive(Default)]
+struct VfScratch {
+    gone: Vec<egui::TextureId>,
+    opaque: Vec<((usize, usize), InstanceRaw)>,
+    decal: Vec<((usize, usize), InstanceRaw)>,
+    surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
+    blended: Vec<(f32, (usize, usize), InstanceRaw)>,
+    raw: Vec<InstanceRaw>,
+    opaque_runs: Vec<((usize, usize), u32, u32)>,
+    see_runs: Vec<((usize, usize), u32, u32)>,
+}
+
+impl VfScratch {
+    fn clear_draw(&mut self) {
+        self.opaque.clear();
+        self.decal.clear();
+        self.surface_decals.clear();
+        self.blended.clear();
+        self.raw.clear();
+        self.opaque_runs.clear();
+        self.see_runs.clear();
+    }
+}
+
 /// Each frame's parts and how often they changed.
 #[derive(Default)]
 pub struct Layers {
     /// Item → the ViewportFrame it is drawn in.
-    pub layer_of: HashMap<Ref, Ref>,
+    pub layer_of: rustc_hash::FxHashMap<Ref, Ref>,
     /// Frame → its parts, each with its instances as the frame draws them
     /// (made when its draws change, `set_item`: a redraw only gathers and
     /// sorts them).
-    items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
-    gen: HashMap<Ref, u64>,
-    targets: HashMap<Ref, Target>,
+    items: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
+    gen: rustc_hash::FxHashMap<Ref, u64>,
+    targets: rustc_hash::FxHashMap<Ref, Target>,
     blit: Option<Blit>,
     /// The world's globals from the last frame (material params, exposure).
     pub(super) base: Option<Globals>,
@@ -62,6 +88,7 @@ pub struct Layers {
     pub(super) globals_gen: u64,
     /// Frames drawn in the last call (bench / checks).
     pub drawn: u32,
+    scratch: VfScratch,
 }
 
 impl Layers {
@@ -281,7 +308,8 @@ impl Renderer {
         self.pool.flush();
         self.vf.drawn = 0;
         let now = Instant::now();
-        let mut gone = Vec::new();
+        let mut gone = std::mem::take(&mut self.vf.scratch.gone);
+        gone.clear();
         self.vf.targets.retain(|r, t| {
             let keep = reqs.contains_key(r) || t.used.elapsed().as_secs() < 30;
             if !keep {
@@ -289,10 +317,11 @@ impl Renderer {
             }
             keep
         });
-        for id in gone {
+        for &id in &gone {
             rs.renderer.write().free_texture(&id);
             crate::world_gui::unregister_native(id);
         }
+        self.vf.scratch.gone = gone;
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
@@ -489,11 +518,9 @@ impl Renderer {
         let cam = req.cam.pos;
         let Some(t) = self.vf.targets.get(&vf) else { return };
         queue.write_buffer(&t.globals_buf, 0, bytemuck::bytes_of(&g));
-        // The frame's parts, as the world's per-frame list sorts them.
-        let mut opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut surface_decals: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
+        // The frame's parts, gathered into persistent scratch buffers.
+        let mut scratch = std::mem::take(&mut self.vf.scratch);
+        scratch.clear_draw();
         let gather = rustudio_core::bench::scope("vf_gather");
         for preps in self.vf.items.get(&vf).into_iter().flat_map(|m| m.values()) {
             for p in preps {
@@ -501,39 +528,43 @@ impl Renderer {
                     continue;
                 }
                 match p.class {
-                    Class::Opaque => opaque.push((p.key, p.raw)),
-                    Class::Decal => decal.push((p.key, p.raw)),
-                    Class::SurfaceDecal => surface_decals.push(((p.pos - cam).length(), p.key, p.raw)),
-                    Class::Blended => blended.push(((p.pos - cam).length(), p.key, p.raw)),
+                    Class::Opaque => scratch.opaque.push((p.key, p.raw)),
+                    Class::Decal => scratch.decal.push((p.key, p.raw)),
+                    // Distance squared preserves strict back-to-front ordering without sqrt().
+                    Class::SurfaceDecal => scratch.surface_decals.push(((p.pos - cam).length_squared(), p.key, p.raw)),
+                    Class::Blended => scratch.blended.push(((p.pos - cam).length_squared(), p.key, p.raw)),
                 }
             }
         }
         drop(gather);
         let sort = rustudio_core::bench::scope("vf_sort");
-        opaque.sort_unstable_by_key(|e| e.0);
-        decal.sort_unstable_by_key(|e| e.0);
+        scratch.opaque.sort_unstable_by_key(|e| e.0);
+        scratch.decal.sort_unstable_by_key(|e| e.0);
         // Back to front (glass with the rest: no scene behind it to bend).
-        blended.sort_by(|a, b| transparent_order(0.0, a.0, 0.0, b.0));
-        surface_decals.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let raw: Vec<InstanceRaw> = opaque
-            .iter()
-            .map(|e| e.1)
-            .chain(decal.iter().map(|e| e.1))
-            .chain(surface_decals.iter().map(|e| e.2))
-            .chain(blended.iter().map(|e| e.2))
-            .collect();
+        scratch.blended.sort_by(|a, b| transparent_order(0.0, a.0, 0.0, b.0));
+        scratch.surface_decals.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let total = scratch.opaque.len()
+            + scratch.decal.len()
+            + scratch.surface_decals.len()
+            + scratch.blended.len();
+        scratch.raw.reserve(total.saturating_sub(scratch.raw.capacity()));
+        scratch.raw.extend(scratch.opaque.iter().map(|e| e.1));
+        scratch.raw.extend(scratch.decal.iter().map(|e| e.1));
+        scratch.raw.extend(scratch.surface_decals.iter().map(|e| e.2));
+        scratch.raw.extend(scratch.blended.iter().map(|e| e.2));
         drop(sort);
         let _up = rustudio_core::bench::scope("vf_upload");
         let t = self.vf.targets.get_mut(&vf).unwrap();
-        if raw.len() > t.inst_cap {
-            t.inst_cap = raw.len().next_power_of_two();
+        if scratch.raw.len() > t.inst_cap {
+            t.inst_cap = scratch.raw.len().next_power_of_two();
             t.inst_buf = Self::make_buf(device, "viewport frame instances", t.inst_cap * std::mem::size_of::<InstanceRaw>());
         }
-        if !raw.is_empty() {
-            queue.write_buffer(&t.inst_buf, 0, bytemuck::cast_slice(&raw));
+        if !scratch.raw.is_empty() {
+            queue.write_buffer(&t.inst_buf, 0, bytemuck::cast_slice(&scratch.raw));
         }
-        let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>, base: u32| -> Vec<((usize, usize), u32, u32)> {
-            let mut out: Vec<((usize, usize), u32, u32)> = Vec::new();
+        let append_runs = |out: &mut Vec<((usize, usize), u32, u32)>,
+                           keys: &mut dyn Iterator<Item = (usize, usize)>,
+                           base: u32| {
             for (i, k) in keys.enumerate() {
                 let at = base + i as u32;
                 match out.last_mut() {
@@ -541,16 +572,15 @@ impl Renderer {
                     _ => out.push((k, at, at + 1)),
                 }
             }
-            out
         };
         let mut at = 0u32;
-        let opaque_runs = runs(&mut opaque.iter().map(|e| e.0), at);
-        at += opaque.len() as u32;
-        let mut see_runs = runs(&mut decal.iter().map(|e| e.0), at);
-        at += decal.len() as u32;
-        see_runs.extend(runs(&mut surface_decals.iter().map(|e| e.1), at));
-        at += surface_decals.len() as u32;
-        see_runs.extend(runs(&mut blended.iter().map(|e| e.1), at));
+        append_runs(&mut scratch.opaque_runs, &mut scratch.opaque.iter().map(|e| e.0), at);
+        at += scratch.opaque.len() as u32;
+        append_runs(&mut scratch.see_runs, &mut scratch.decal.iter().map(|e| e.0), at);
+        at += scratch.decal.len() as u32;
+        append_runs(&mut scratch.see_runs, &mut scratch.surface_decals.iter().map(|e| e.1), at);
+        at += scratch.surface_decals.len() as u32;
+        append_runs(&mut scratch.see_runs, &mut scratch.blended.iter().map(|e| e.1), at);
         let bg_key = (self.vf.globals_gen, self.probe.cur, self.probe.next(), self.reduced);
         let need_bg = self
             .vf
@@ -577,7 +607,9 @@ impl Renderer {
                 &self.probe.slot_views[self.probe.cur],
                 &self.probe.slot_views[self.probe.next()],
                 &self.brdf_view,
-                &self.lshadow,
+                self.lshadow.as_ref().map_or(&self.lshadow_dummy_view, |ls| &ls.moments_view),
+                &self.lshadow_sampler,
+                &self.lshadow_slots_buf,
                 self.reduced,
             );
             self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some((bg_key.0, bg_key.1, bg_key.2, bg_key.3, bg));
@@ -612,9 +644,19 @@ impl Renderer {
             pass.set_bind_group(0, globals_bg, &[]);
             pass.set_bind_group(2, glass_bg, &[]);
             pass.set_vertex_buffer(1, t.inst_buf.slice(..));
-            let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
+            let mut bound_tex = usize::MAX;
+            let mut bound_pipe: *const wgpu::RenderPipeline = std::ptr::null();
+            let mut draw = |pass: &mut wgpu::RenderPass, pipe: &wgpu::RenderPipeline, key: (usize, usize), range: std::ops::Range<u32>| {
                 let Some(mesh) = self.meshes.get(key.0) else { return };
-                pass.set_bind_group(1, self.textures.get(key.1).unwrap_or(&self.textures[0]), &[]);
+                if !std::ptr::eq(bound_pipe, pipe) {
+                    pass.set_pipeline(pipe);
+                    bound_pipe = pipe;
+                }
+                let tex = if key.1 < self.textures.len() { key.1 } else { 0 };
+                if bound_tex != tex {
+                    pass.set_bind_group(1, &self.textures[tex], &[]);
+                    bound_tex = tex;
+                }
                 mesh.draw(pass, range);
             };
             let viewport = self.pipelines(self.probe_samples);
@@ -622,15 +664,16 @@ impl Renderer {
                 Some(vf) => (&vf.opaque, &vf.opaque_two_sided, &vf.transparent, &vf.transparent_culled),
                 None => (&viewport.opaque, &viewport.opaque_two_sided, &viewport.transparent, &viewport.transparent_culled),
             };
-            for r in &opaque_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { vf_opaque } else { vf_opaque_two_sided });
-                draw(&mut pass, r.0, r.1..r.2);
+            for r in &scratch.opaque_runs {
+                let pipe = if self.culls_back(r.0 .0) { vf_opaque } else { vf_opaque_two_sided };
+                draw(&mut pass, pipe, r.0, r.1..r.2);
             }
-            for r in &see_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { vf_transparent_culled } else { vf_transparent });
-                draw(&mut pass, r.0, r.1..r.2);
+            for r in &scratch.see_runs {
+                let pipe = if self.culls_back(r.0 .0) { vf_transparent_culled } else { vf_transparent };
+                draw(&mut pass, pipe, r.0, r.1..r.2);
             }
         }
+        self.vf.scratch = scratch;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport frame out"),

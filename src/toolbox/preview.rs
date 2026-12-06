@@ -72,6 +72,12 @@ impl Previews {
     pub fn loaded(&mut self, id: u64, r: Result<WeakDom, Failure>) {
         match r {
             Ok(dom) => {
+                if self.trees.len() >= 32 && !self.trees.contains_key(&id) {
+                    let keep = self.shown.map(|s| s.0);
+                    if let Some(&evict) = self.trees.keys().find(|&&k| Some(k) != keep) {
+                        self.trees.remove(&evict);
+                    }
+                }
                 self.trees.insert(id, tree_rows(&dom));
                 self.state.insert(id, PState::Loaded(Box::new(dom)));
             }
@@ -124,9 +130,22 @@ impl Previews {
             if Some(id) == shown {
                 continue;
             }
-            if let Some(PState::Installed { vf, .. }) = self.state.get(&id) {
-                self.dying.push((*vf, 0));
-                self.state.remove(&id);
+            match self.state.get(&id) {
+                Some(PState::Installed { vf, .. }) => {
+                    self.dying.push((*vf, 0));
+                    self.state.remove(&id);
+                }
+                Some(PState::Loaded(_)) => {
+                    self.state.remove(&id);
+                }
+                _ => {}
+            }
+        }
+        while self.trees.len() > 32 {
+            if let Some(&evict) = self.trees.keys().find(|&&k| Some(k) != shown) {
+                self.trees.remove(&evict);
+            } else {
+                break;
             }
         }
         let mut out = HashMap::new();

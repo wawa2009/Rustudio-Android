@@ -52,8 +52,7 @@ pub fn run(
     // frame and winit already holds RedrawRequested until the compositor's
     // wl_surface.frame callback (the exact display refresh). A second timer on
     // top of wl_surface.frame drifts past vblank and drops frames to half rate.
-    let pace_refresh = !is_wayland(&event_loop)
-        && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
+    let pace_refresh = !is_wayland(&event_loop);
     let app_handle = RefCell::new(None);
     let initialized = Cell::new(false);
     let eframe = eframe::create_native(

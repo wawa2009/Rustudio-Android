@@ -1017,6 +1017,16 @@ impl Editor {
         ro: bool,
         clicked: bool,
     ) -> Option<String> {
+        if ro {
+            if self.props.editing.as_ref().is_some_and(|(k, _)| k == key) {
+                self.props.editing = None;
+            }
+            if self.props.pending_edit.as_ref().is_some_and(|(k, _)| k == key) {
+                self.props.pending_edit = None;
+            }
+            Self::value_label(p, v, shown, color);
+            return None;
+        }
         use egui::text::{CCursor, CCursorRange};
         let eid = egui::Id::new(("prop_edit", key));
         let ctx = p.ui.ctx().clone();
@@ -1244,9 +1254,7 @@ impl Editor {
         let any_parent_is_root = sel
             .iter()
             .any(|&r| self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref()));
-        let ro = ro_api
-            || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
-            || (name == "Parent" && any_parent_is_root);
+        let ro = is_prop_read_only(class, name, ro_api, any_parent_is_root);
         let color = if ro { current_pal().text_dim } else { current_pal().text };
         let custom_set = name == "CustomPhysicalProperties" && matches!(value, Some(Variant::Bool(true)));
         let current_pp_row = name == "CurrentPhysicalProperties" && doc::is_a(class, "BasePart");
@@ -1321,8 +1329,10 @@ impl Editor {
                     painter.rect_filled(br, 3.0, if ro { pal.text_dim } else { pal.accent });
                     rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", pal.text_on_accent);
                 } else {
-                    painter.rect_filled(br, 3.0, pal.checkbox_bg);
-                    painter.rect_stroke(br, 3.0, Stroke::new(1.0, pal.border_strong), egui::StrokeKind::Inside);
+                    let bg = if ro { pal.panel_alt } else { pal.checkbox_bg };
+                    let stroke = if ro { pal.text_dim.gamma_multiply(0.55) } else { pal.border_strong };
+                    painter.rect_filled(br, 3.0, bg);
+                    painter.rect_stroke(br, 3.0, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                 }
                 if clicked_value && !ro {
                     edits.push(Edit::Prop(name.to_string(), Variant::Bool(if mixed { true } else { !b })));
@@ -2178,8 +2188,10 @@ impl Editor {
                             painter.rect_filled(br, 3.0, if ro { pal.text_dim } else { pal.accent });
                             rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", pal.text_on_accent);
                         } else {
-                            painter.rect_filled(br, 3.0, pal.checkbox_bg);
-                            painter.rect_stroke(br, 3.0, Stroke::new(1.0, pal.border_strong), egui::StrokeKind::Inside);
+                            let bg = if ro { pal.panel_alt } else { pal.checkbox_bg };
+                            let stroke = if ro { pal.text_dim.gamma_multiply(0.55) } else { pal.border_strong };
+                            painter.rect_filled(br, 3.0, bg);
+                            painter.rect_stroke(br, 3.0, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                         }
                         let on_val = fresp.clicked() && fresp.interact_pointer_pos().is_some_and(|q| q.x >= fv.min.x);
                         if on_val && !ro {
@@ -2205,8 +2217,10 @@ impl Editor {
                             painter.rect_filled(br, 3.0, if ro { pal.text_dim } else { pal.accent });
                             rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", pal.text_on_accent);
                         } else {
-                            painter.rect_filled(br, 3.0, pal.checkbox_bg);
-                            painter.rect_stroke(br, 3.0, Stroke::new(1.0, pal.border_strong), egui::StrokeKind::Inside);
+                            let bg = if ro { pal.panel_alt } else { pal.checkbox_bg };
+                            let stroke = if ro { pal.text_dim.gamma_multiply(0.55) } else { pal.border_strong };
+                            painter.rect_filled(br, 3.0, bg);
+                            painter.rect_stroke(br, 3.0, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                         }
                         let on_val = aresp.clicked() && aresp.interact_pointer_pos().is_some_and(|q| q.x >= av.min.x);
                         if on_val && !ro {
@@ -3941,6 +3955,28 @@ fn read_prop_value_doc(
             };
             Some(Variant::Content(rbx_dom_weak::types::Content::from(uri)))
         }
+        "Pitch" if class == "Sound" => doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|i| {
+                i.properties
+                    .get(&ustr("PlaybackSpeed"))
+                    .or_else(|| i.properties.get(&ustr("Pitch")))
+                    .cloned()
+            })
+            .or_else(|| doc.prop(r, "PlaybackSpeed"))
+            .or_else(|| typed_empty(class, "PlaybackSpeed")),
+        "Use2022Materials" if class == "MaterialService" => doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|i| {
+                i.properties
+                    .get(&ustr("Use2022Materials"))
+                    .or_else(|| i.properties.get(&ustr("Use2022MaterialsXml")))
+                    .cloned()
+            })
+            .or_else(|| doc.prop(r, name))
+            .or_else(|| typed_empty(class, name)),
         _ => doc.prop(r, name).or_else(|| typed_empty(class, name)),
     }
 }
@@ -4606,7 +4642,42 @@ fn commit_text_edit_doc(doc: &mut doc::Document, prev_sel: &[Ref], key: &str, te
     }
 }
 
+/// Returns `true` when property `name` on `class` must be treated as read-only
+/// in the Properties panel and edit pipeline.
+pub(crate) fn is_prop_read_only(class: &str, name: &str, ro_api: bool, any_parent_is_root: bool) -> bool {
+    ro_api
+        || crate::props_layout::is_known_read_only_prop(class, name)
+        || (name == "Parent" && any_parent_is_root)
+}
+
+/// Checks whether property `name` is read-only for any selected instance in `doc`.
+pub(crate) fn is_prop_read_only_for_doc(doc: &doc::Document, sel: &[Ref], name: &str) -> bool {
+    let any_parent_is_root = sel
+        .iter()
+        .any(|&r| doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == doc.dom.root_ref()));
+    sel.iter().any(|&r| {
+        let Some(class) = doc.class_of(r) else {
+            return false;
+        };
+        let ro_api = rustudio_core::api::get()
+            .and_then(|a| a.lookup(class.as_str(), name))
+            .is_some_and(|(_, m)| m.read_only);
+        is_prop_read_only(class.as_str(), name, ro_api, any_parent_is_root)
+    })
+}
+
 fn apply_prop_edit_doc(doc: &mut doc::Document, sel: &[Ref], first: Ref, e: Edit) {
+    match &e {
+        Edit::Prop(name, _)
+        | Edit::PropAxis(name, _, _)
+        | Edit::CFramePart(name, _, _)
+        | Edit::CFrameAxis(name, _, _, _)
+            if is_prop_read_only_for_doc(doc, sel, name) =>
+        {
+            return;
+        }
+        _ => {}
+    }
     match e {
         Edit::Prop(name, v) if name == "Scale" && sel.iter().any(|r| doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "Model"))) => {
             scale_models_doc(doc, sel, &v);
@@ -4768,6 +4839,39 @@ fn apply_prop_edit_doc(doc: &mut doc::Document, sel: &[Ref], first: Ref, e: Edit
             }
             if !changes.is_empty() {
                 doc.set_props(&format!("Set {name}"), changes, None);
+            }
+        }
+        Edit::Prop(name, v)
+            if name == "Pitch"
+                && sel.iter().any(|r| doc.class_of(*r).as_deref() == Some("Sound")) =>
+        {
+            let changes: Vec<_> = sel
+                .iter()
+                .copied()
+                .filter(|r| doc.class_of(*r).as_deref() == Some("Sound"))
+                .map(|r| (r, ustr("PlaybackSpeed"), v.clone()))
+                .collect();
+            if !changes.is_empty() {
+                doc.set_props("Set PlaybackSpeed", changes, None);
+            }
+        }
+        Edit::Prop(name, Variant::Bool(on))
+            if name == "Use2022Materials"
+                && sel.iter().any(|r| doc.class_of(*r).as_deref() == Some("MaterialService")) =>
+        {
+            let changes: Vec<_> = sel
+                .iter()
+                .copied()
+                .filter(|r| doc.class_of(*r).as_deref() == Some("MaterialService"))
+                .flat_map(|r| {
+                    [
+                        (r, ustr("Use2022Materials"), Variant::Bool(on)),
+                        (r, ustr("Use2022MaterialsXml"), Variant::Bool(on)),
+                    ]
+                })
+                .collect();
+            if !changes.is_empty() {
+                doc.set_props("Set Use2022Materials", changes, None);
             }
         }
         Edit::Prop(name, v) => {
@@ -5593,5 +5697,103 @@ mod tests {
         };
         assert_vec3_near(vel, Vec3::new(12.0, 99.0, -5.0), 1e-4);
         assert_eq!(doc.prop(lv, "MaxForce"), Some(Variant::Float32(50000.0)));
+    }
+
+    #[test]
+    fn read_only_properties_reject_edits() {
+        use super::*;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let (mut doc, ws) = test_doc();
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("Block"));
+        let before_rev = doc.revision;
+
+        // Read-only classification checks.
+        assert!(is_prop_read_only("Part", "ClassName", false, false));
+        assert!(is_prop_read_only("Part", "DataCost", false, false));
+        assert!(is_prop_read_only("Part", "Mass", false, false));
+        assert!(is_prop_read_only("Part", "CenterOfMass", false, false));
+        assert!(is_prop_read_only("Part", "AssemblyMass", false, false));
+        assert!(is_prop_read_only("ScreenGui", "AbsolutePosition", false, false));
+        assert!(is_prop_read_only("ScreenGui", "AbsoluteSize", false, false));
+        assert!(is_prop_read_only("Part", "Parent", false, true));
+        assert!(!is_prop_read_only("Part", "Parent", false, false));
+        assert!(!is_prop_read_only("Part", "Name", false, false));
+        assert!(is_prop_read_only("Part", "CustomFlag", true, false));
+
+        // Document-level edit gating must drop edits to read-only fields.
+        apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("ClassName".into(), Variant::String("Model".into())));
+        apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("DataCost".into(), Variant::Int32(999)));
+        apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("Mass".into(), Variant::Float32(42.0)));
+        apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("AbsoluteSize".into(), Variant::Vector2(Vector2::new(100.0, 200.0))));
+        apply_prop_edit_doc(&mut doc, &[ws], ws, Edit::Prop("Parent".into(), Variant::Ref(part)));
+        assert_eq!(doc.revision, before_rev, "read-only edits must not mutate document or bump revision");
+        assert_eq!(doc.class_of(part).as_deref(), Some("Part"));
+
+        // Editable property still applies normally.
+        apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("Name".into(), Variant::String("EditablePart".into())));
+        assert_eq!(doc.dom.get_by_ref(part).unwrap().name, "EditablePart");
+        assert!(doc.revision > before_rev);
+    }
+
+    #[test]
+    fn material_service_properties_editable_and_use2022_sync() {
+        use super::*;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let (mut doc, _ws) = test_doc();
+        let root = doc.dom.root_ref();
+        let ms = doc.insert(
+            root,
+            InstanceBuilder::new("MaterialService")
+                .with_name("MaterialService")
+                .with_property("Use2022MaterialsXml", Variant::Bool(true)),
+        );
+
+        assert_eq!(
+            read_prop_value_doc(&doc, None, ms, "MaterialService", "Use2022Materials"),
+            Some(Variant::Bool(true))
+        );
+
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "Use2022Materials"));
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "GrassName"));
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "PlasticName"));
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("Use2022Materials".into(), Variant::Bool(false)),
+        );
+        assert_eq!(doc.prop(ms, "Use2022Materials"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(ms, "Use2022MaterialsXml"), Some(Variant::Bool(false)));
+        assert_eq!(
+            read_prop_value_doc(&doc, None, ms, "MaterialService", "Use2022Materials"),
+            Some(Variant::Bool(false))
+        );
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("Use2022Materials".into(), Variant::Bool(true)),
+        );
+        assert_eq!(doc.prop(ms, "Use2022Materials"), Some(Variant::Bool(true)));
+        assert_eq!(doc.prop(ms, "Use2022MaterialsXml"), Some(Variant::Bool(true)));
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("GrassName".into(), Variant::String("LushGrass".into())),
+        );
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("PlasticName".into(), Variant::String("MattePlastic".into())),
+        );
+        assert_eq!(doc.prop(ms, "GrassName"), Some(Variant::String("LushGrass".into())));
+        assert_eq!(doc.prop(ms, "PlasticName"), Some(Variant::String("MattePlastic".into())));
     }
 }

@@ -360,7 +360,11 @@ impl ClientJoints {
         let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
         if class == "RigidConstraint" {
-            let a = |k: Ustr| part_ref(cd, j, k).and_then(|a| cframe(cd, a, ukey!("CFrame"))).unwrap_or(ident);
+            let a = |k: Ustr| {
+                part_ref(cd, j, k)
+                    .and_then(|a| rustudio_core::attachment::in_part(cd, a, true).map(|(_, xf)| xf))
+                    .unwrap_or(ident)
+            };
             return Some((p0, p1, a(ukey!("Attachment0")), a(ukey!("Attachment1"))));
         }
         match self.welds.get(&j) {
@@ -540,6 +544,9 @@ impl ClientJoints {
                         if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
                             if r.is_some() {
                                 reads.push(*r);
+                                if k == ukey!("Attachment0") || k == ukey!("Attachment1") {
+                                    rustudio_core::attachment::bone_ancestors(cd, *r, &mut reads);
+                                }
                             }
                         }
                     }
@@ -838,5 +845,66 @@ mod tests {
         assert!((pos(torso) - Vec3::new(10.0, 4.0, 9000.0)).length() < 1e-4);
         assert!((pos(arm) - Vec3::new(11.5, 3.5, 9000.0)).length() < 1e-4);
         assert!((pos(hrp) - Vec3::new(10.0, 3.0, 9000.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn rigid_constraint_accessory_moves_with_bone_transform() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Char"));
+        d.dom.insert(m, InstanceBuilder::new("Humanoid"));
+        let hrp = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", true)
+                .with_property("CFrame", at(0.0, 3.0, 0.0)),
+        );
+        let bone = d.dom.insert(
+            hrp,
+            InstanceBuilder::new("Bone")
+                .with_name("HeadBone")
+                .with_property("CFrame", at(0.0, 1.0, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        let a0 = d.dom.insert(
+            bone,
+            InstanceBuilder::new("Attachment")
+                .with_name("HatAttachment")
+                .with_property("CFrame", at(0.0, 0.5, 0.0)),
+        );
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Hat"));
+        let handle = d.dom.insert(
+            acc,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let a1 = d.dom.insert(
+            handle,
+            InstanceBuilder::new("Attachment")
+                .with_name("HatAttachment")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        d.dom.insert(
+            handle,
+            InstanceBuilder::new("RigidConstraint")
+                .with_property("Attachment0", a0)
+                .with_property("Attachment1", a1),
+        );
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &Default::default());
+        let p_before = cframe(&d, handle, ukey!("CFrame")).unwrap().pos;
+        assert!((p_before - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-4, "got {p_before:?}");
+
+        d.dom.get_by_ref_mut(bone).unwrap().properties.insert(
+            ukey!("Transform"),
+            Variant::CFrame(at(1.5, 0.25, 0.0)),
+        );
+        d.mark_prop(bone, ukey!("Transform"));
+        cj.solve(&mut d, &Default::default());
+        let p_after = cframe(&d, handle, ukey!("CFrame")).unwrap().pos;
+        assert!((p_after - Vec3::new(1.5, 4.75, 0.0)).length() < 1e-4, "got {p_after:?}");
     }
 }

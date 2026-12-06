@@ -438,10 +438,10 @@ pub struct PluginUi {
     xdrag_over: Option<Ref>,
     xdrag_dead: bool,
     /// Buttons held over the viewport (the PluginMouse's Button1Up etc.).
-    view_buttons: [bool; 2],
+    pub(crate) view_buttons: [bool; 2],
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
-    layout_sent: HashMap<Ref, GuiBox>,
+    layout_sent_sig: (usize, u64, u64),
     layout_sources_sig: u64,
     ui_rev_seen: u64,
     had_play: bool,
@@ -505,6 +505,10 @@ impl PluginUi {
     }
 
     /// True when the pointer is over an interactive CoreGui object (Active, button, TextBox, etc.).
+    pub(crate) fn core_world_batches(&self) -> &[rustudio_render::world_gui::GuiBatch] {
+        &self.core.world_batches
+    }
+
     pub(crate) fn core_pointer_over_sink(&self) -> bool {
         self.core.pointer_over_sink()
     }
@@ -523,7 +527,7 @@ impl PluginUi {
     /// sliders, buttons, drag handles) so Android touch drags emit Primary instead
     /// of orbiting the 3D camera.
     pub(crate) fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
-        self.core.direct_drag_rects(clip_rect)
+        self.core.core_direct_drag_rects(clip_rect)
     }
 
     /// Screen-space rects of visible CoreGui ScrollingFrames so Android touch
@@ -541,6 +545,13 @@ impl PluginUi {
         }
         self.text_focus = None;
         self.core_text_focus_visible = false;
+    }
+
+    pub fn clear_textures(&mut self) {
+        self.core.clear_textures();
+        for s in &mut self.slots {
+            s.gui.clear_textures();
+        }
     }
 
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
@@ -1201,22 +1212,6 @@ impl Editor {
     /// A plugin widget's panel content (`Tab::Plugin(n)`).
     pub fn plugin_widget_ui(&mut self, ui: &mut egui::Ui, n: u32) {
         let rect = ui.available_rect_before_wrap();
-        if cfg!(target_os = "android") {
-            if let Some(slot) = self.plugin_ui.slots.get(n as usize) {
-                if slot.key.contains("Animation") {
-                    // Top timeline & scrubber strip responds immediately to finger drag
-                    // while leaving the lower joint list scrollable.
-                    let scrub_rect = egui::Rect::from_min_max(
-                        rect.min,
-                        egui::Pos2::new(rect.max.x, (rect.min.y + 92.0).min(rect.max.y)),
-                    );
-                    ui.ctx().data_mut(|d| {
-                        d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
-                            .push(scrub_rect);
-                    });
-                }
-            }
-        }
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         let n = n as usize;
@@ -1313,12 +1308,11 @@ impl Editor {
         let typing = slot.gui.keyboard(&ctx, doc);
         let events = std::mem::take(&mut slot.gui.events);
         // Window focus: a press in the panel focuses it; elsewhere releases.
+        let interact_pos = ctx.input(|i| i.pointer.interact_pos());
         let in_rect = resp.hovered()
             || resp.is_pointer_button_down_on()
-            || ctx.input(|i| {
-                i.pointer.interact_pos().is_some_and(|p| {
-                    rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
-                })
+            || interact_pos.is_some_and(|p| {
+                rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
             });
         let any_pressed = ctx.input(|i| i.pointer.any_pressed());
         let pressed_in = in_rect && any_pressed;
@@ -1490,10 +1484,10 @@ impl Editor {
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let exclusive = self.plugins.active_plugin_exclusive_mouse();
-        let sync_adorn_hit = pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p));
+        let (sync_adorn_hit, sync_handles_hit) = pointer.map_or((false, false), |p| self.plugin_touch_hits_adornment_detail(rect, p));
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
-            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_adorn_hit)
+            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_handles_hit)
         };
         let mut took = gui_took
             || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
@@ -1601,7 +1595,30 @@ impl Editor {
         // UserInputService after the PluginMouse (F57: Button1Down came
         // before UIS.InputBegan); gameProcessed over CoreGui GUI.
         if pointer.is_some() {
-            // (a press on a handle: after the handle's MouseButton1Down)
+            if !defer_b1_up {
+                let quick_tap = ctx.input(|i| {
+                    let mut saw_down = false;
+                    for e in &i.events {
+                        if let egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } = e
+                        {
+                            if *pressed {
+                                saw_down = true;
+                            } else if saw_down {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if quick_tap {
+                    defer_b1_up = true;
+                    ctx.request_repaint();
+                }
+            }
             let deferred = if defer_b1_up {
                 Some(&mut self.plugin_ui.next_frame_queue)
             } else {
@@ -1831,23 +1848,36 @@ impl Editor {
         let layout = if !any_layout_changed {
             None
         } else if !has_edit_slots && !world {
-            if self.plugin_ui.core.layout != self.plugin_ui.layout_sent {
-                let l = self.plugin_ui.core.layout.clone();
-                self.plugin_ui.layout_sent = l.clone();
-                Some(l)
+            let sig = layout_fingerprint(&self.plugin_ui.core.layout);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
+                Some(self.plugin_ui.core.layout.clone())
             } else {
                 None
             }
         } else {
-            let mut l: HashMap<Ref, GuiBox> = if world { self.game.gui.layout.clone() } else { HashMap::new() };
+            let mut cap = self.plugin_ui.core.layout.len();
+            if world {
+                cap += self.game.gui.layout.len();
+            }
+            for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
+                if s.drawn + 2 >= frame || s.open || s.enabled {
+                    cap += s.gui.layout.len();
+                }
+            }
+            let mut l: HashMap<Ref, GuiBox> = HashMap::with_capacity(cap);
+            if world {
+                l.extend(self.game.gui.layout.iter().map(|(k, v)| (*k, *v)));
+            }
             l.extend(self.plugin_ui.core.layout.iter().map(|(k, v)| (*k, *v)));
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
                 if s.drawn + 2 >= frame || s.open || s.enabled {
                     l.extend(s.gui.layout.iter().map(|(k, v)| (*k, *v)));
                 }
             }
-            if l != self.plugin_ui.layout_sent {
-                self.plugin_ui.layout_sent = l.clone();
+            let sig = layout_fingerprint(&l);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
                 Some(l)
             } else {
                 None
@@ -2131,11 +2161,53 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
 }
 
 /// Fires queued input in the entered edit VM, in order.
+fn layout_fingerprint(map: &HashMap<Ref, GuiBox>) -> (usize, u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for (r, b) in map {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        r.hash(&mut h);
+        b.pos[0].to_bits().hash(&mut h);
+        b.pos[1].to_bits().hash(&mut h);
+        b.size[0].to_bits().hash(&mut h);
+        b.size[1].to_bits().hash(&mut h);
+        b.rot.to_bits().hash(&mut h);
+        b.text.map(|t| [t[0].to_bits(), t[1].to_bits()]).hash(&mut h);
+        b.text_fits.hash(&mut h);
+        b.canvas.map(|c| [c[0].to_bits(), c[1].to_bits()]).hash(&mut h);
+        b.window.map(|w| [w[0].to_bits(), w[1].to_bits()]).hash(&mut h);
+        b.canvas_fit
+            .map(|f| [f.basis[0].to_bits(), f.basis[1].to_bits(), f.floor[0].to_bits(), f.floor[1].to_bits(), f.scale.to_bits()])
+            .hash(&mut h);
+        let v = h.finish();
+        xor_acc ^= v;
+        sum_acc = sum_acc.wrapping_add(v);
+    }
+    (map.len(), xor_acc, sum_acc)
+}
+
 fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mouse: Option<Ref>, gui_service: Option<Ref>) {
     let lua = &rt.lua;
+    let mut pending = false;
     for ev in queue {
-        match ev {
-            In::Gui(evs) => crate::play::game::fire_gui_events(rt, evs, gui_service),
+        let boundary = match ev {
+            In::Gui(evs) => {
+                let has_boundary = evs.iter().any(|e| match e {
+                    rustudio_engine::gui::GuiEvent::Fire(_, name, args) => match *name {
+                        "MouseMoved" | "MouseEnter" | "MouseLeave" => false,
+                        "InputBegan" | "InputChanged" | "InputEnded" => !matches!(
+                            args.first(),
+                            Some(rustudio_engine::gui::GuiArg::Input { button: 0, .. })
+                        ),
+                        _ => true,
+                    },
+                    rustudio_engine::gui::GuiEvent::GuiStateChanged(_) => false,
+                    _ => true,
+                });
+                crate::play::game::fire_gui_events(rt, evs, gui_service);
+                has_boundary
+            }
             In::Uis {
                 state,
                 uit,
@@ -2144,9 +2216,24 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                 delta,
                 gp,
             } => {
-                let Ok(s_state) = lua.create_string(state) else { return; };
-                let Ok(s_uit) = lua.create_string(uit) else { return; };
-                let Ok(s_key) = lua.create_string(&key) else { return; };
+                let Ok(s_state) = lua.create_string(state) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
+                let Ok(s_uit) = lua.create_string(uit) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
+                let Ok(s_key) = lua.create_string(&key) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
                 rt.spawn_global(
                     "__rs_input_event",
                     vec![
@@ -2161,25 +2248,50 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         Value::Boolean(gp),
                     ],
                 );
+                uit != "MouseMovement"
             }
             In::Mouse(name, key) => {
                 if let Some(m) = active_mouse {
                     let args = match key {
                         Some(k) => {
-                            let Ok(s) = lua.create_string(&k) else { return; };
+                            let Ok(s) = lua.create_string(&k) else {
+                                if pending {
+                                    rt.dispatch();
+                                }
+                                return;
+                            };
                             vec![Value::String(s)]
                         }
                         None => vec![],
                     };
                     rt.fire(m, name, args);
                 }
+                !matches!(name, "Move" | "Idle")
             }
-            In::Close(r) => W::close(rt, r),
-            In::Show(r) => rt.set(r, "Enabled", Value::Boolean(true)),
-            In::Focus(r, on) => rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]),
-            In::Drag(r, name) => W::drag_fire(rt, r, name),
-            In::XDrag(r, name) => W::explorer_drag_fire(rt, r, name),
-            In::DragEnd => W::drag_end(lua),
+            In::Close(r) => {
+                W::close(rt, r);
+                true
+            }
+            In::Show(r) => {
+                rt.set(r, "Enabled", Value::Boolean(true));
+                true
+            }
+            In::Focus(r, on) => {
+                rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]);
+                true
+            }
+            In::Drag(r, name) => {
+                W::drag_fire(rt, r, name);
+                true
+            }
+            In::XDrag(r, name) => {
+                W::explorer_drag_fire(rt, r, name);
+                true
+            }
+            In::DragEnd => {
+                W::drag_end(lua);
+                true
+            }
             In::MouseDragEnter(refs) => {
                 if let Some(m) = active_mouse {
                     let alive: Vec<Ref> = match rt.world_mut() {
@@ -2196,6 +2308,7 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         rt.fire(m, "DragEnter", vec![Value::Table(t)]);
                     }
                 }
+                true
             }
             In::ViewportHover(entered) => {
                 let svc = rt.world_mut().and_then(|w| {
@@ -2209,8 +2322,16 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         vec![],
                     );
                 }
+                false
             }
+        };
+        pending = true;
+        if boundary {
+            rt.dispatch();
+            pending = false;
         }
+    }
+    if pending {
         rt.dispatch();
     }
 }
@@ -2412,6 +2533,10 @@ impl Editor {
     /// under `Workspace` or `CoreGui`, including adornments whose `Adornee` is
     /// a `Model` (resolved via its world bounding box).
     pub(crate) fn plugin_touch_hits_adornment(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        self.plugin_touch_hits_adornment_detail(rect, pos).0
+    }
+
+    pub(crate) fn plugin_touch_hits_adornment_detail(&self, rect: egui::Rect, pos: egui::Pos2) -> (bool, bool) {
         const ADORN_TOUCH_PX: f32 = 32.0;
         const HANDLE_R: f32 = 0.55;
         let doc = &self.game.doc;
@@ -2425,7 +2550,32 @@ impl Editor {
                 }
             }?;
             let target_cls = doc.class_of(target_ref)?;
+            if target_cls == "Terrain" {
+                return Some((
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::ZERO,
+                        rot: glam::Mat3::IDENTITY,
+                    },
+                    glam::Vec3::ZERO,
+                ));
+            }
+            if target_cls == "Bone" {
+                return Some((rustudio_core::attachment::world(doc, target_ref, true)?, glam::Vec3::ZERO));
+            }
+            if rustudio_core::doc::is_a(&target_cls, "Attachment") {
+                return Some((rustudio_core::attachment::world(doc, target_ref, false)?, glam::Vec3::ZERO));
+            }
             if target_cls == "Model" {
+                let basis_rot = match doc.prop(target_ref, "PrimaryPart") {
+                    Some(Variant::Ref(pp)) if pp.is_some() && doc.exists(pp) => {
+                        match doc.prop(pp, "CFrame") {
+                            Some(Variant::CFrame(pcf)) => rustudio_core::math::Xform::from_cframe(&pcf).rot,
+                            _ => glam::Mat3::IDENTITY,
+                        }
+                    }
+                    _ => glam::Mat3::IDENTITY,
+                };
+                let inv_rot = basis_rot.transpose();
                 let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
                 for sub in doc.subtree(target_ref) {
                     if doc.class_of(sub).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
@@ -2434,19 +2584,21 @@ impl Editor {
                         {
                             let x = rustudio_core::math::Xform::from_cframe(&c);
                             let sv = rustudio_core::math::v3(s);
-                            let e = x.rot.x_axis.abs() * sv.x * 0.5
-                                + x.rot.y_axis.abs() * sv.y * 0.5
-                                + x.rot.z_axis.abs() * sv.z * 0.5;
-                            lo = lo.min(x.pos - e);
-                            hi = hi.max(x.pos + e);
+                            let local_pos = inv_rot * x.pos;
+                            let local_rot = inv_rot * x.rot;
+                            let e = local_rot.x_axis.abs() * sv.x * 0.5
+                                + local_rot.y_axis.abs() * sv.y * 0.5
+                                + local_rot.z_axis.abs() * sv.z * 0.5;
+                            lo = lo.min(local_pos - e);
+                            hi = hi.max(local_pos + e);
                         }
                     }
                 }
                 if lo.x <= hi.x {
                     return Some((
                         rustudio_core::math::Xform {
-                            pos: (lo + hi) * 0.5,
-                            rot: glam::Mat3::IDENTITY,
+                            pos: basis_rot * ((lo + hi) * 0.5),
+                            rot: basis_rot,
                         },
                         hi - lo,
                     ));
@@ -2487,38 +2639,43 @@ impl Editor {
             })
         };
         let cached_refs = self.plugin_ui.core.adorn_refs();
-        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() {
-            doc.dom
-                .descendants()
-                .filter(|i| {
-                    matches!(
-                        i.class.as_str(),
-                        "BoxHandleAdornment"
-                            | "SphereHandleAdornment"
-                            | "CylinderHandleAdornment"
-                            | "ConeHandleAdornment"
-                            | "LineHandleAdornment"
-                            | "ImageHandleAdornment"
-                            | "PyramidHandleAdornment"
-                            | "Handles"
-                            | "ArcHandles"
-                            | "WireframeHandleAdornment"
-                    )
-                })
-                .map(|i| i.referent())
-                .collect()
+        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() && !self.plugin_ui.core.has_synced() {
+            let mut out = Vec::new();
+            for top in [doc.find_child(root, "CoreGui"), doc.workspace()].into_iter().flatten() {
+                out.extend(
+                    doc.dom
+                        .descendants_of(top)
+                        .filter(|i| {
+                            matches!(
+                                i.class.as_str(),
+                                "BoxHandleAdornment"
+                                    | "SphereHandleAdornment"
+                                    | "CylinderHandleAdornment"
+                                    | "ConeHandleAdornment"
+                                    | "LineHandleAdornment"
+                                    | "ImageHandleAdornment"
+                                    | "PyramidHandleAdornment"
+                                    | "Handles"
+                                    | "ArcHandles"
+                                    | "WireframeHandleAdornment"
+                            )
+                        })
+                        .map(|i| i.referent()),
+                );
+            }
+            out
         } else {
             Vec::new()
         };
         let adorn_iter: Box<dyn Iterator<Item = Ref> + '_> = if !cached_refs.is_empty() {
             Box::new(cached_refs.iter().copied())
-        } else {
-            if fallback_refs.is_empty() {
-                return false;
-            }
+        } else if !fallback_refs.is_empty() {
             Box::new(fallback_refs.iter().copied())
+        } else {
+            return (false, false);
         };
-        let _ = root;
+        let mut hit_any = false;
+        let mut hit_handles = false;
         for r in adorn_iter {
             let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();
@@ -2675,13 +2832,17 @@ impl Editor {
                                 }
                             };
                             if hit {
-                                return true;
+                                hit_any = true;
+                                if matches!(cls, "Handles" | "ArcHandles") {
+                                    hit_handles = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
         }
-        false
+        (hit_any, hit_handles)
     }
 
     /// True when a touch landing at `pos` inside `rect` hits an interactive
@@ -2708,6 +2869,14 @@ impl Editor {
         }
         if self.plugin_touch_hits_adornment(rect, pos) {
             return true;
+        }
+        // When an animation editor plugin (e.g. Roblox's AnimationClipEditor) is open,
+        // joint selection uses taps (always Primary click) and posing uses 3D handle
+        // adornments (caught above). Never hijack 1-finger drags on arbitrary unlocked
+        // 3D parts (floors, walls, or rig body away from handles) so users can always
+        // orbit/look the camera smoothly around their rig.
+        if self.plugin_ui.has_open_animation_widget() {
+            return false;
         }
         // Unlocked 3D parts (e.g. character rig limbs/body parts, models) route 1-finger
         // drags to the active plugin; locked background parts (e.g. Baseplate) fall
@@ -3295,6 +3464,266 @@ mod tests {
         assert!(!ui.deferred_b1_up_pending);
         assert_eq!(ui.view_buttons, [false, false]);
         assert!(ui.next_frame_queue.is_empty());
+    }
+
+    #[test]
+    fn plugin_widget_in_rect_layer_check_does_not_deadlock_with_concurrent_repaint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(640.0, 480.0));
+        let panel_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::Vec2::new(300.0, 200.0));
+        let cover_rect = Rect::from_min_size(Pos2::new(100.0, 50.0), egui::Vec2::new(160.0, 120.0));
+        let covered_pos = Pos2::new(150.0, 100.0);
+        let uncovered_pos = Pos2::new(40.0, 40.0);
+
+        // Warm-up frame so egui populates layer areas for `ctx.layer_id_at`.
+        let warmup_input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(covered_pos)],
+            ..Default::default()
+        };
+        let mut warmup_out = ctx.run_ui(warmup_input, |ui| {
+            let ui_ctx = ui.ctx();
+            egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                .order(egui::Order::Middle)
+                .fixed_pos(panel_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(panel_rect, Sense::click_and_drag());
+                });
+            egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(cover_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                });
+        });
+        warmup_out.textures_delta.clear();
+
+        // Hammer `ctx.request_repaint()` (write-lock on `egui::Context`) from a background
+        // thread while the main thread repeatedly runs the `interact_pos` + `layer_id_at`
+        // sequence. A nested `ctx.layer_id_at` inside `ctx.input` deadlocks immediately
+        // under `parking_lot::RwLock`'s write-preferring fairness.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        let bg_ctx = ctx.clone();
+        let repainter = std::thread::spawn(move || {
+            while !bg_stop.load(Ordering::Relaxed) {
+                bg_ctx.request_repaint();
+            }
+        });
+
+        let start = Instant::now();
+        for frame in 0..40 {
+            let covered = frame % 2 == 0;
+            let pos = if covered { covered_pos } else { uncovered_pos };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let mut frame_out = ctx.run_ui(input, |ui| {
+                let ui_ctx = ui.ctx();
+                let resp = egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(panel_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(panel_rect, Sense::click_and_drag())
+                    })
+                    .inner;
+                egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(cover_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                    });
+
+                for _ in 0..200 {
+                    let interact_pos = ui_ctx.input(|i| i.pointer.interact_pos());
+                    let layer_hit = interact_pos.is_some_and(|p| {
+                        panel_rect.contains(p)
+                            && ui_ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
+                    });
+                    let in_rect =
+                        resp.hovered() || resp.is_pointer_button_down_on() || layer_hit;
+                    if covered {
+                        assert!(!layer_hit, "foreground layer must occlude covered pointer");
+                        assert!(!in_rect, "occluded pointer must not report in_rect");
+                    } else {
+                        assert!(layer_hit, "uncovered pointer in panel_rect must hit base layer");
+                        assert!(in_rect, "uncovered pointer must report in_rect");
+                    }
+                }
+            });
+            frame_out.textures_delta.clear();
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        repainter.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected non-deadlocking interact_pos + layer_id_at loop to finish quickly, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn animation_clip_editor_allows_camera_look_on_unlocked_parts_but_still_hits_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("UnlockedFloorOrLimb")
+                .with_property("Locked", false)
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(10.0, 10.0, 10.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        // Open a mock AnimationClipEditor widget slot.
+        ed.plugin_ui.slots.push(Slot {
+            key: "edit_AnimationClipEditor_main".into(),
+            at: Where::Edit,
+            r: Ref::none(),
+            plugin: None,
+            state: String::new(),
+            gui: Gui::default(),
+            open: true,
+            want: true,
+            enabled: true,
+            asked: None,
+            drawn: 0,
+            rect: None,
+            focused: false,
+            fix_left: 0,
+            win: None,
+            last_fix_rect: None,
+            hover_stale: false,
+            synced_visible: true,
+        });
+        assert!(ed.plugin_ui.has_open_animation_widget());
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+        // Dragging on an unlocked 3D part without a handle adornment must allow camera look/orbit.
+        assert!(
+            !ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor must not hijack 1-finger camera look on unlocked 3D parts"
+        );
+
+        // Adding a visible SphereHandleAdornment at the same spot MUST still hit for joint dragging.
+        let _adorn = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("SphereHandleAdornment")
+                .with_name("JointHandle")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Radius", 1.5f32)
+                .with_property("Visible", true),
+        );
+        assert!(
+            ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor 3D handle adornments must remain draggable"
+        );
+    }
+
+    #[test]
+    fn plugin_touch_hits_adornment_detail_distinguishes_handles_from_handle_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("RigPart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+
+        let cone = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ConeHandleAdornment")
+                .with_name("GizmoCone")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Height", 2.0f32)
+                .with_property("Radius", 0.5f32)
+                .with_property("Visible", true),
+        );
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, center), (true, false));
+        assert!(ed.plugin_touch_hits_adornment(rect, center));
+
+        ed.game.doc.dom.destroy(cone);
+        let handles = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("Handles")
+                .with_name("MoveHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let handle_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(3.0, 2.0, 0.0))
+            .expect("projected Handles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, handle_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, handle_pos));
+
+        ed.game.doc.dom.destroy(handles);
+        let _arc = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ArcHandles")
+                .with_name("RotateHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let radius = (glam::Vec3::new(2.0, 2.0, 2.0) * 0.5).length() + 2.0;
+        let arc_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(0.0, 2.0 + radius, 0.0))
+            .expect("projected ArcHandles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, arc_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, arc_pos));
     }
 }
 

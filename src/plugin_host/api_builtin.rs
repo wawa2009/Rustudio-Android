@@ -826,8 +826,18 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
     }
     if class == "BrowserService" {
         let r = match name {
-            "OpenBrowserWindow"
-            | "CloseBrowserWindow"
+            "OpenBrowserWindow" => (|| {
+                if let Ok(url) = arg_string(args, 1) {
+                    let trimmed = url.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        if let Some(mut v) = vm::vm(lua) {
+                            v.requests.push(vm::EditorRequest::OpenWikiPage(trimmed.to_string()));
+                        }
+                    }
+                }
+                ret0()
+            })(),
+            "CloseBrowserWindow"
             | "OpenNativeOverlay"
             | "SendCommand"
             | "EmitHybridEvent"

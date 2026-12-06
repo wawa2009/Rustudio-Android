@@ -63,6 +63,61 @@ fn material_enum(name: &str) -> Option<u32> {
     })
 }
 
+fn parse_easing_style(v: Option<&J>) -> Option<u32> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n as u32);
+    }
+    if let Some(f) = v.as_f64() {
+        return Some(f.max(0.0) as u32);
+    }
+    match v.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "linear" => Some(0),
+        "constant" => Some(1),
+        "elastic" => Some(2),
+        "cubic" => Some(3),
+        "bounce" => Some(4),
+        "cubicv2" => Some(5),
+        _ => None,
+    }
+}
+
+fn parse_easing_direction(v: Option<&J>) -> Option<u32> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n as u32);
+    }
+    if let Some(f) = v.as_f64() {
+        return Some(f.max(0.0) as u32);
+    }
+    match v.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "in" => Some(0),
+        "out" => Some(1),
+        "inout" => Some(2),
+        _ => None,
+    }
+}
+
+fn parse_anim_priority(v: Option<&J>) -> u32 {
+    let Some(v) = v else { return 2 }; // Default Action
+    if let Some(n) = v.as_u64() {
+        return n as u32;
+    }
+    if let Some(f) = v.as_f64() {
+        return f.max(0.0) as u32;
+    }
+    match v.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "idle" => 0,
+        "movement" => 1,
+        "action" => 2,
+        "action2" => 3,
+        "action3" => 4,
+        "action4" => 5,
+        "core" => 1000,
+        _ => 2,
+    }
+}
+
 fn xform_pos_rot(pos: [f32; 3], rot_deg: [f32; 3]) -> Variant {
     let rot = Mat3::from_euler(
         glam::EulerRot::YXZ,
@@ -122,10 +177,16 @@ impl Editor {
     fn mcp_resolve_anim_rig(&self, a: &J) -> R<Ref> {
         if let Some(p) = s(a, "rig") {
             tree::resolve(&self.game.doc, p)
+        } else if let Some(r) = self.mcp_anim_rig_ref().filter(|r| self.game.doc.exists(*r)) {
+            Ok(r)
         } else {
-            self.mcp_anim_rig_ref()
-                .filter(|r| self.game.doc.exists(*r))
-                .ok_or_else(|| "No active rig selected (pass \"rig\" or call anim_select_rig first)".into())
+            // Fall back to the first rig Model in Workspace so one-shot AI calls work seamlessly.
+            let rigs = self.mcp_anim_list_rigs();
+            if let Some(path) = rigs["rigs"].as_array().and_then(|arr| arr.first()).and_then(|v| v["path"].as_str()) {
+                tree::resolve(&self.game.doc, path)
+            } else {
+                Err("No active rig selected and no rig Model found in place (pass \"rig\" or create a rig with create_rig_r6 / create_rig_r15 first)".into())
+            }
         }
     }
 
@@ -180,6 +241,103 @@ impl Editor {
         match tool {
             // ---- RuANIMATOR Suite ----
             "anim_list_rigs" => Ok(ToolResult::json(&self.mcp_anim_list_rigs()).into()),
+            "anim_inspect_rig" => {
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                Ok(ToolResult::json(&self.mcp_anim_inspect_rig(rig_r)).into())
+            }
+            "anim_create" => {
+                self.mcp_writable_extra()?;
+                let rig_r = self.mcp_resolve_anim_rig(a)?;
+                let name = req(a, "name")?;
+                let kfs_arr = a
+                    .get("keyframes")
+                    .and_then(|v| v.as_array())
+                    .ok_or("missing \"keyframes\" array")?;
+                let fps_opt = num(a, "fps").map(|v| (v.max(1.0) as u32).clamp(1, 240));
+                let eff_fps = fps_opt.unwrap_or_else(|| self.mcp_anim_fps().max(1)) as f32;
+                let mut keyframes = Vec::with_capacity(kfs_arr.len());
+                for kf in kfs_arr {
+                    let t = if let Some(tv) = num(kf, "time") {
+                        tv as f32
+                    } else if let Some(fr) = num(kf, "frame") {
+                        (fr as f32) / eff_fps
+                    } else {
+                        0.0
+                    };
+                    let mut poses = Vec::new();
+                    if let Some(parr) = kf.get("poses").and_then(|v| v.as_array()) {
+                        for item in parr {
+                            let j = item
+                                .get("joint")
+                                .and_then(|v| v.as_str())
+                                .ok_or("each pose in keyframes[].poses needs a \"joint\" string")?
+                                .to_string();
+                            let pos = vec3_arg(item, "pos").unwrap_or([0.0, 0.0, 0.0]);
+                            let rot_deg = vec3_arg(item, "rot_deg").unwrap_or([0.0, 0.0, 0.0]);
+                            let easing_style = parse_easing_style(item.get("easing_style"));
+                            let easing_direction = parse_easing_direction(item.get("easing_direction"));
+                            let weight = num(item, "weight").map(|v| v as f32);
+                            poses.push(crate::studio_panels::anim_editor::McpPoseSpec {
+                                joint: j,
+                                pos,
+                                rot_deg,
+                                easing_style,
+                                easing_direction,
+                                weight,
+                            });
+                        }
+                    }
+                    let mut markers = Vec::new();
+                    if let Some(marr) = kf.get("markers").and_then(|v| v.as_array()) {
+                        for m in marr {
+                            if let Some(mname) = m.get("name").and_then(|v| v.as_str()) {
+                                let mval = m.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                markers.push((mname.to_string(), mval));
+                            }
+                        }
+                    }
+                    keyframes.push(crate::studio_panels::anim_editor::McpKeyframeSpec { time: t, poses, markers });
+                }
+                let looped = flag(a, "loop", true);
+                let prio = parse_anim_priority(a.get("priority"));
+                let auto_play = flag(a, "auto_play", false);
+                let overwrite = flag(a, "overwrite", true);
+                let res = self.mcp_anim_create(rig_r, name, &keyframes, looped, prio, fps_opt, auto_play, overwrite)?;
+                Ok(ToolResult::json(&res).into())
+            }
+            "anim_playback" => {
+                let action = req(a, "action")?.trim().to_ascii_lowercase();
+                let rig_r = match s(a, "rig") {
+                    Some(p) => Some(tree::resolve(&self.game.doc, p)?),
+                    None => None,
+                };
+                let clip_r = match s(a, "clip") {
+                    Some(p) => Some(tree::resolve(&self.game.doc, p)?),
+                    None => None,
+                };
+                let looped = a.get("loop").and_then(|v| v.as_bool());
+                let speed = num(a, "speed").map(|v| v as f32);
+                let fps = num(a, "fps").map(|v| v as u32);
+                let explicit_time = if let Some(t) = num(a, "time") {
+                    Some(t as f32)
+                } else if let Some(fr) = num(a, "frame") {
+                    let eff_fps = fps.unwrap_or_else(|| self.mcp_anim_fps()).max(1) as f32;
+                    Some((fr as f32) / eff_fps)
+                } else {
+                    None
+                };
+                let res = match action.as_str() {
+                    "play" => self.mcp_anim_playback_full(rig_r, clip_r, Some(true), false, explicit_time, looped, speed, fps)?,
+                    "pause" => self.mcp_anim_playback_full(rig_r, clip_r, Some(false), false, explicit_time, looped, speed, fps)?,
+                    "stop" => self.mcp_anim_playback_full(rig_r, clip_r, None, true, None, looped, speed, fps)?,
+                    "scrub" => {
+                        let t = explicit_time.ok_or("anim_playback action=\"scrub\" requires \"time\" or \"frame\"")?;
+                        self.mcp_anim_playback_full(rig_r, clip_r, Some(false), false, Some(t), looped, speed, fps)?
+                    }
+                    _ => return Err(format!("Unknown anim_playback action \"{action}\" (expected play, pause, stop, or scrub)")),
+                };
+                Ok(ToolResult::json(&res).into())
+            }
             "anim_list_joints" => {
                 let rig_r = self.mcp_resolve_anim_rig(a)?;
                 Ok(ToolResult::json(&self.mcp_anim_list_joints(rig_r)).into())
@@ -249,8 +407,8 @@ impl Editor {
                 let joint = req(a, "joint")?.to_string();
                 let pos = vec3_arg(a, "pos").unwrap_or([0.0, 0.0, 0.0]);
                 let rot = vec3_arg(a, "rot_deg").unwrap_or([0.0, 0.0, 0.0]);
-                let style = num(a, "easing_style").map(|v| v as u32);
-                let dir = num(a, "easing_direction").map(|v| v as u32);
+                let style = parse_easing_style(a.get("easing_style"));
+                let dir = parse_easing_direction(a.get("easing_direction"));
                 let weight = num(a, "weight").map(|v| v as f32);
                 let res = self.mcp_anim_set_frame_poses(rig_r, clip_r, t, &[(joint, pos, rot, style, dir, weight)])?;
                 Ok(ToolResult::json(&res).into())
@@ -266,8 +424,8 @@ impl Editor {
                     let j = item.get("joint").and_then(|v| v.as_str()).ok_or("each pose needs \"joint\"")?.to_string();
                     let pos = vec3_arg(item, "pos").unwrap_or([0.0, 0.0, 0.0]);
                     let rot = vec3_arg(item, "rot_deg").unwrap_or([0.0, 0.0, 0.0]);
-                    let style = num(item, "easing_style").map(|v| v as u32);
-                    let dir = num(item, "easing_direction").map(|v| v as u32);
+                    let style = parse_easing_style(item.get("easing_style"));
+                    let dir = parse_easing_direction(item.get("easing_direction"));
                     let weight = num(item, "weight").map(|v| v as f32);
                     poses.push((j, pos, rot, style, dir, weight));
                 }

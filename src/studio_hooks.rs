@@ -106,6 +106,10 @@ impl Editor {
     }
 
     pub fn start_play(&mut self, mode: RunMode) {
+        self.start_play_with_clients(mode, 1);
+    }
+
+    pub fn start_play_with_clients(&mut self, mode: RunMode, client_count: u8) {
         if self.game.is_playing() {
             return;
         }
@@ -143,12 +147,13 @@ impl Editor {
         }
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
+        let client_count = client_count.clamp(1, 4);
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
             if threaded {
-                game.start_play_threaded(mode, host, clear_output, live_ids);
+                game.start_play_threaded_with_clients(mode, host, clear_output, live_ids, client_count);
             } else {
-                game.start_play(mode, host, clear_output, live_ids);
+                game.start_play_with_clients(mode, host, clear_output, live_ids, client_count);
             }
         });
     }
@@ -206,6 +211,10 @@ impl Editor {
 
     pub fn show_play_side(&mut self, side: Side) {
         self.with_game_host(|game, host| game.show_play_side(side, host));
+    }
+
+    pub fn show_play_target(&mut self, target: rustudio_player::PlayViewTarget) {
+        self.with_game_host(|game, host| game.show_play_target(target, host));
     }
 
     pub fn poll_pending_play_start(&mut self, ctx: &egui::Context) {

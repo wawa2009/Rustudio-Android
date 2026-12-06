@@ -1207,10 +1207,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {
-            if let Ok(mut k) = KICKS.lock() {
-                k.push(msg.clone());
+            let mut w = world(lua)?;
+            let is_active_player = opt_inst(&p).is_some_and(|pr| {
+                let d = w.d();
+                d.find_child(d.dom.root_ref(), "Players")
+                    .and_then(|players| d.dom.get_by_ref(players))
+                    .is_some_and(|players_inst| players_inst.children().contains(&pr))
+            });
+            if is_active_player {
+                if let Ok(mut k) = KICKS.lock() {
+                    k.push(msg.clone());
+                }
             }
-            world(lua)?.output.push((
+            w.output.push((
                 rustudio_core::log::Level::Info,
                 if msg.is_empty() {
                     "You have been kicked by this experience or its moderators.".to_string()

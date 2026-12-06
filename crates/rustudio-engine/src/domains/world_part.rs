@@ -1155,11 +1155,17 @@ thread_local! {
 /// The assembly roots a script gave to a player with SetNetworkOwner (the
 /// client simulates them: physics_humanoid.rs `set_owned_movers`).
 pub fn player_owned_roots(doc_id: u64) -> Vec<Ref> {
+    if rustudio_core::doc::doc_id_server_authority(doc_id) {
+        return Vec::new();
+    }
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_some()).map(|((_, r), _)| *r).collect())
 }
 
 /// The assembly roots a script gave `player` (SetNetworkOwner(player)).
 pub fn player_owned_roots_of(doc_id: u64, player: Ref) -> Vec<Ref> {
+    if rustudio_core::doc::doc_id_server_authority(doc_id) {
+        return Vec::new();
+    }
     OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player == player).map(|((_, r), _)| *r).collect())
 }
 
@@ -1171,6 +1177,8 @@ pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
 const NO_ANCHORED: &str =
     "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts.";
+const NO_SERVER_AUTHORITY: &str =
+    "Network ownership cannot be modified when Workspace.AuthorityMode is Server";
 
 /// Studio's checks before any ownership call: Err(message).
 fn ownership_check(d: &Document, r: Ref) -> Result<Ref, &'static str> {
@@ -1382,6 +1390,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 };
                 let w = world(lua)?;
                 let d = w.d();
+                if rustudio_core::doc::workspace_server_authority(d) {
+                    return Err(rt_err(NO_SERVER_AUTHORITY));
+                }
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player, auto: false }));
@@ -1392,6 +1403,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             (|| {
                 let w = world(lua)?;
                 let d = w.d();
+                if rustudio_core::doc::workspace_server_authority(d) {
+                    return Err(rt_err(NO_SERVER_AUTHORITY));
+                }
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
                 none()
@@ -1399,22 +1413,29 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root) = {
+                let (owner, doc_id, root, server_auth) = {
                     let w = world(lua)?;
                     let d = w.d();
                     let root = ownership_check(d, this).map_err(rt_err)?;
-                    let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
-                    let owner = match set {
-                        Some(o) if !o.auto => o.player,
-                        _ if in_dead_character(d, this) => Ref::none(),
-                        _ => character_owner(d, this)
-                            .or_else(|| auto_owner(&w, d, root))
-                            .unwrap_or_else(Ref::none),
+                    let server_auth = rustudio_core::doc::workspace_server_authority(d);
+                    let owner = if server_auth {
+                        Ref::none()
+                    } else {
+                        let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
+                        match set {
+                            Some(o) if !o.auto => o.player,
+                            _ if in_dead_character(d, this) => Ref::none(),
+                            _ => character_owner(d, this)
+                                .or_else(|| auto_owner(&w, d, root))
+                                .unwrap_or_else(Ref::none),
+                        }
                     };
-                    (owner, d.id, root)
+                    (owner, d.id, root, server_auth)
                 };
                 if name == "GetNetworkOwner" {
                     inst_value(lua, owner).and_then(one)
+                } else if server_auth {
+                    one(Value::Boolean(false))
                 } else {
                     let auto = OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
                     one(Value::Boolean(auto))
@@ -1423,13 +1444,18 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "CanSetNetworkOwnership" if part => {
             let w = world(lua).ok()?;
-            let r = match ownership_check(w.d(), this) {
-                Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-                Err(m) => lua
-                    .create_string(m)
-                    .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
-            };
-            r
+            let d = w.d();
+            if rustudio_core::doc::workspace_server_authority(d) {
+                lua.create_string(NO_SERVER_AUTHORITY)
+                    .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)]))
+            } else {
+                match ownership_check(d, this) {
+                    Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
+                    Err(m) => lua
+                        .create_string(m)
+                        .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
+                }
+            }
         }
         // A connection that Studio never calls back in a Run session
         // (collision summaries come from replicated client contacts).
@@ -2104,6 +2130,85 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    #[test]
+    fn server_authority_enforces_server_network_ownership() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let players = doc.find_child(root, "Players").unwrap();
+        let player = doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Alice"));
+        let character = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Alice"));
+        let hrp = doc.dom.insert(
+            character,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        doc.dom.get_by_ref_mut(player).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Character"),
+            Variant::Ref(character),
+        );
+        let loose = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("LoosePart")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+
+        let rt = Runtime::new().unwrap();
+        let doc_id = doc.id;
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().unwrap();
+
+        // Default mode: character part belongs to Alice, loose part can be assigned to Alice.
+        rt.lua.load(r#"
+            local alice = game.Players.Alice
+            local hrp = workspace.Alice.HumanoidRootPart
+            local loose = workspace.LoosePart
+            assert(hrp:GetNetworkOwner() == alice)
+            local can, msg = loose:CanSetNetworkOwnership()
+            assert(can == true and msg == nil)
+            loose:SetNetworkOwner(alice)
+            assert(loose:GetNetworkOwner() == alice)
+        "#).exec().unwrap();
+        assert_eq!(player_owned_roots(doc_id), vec![loose]);
+        assert_eq!(player_owned_roots_of(doc_id, player), vec![loose]);
+
+        // Enable Server Authority via Document (as Studio Properties does):
+        {
+            let mut w = rt.world_mut().unwrap();
+            let ws = w.d().workspace().unwrap();
+            w.dm().set_props(
+                "Enable Server Authority",
+                vec![(ws, ustr("AuthorityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))],
+                None,
+            );
+            assert!(rustudio_core::doc::workspace_server_authority(w.d()));
+        }
+
+        // Under Server Authority: GetNetworkOwner() == nil, CanSetNetworkOwnership() == (false, ...),
+        // SetNetworkOwner / SetNetworkOwnershipAuto error, and player_owned_roots* return empty.
+        rt.lua.load(r#"
+            local alice = game.Players.Alice
+            local hrp = workspace.Alice.HumanoidRootPart
+            local loose = workspace.LoosePart
+            assert(hrp:GetNetworkOwner() == nil, "character part must be server-owned under Server Authority")
+            assert(loose:GetNetworkOwner() == nil, "loose part must be server-owned under Server Authority")
+            assert(loose:GetNetworkOwnershipAuto() == false)
+            local can, msg = loose:CanSetNetworkOwnership()
+            assert(can == false and msg == "Network ownership cannot be modified when Workspace.AuthorityMode is Server",
+                "unexpected CanSetNetworkOwnership: " .. tostring(can) .. " / " .. tostring(msg))
+            local ok1, err1 = pcall(function() loose:SetNetworkOwner(alice) end)
+            assert(not ok1 and string.find(tostring(err1), "Workspace.AuthorityMode is Server", 1, true))
+            local ok2, err2 = pcall(function() loose:SetNetworkOwnershipAuto() end)
+            assert(not ok2 and string.find(tostring(err2), "Workspace.AuthorityMode is Server", 1, true))
+        "#).exec().unwrap();
+        assert!(player_owned_roots(doc_id).is_empty());
+        assert!(player_owned_roots_of(doc_id, player).is_empty());
+        let _ = hrp;
+        rt.leave();
     }
 }
 

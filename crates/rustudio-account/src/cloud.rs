@@ -1747,6 +1747,12 @@ impl CloudApi {
     /// Creates a new asset (Decal, Audio, Model, etc.) via Roblox's user-auth
     /// assets endpoint and polls the operation until it finishes, returning
     /// the new asset ID.
+    ///
+    /// For `"Image"` and `"Decal"` uploads, Roblox's Assets API requires
+    /// `assetType: "Decal"` and returns the wrapper Decal asset ID; this method
+    /// resolves the Decal via AssetDelivery and returns the underlying Image
+    /// asset ID required by `Decal.Texture`, `Texture.Texture`,
+    /// `ImageLabel.Image`, `MeshPart.TextureID`, and `SurfaceAppearance.*Map`.
     pub fn upload_asset(
         &self,
         asset_type: &str,
@@ -1761,6 +1767,7 @@ impl CloudApi {
             &self.session,
             &self.ep.apis,
             &self.ep.data,
+            &self.ep.assetdelivery,
             asset_type,
             display_name,
             description,
@@ -1769,6 +1776,47 @@ impl CloudApi {
             mime,
             bytes,
         )
+    }
+
+    /// Uploads an image texture to Roblox as a Decal and resolves the
+    /// underlying Image asset ID required by Roblox texture/image properties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_image(
+        &self,
+        display_name: &str,
+        description: &str,
+        group_id: Option<u64>,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        self.upload_asset("Image", display_name, description, group_id, filename, mime, bytes)
+    }
+
+    pub fn upload_mesh(
+        &self,
+        display_name: &str,
+        description: &str,
+        group_id: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        self.upload_asset(
+            "Mesh",
+            display_name,
+            description,
+            group_id,
+            "mesh.mesh",
+            "application/octet-stream",
+            bytes,
+        )
+    }
+
+    /// Resolves a Roblox Decal asset ID to its underlying Image asset ID by
+    /// fetching the Decal payload from AssetDelivery and extracting its inner
+    /// `Texture`/`TextureContent` URI. Returns `decal_asset_id` if the asset
+    /// is already raw image data.
+    pub fn resolve_decal_image_id(&self, decal_asset_id: u64) -> Result<u64> {
+        resolve_decal_image_id_at(&self.session, &self.ep.assetdelivery, decal_asset_id)
     }
 }
 
@@ -1788,6 +1836,7 @@ pub fn upload_asset(
         session,
         apis,
         "https://data.roblox.com",
+        "https://assetdelivery.roblox.com",
         asset_type,
         display_name,
         description,
@@ -1803,6 +1852,7 @@ fn upload_asset_with_data(
     session: &Session,
     apis: &str,
     data_base: &str,
+    assetdelivery_base: &str,
     asset_type: &str,
     display_name: &str,
     description: &str,
@@ -1811,12 +1861,22 @@ fn upload_asset_with_data(
     mime: &str,
     bytes: &[u8],
 ) -> Result<u64> {
+    // Roblox's /assets/user-auth/v1/assets endpoint does not accept "Image" as
+    // an assetType (it returns HTTP 400); image textures must be uploaded as
+    // "Decal" and then unwrapped to their underlying Image asset ID.
+    let is_image_upload =
+        asset_type.eq_ignore_ascii_case("Image") || asset_type.eq_ignore_ascii_case("Decal");
+    let wire_asset_type = if asset_type.eq_ignore_ascii_case("Image") {
+        "Decal"
+    } else {
+        asset_type
+    };
     let creator = match group_id {
         Some(gid) => serde_json::json!({ "groupId": gid.to_string() }),
         None => serde_json::json!({ "userId": session.profile.id.to_string() }),
     };
     let request = serde_json::json!({
-        "assetType": asset_type,
+        "assetType": wire_asset_type,
         "displayName": display_name,
         "description": description,
         "creationContext": {
@@ -1845,9 +1905,22 @@ fn upload_asset_with_data(
     // (which regular accounts cannot distribute on Creator Store). For `.rbxm`/`.rbxmx`
     // models/kits, try `Data/Upload.ashx?type=Model` first so it publishes as a standard
     // distributable Model, falling back to v1 if needed.
+    if asset_type.eq_ignore_ascii_case("Mesh") {
+        return upload_mesh_legacy_at(session, data_base, display_name, description, group_id, bytes);
+    }
     if asset_type == "Model" && matches!(mime, "model/x-rbxm" | "model/x-rbxmx" | "application/octet-stream") {
-        if let Ok(id) = upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
-            return Ok(id);
+        match upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
+            Ok(id) => return Ok(id),
+            Err(legacy_err) => {
+                let reason = if cookie.appears_in(&legacy_err.0) || session.cookie().appears_in(&legacy_err.0) {
+                    "redacted"
+                } else {
+                    legacy_err.0.as_str()
+                };
+                eprintln!(
+                    "[rustudio-account] Warn: legacy Upload.ashx model upload failed ({reason}); falling back to Open Cloud v1"
+                );
+            }
         }
     }
     let url = format!("{apis}{ASSETS_PATH}");
@@ -1883,7 +1956,173 @@ fn upload_asset_with_data(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Asset upload: completed operation has no valid assetId"))?;
+    if is_image_upload {
+        if let Ok(image_id) = resolve_decal_image_id_at(session, assetdelivery_base, asset_id) {
+            if image_id > 0 {
+                return Ok(image_id);
+            }
+        }
+    }
     Ok(asset_id)
+}
+
+/// Extracts the underlying Roblox Image asset ID from a Roblox Decal XML or
+/// binary asset payload (handling optional gzip compression and UTF-8 BOM).
+/// Returns `None` when `bytes` are already raw image bytes (PNG/JPEG/WebP/GIF/BMP)
+/// or contain no inner image asset URI.
+pub fn extract_image_id_from_decal_bytes(bytes: &[u8]) -> Option<u64> {
+    let owned;
+    let data: &[u8] = if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            owned = out;
+            &owned
+        } else {
+            bytes
+        }
+    } else {
+        bytes
+    };
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    // Raw image payloads are already Image assets, not Decal wrappers.
+    let is_raw_image = data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || data.starts_with(b"GIF8")
+        || data.starts_with(b"BM");
+    if is_raw_image {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(data);
+    // 1. Prefer explicit XML <url>...</url> and <uri>...</uri> elements.
+    for (open, close) in [("<url>", "</url>"), ("<uri>", "</uri>")] {
+        let mut rest = text.as_ref();
+        while let Some(idx) = rest.find(open) {
+            let after = &rest[idx + open.len()..];
+            if let Some(end) = after.find(close) {
+                let inner = after[..end].trim();
+                if let Some(id) = parse_asset_id_from_uri(inner) {
+                    return Some(id);
+                }
+                rest = &after[end + close.len()..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 2. Fallback scan (handles binary RBXM Decal assets or non-standard XML).
+    find_asset_id_in_text(&text)
+}
+
+fn parse_asset_id_from_uri(uri: &str) -> Option<u64> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id > 0 {
+            return Some(id);
+        }
+    }
+    find_asset_id_in_text(trimmed)
+}
+
+fn find_asset_id_in_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let parse_leading_u64 = |s: &str| -> Option<u64> {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok().filter(|&id| id > 0)
+    };
+
+    if let Some(pos) = lower.find("rbxassetid://") {
+        if let Some(id) = parse_leading_u64(&lower[pos + "rbxassetid://".len()..]) {
+            return Some(id);
+        }
+    }
+    for marker in ["asset/?", "asset?"] {
+        let mut search = lower.as_str();
+        while let Some(pos) = search.find(marker) {
+            let query = &search[pos + marker.len()..];
+            let query_end = query
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'' | '\0'))
+                .unwrap_or(query.len());
+            let q = &query[..query_end];
+            let normalized = q.replace("&amp;", "&");
+            for param in normalized.split('&') {
+                if let Some(val) = param.strip_prefix("id=") {
+                    if let Some(id) = parse_leading_u64(val) {
+                        return Some(id);
+                    }
+                }
+            }
+            search = &query[query_end..];
+        }
+    }
+    None
+}
+
+fn resolve_decal_image_id_at(
+    session: &Session,
+    assetdelivery_base: &str,
+    decal_asset_id: u64,
+) -> Result<u64> {
+    let url = format!("{assetdelivery_base}/v2/assetId/{decal_asset_id}");
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+        }
+        let (status, text) = match session.get_with_timeout(&url, Some(Duration::from_secs(15))) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if !(200..300).contains(&status) {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned HTTP {status}"
+            )));
+            if matches!(status, 404 | 409 | 429) || status >= 500 {
+                continue;
+            }
+            break;
+        }
+        let Some(v) = json(&text) else {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned non-JSON"
+            )));
+            continue;
+        };
+        let Some(location) = v.pointer("/locations/0/location").and_then(Value::as_str) else {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} resolution returned no download location"
+            )));
+            continue;
+        };
+        let (dl_status, bytes) = match session.fetch_bytes(location, false) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if !(200..300).contains(&dl_status) {
+            last_err = Some(Error::new(format!(
+                "Decal {decal_asset_id} CDN fetch returned HTTP {dl_status}"
+            )));
+            continue;
+        }
+        if let Some(image_id) = extract_image_id_from_decal_bytes(&bytes) {
+            return Ok(image_id);
+        }
+        return Ok(decal_asset_id);
+    }
+    Err(last_err.unwrap_or_else(|| Error::new(format!("Could not resolve Decal {decal_asset_id}"))))
 }
 
 fn url_encode_query(s: &str) -> String {
@@ -1916,16 +2155,20 @@ pub fn upload_animation_legacy(
     )
 }
 
-fn upload_model_legacy_at(
+#[allow(clippy::too_many_arguments)]
+fn upload_legacy_asset_at(
     session: &Session,
     data_base: &str,
+    legacy_type: &str,
+    allow_comments: bool,
     display_name: &str,
     description: &str,
     group_id: Option<u64>,
     bytes: &[u8],
 ) -> Result<u64> {
+    let comments = if allow_comments { "True" } else { "False" };
     let mut url = format!(
-        "{data_base}/Data/Upload.ashx?assetid=0&type=Model&name={}&description={}&ispublic=False&allowComments=True",
+        "{data_base}/Data/Upload.ashx?assetid=0&type={legacy_type}&name={}&description={}&ispublic=False&allowComments={comments}",
         url_encode_query(display_name),
         url_encode_query(description),
     );
@@ -1933,11 +2176,18 @@ fn upload_model_legacy_at(
         url.push_str(&format!("&groupId={gid}"));
     }
     let (status, text) = session
-        .send_csrf_with_timeout("POST", &url, "application/octet-stream", bytes, Some(Duration::from_secs(120)))
-        .map_err(|e| Error::new(format!("Model legacy upload failed: {}", e.0)))?;
+        .send_csrf_with_timeout_and_user_agent(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+            Some(crate::session::ROBLOX_WININET_USER_AGENT),
+        )
+        .map_err(|e| Error::new(format!("{legacy_type} legacy upload failed: {}", e.0)))?;
     if !(200..300).contains(&status) {
         let detail = error_message(&text).unwrap_or(text);
-        return Err(Error::new(format!("Model legacy upload HTTP {status}: {}", detail.trim())));
+        return Err(Error::new(format!("{legacy_type} legacy upload HTTP {status}: {}", detail.trim())));
     }
     let trimmed = text.trim();
     if let Ok(id) = trimmed.parse::<u64>() {
@@ -1957,7 +2207,47 @@ fn upload_model_legacy_at(
             }
         }
     }
-    Err(Error::new("Model legacy upload returned no valid assetId"))
+    Err(Error::new(format!("{legacy_type} legacy upload returned no valid assetId")))
+}
+
+fn upload_model_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Model",
+        true,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_mesh_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Mesh",
+        false,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
 }
 
 fn upload_animation_legacy_at(
@@ -3783,6 +4073,178 @@ mod tests {
         api(&server, None)
             .patch_universe_config(555123, json!({ "studioAccessToApisAllowed": true }))
             .expect("studioAccessToApisAllowed patch");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn extract_image_id_from_decal_xml_gzip_binary_and_raw_png() {
+        let xml_url = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=88112233</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_url), Some(88112233));
+
+        let xml_uri = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="TextureContent"><uri>rbxassetid://99445566</uri></Content></Properties></Item></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_uri), Some(99445566));
+
+        let xml_query = br#"<roblox><Content name="Texture"><url>https://www.roblox.com/asset/?version=1&amp;id=77331100</url></Content></roblox>"#;
+        assert_eq!(extract_image_id_from_decal_bytes(xml_query), Some(77331100));
+
+        // Gzipped Decal XML
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(xml_url).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(extract_image_id_from_decal_bytes(&gz_bytes), Some(88112233));
+
+        // Binary RBXM payload containing rbxassetid://
+        let binary_decal = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00rbxassetid://55667788\x00";
+        assert_eq!(extract_image_id_from_decal_bytes(binary_decal), Some(55667788));
+
+        // Raw PNG bytes are already an image, not a Decal wrapper
+        let raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        assert_eq!(extract_image_id_from_decal_bytes(raw_png), None);
+    }
+
+    #[test]
+    fn upload_image_sends_decal_polls_operation_and_resolves_image_id() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    let body_str = String::from_utf8_lossy(&req.body);
+                    let json_start = body_str
+                        .find("Content-Type: application/json\r\n\r\n")
+                        .expect("multipart request part")
+                        + "Content-Type: application/json\r\n\r\n".len();
+                    let json_end = body_str[json_start..]
+                        .find("\r\n--")
+                        .map(|i| json_start + i)
+                        .expect("multipart boundary");
+                    let payload: Value =
+                        serde_json::from_str(&body_str[json_start..json_end]).expect("request json");
+                    // Must normalize "Image" -> "Decal" on the wire
+                    assert_eq!(payload["assetType"], "Decal");
+                    assert_eq!(payload["displayName"], "HeroAlbedo");
+                    MockReply::json(200, r#"{"path":"operations/img-op-42","done":false}"#)
+                }
+                ("GET", "/apis/assets/user-auth/v1/operations/img-op-42") => {
+                    polls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    MockReply::json(
+                        200,
+                        r#"{"path":"operations/img-op-42","done":true,"response":{"assetId":"1000001"}}"#,
+                    )
+                }
+                ("GET", "/assetdelivery/v2/assetId/1000001") => {
+                    let host = req.header("host").unwrap_or("");
+                    MockReply::json(
+                        200,
+                        &format!(r#"{{"locations":[{{"location":"http://{host}/cdn/decal-1000001"}}]}}"#),
+                    )
+                }
+                ("GET", "/cdn/decal-1000001") => MockReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/xml".into())],
+                    body: br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=2000002</url></Content></Properties></Item></roblox>"#.to_vec(),
+                },
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let image_id = a
+            .upload_image(
+                "HeroAlbedo",
+                "Uploaded from Rustudio",
+                None,
+                "texture.png",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n",
+            )
+            .expect("upload_image should resolve decal to image id");
+        assert_eq!(image_id, 2000002);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn upload_decal_falls_back_to_decal_id_when_assetdelivery_unavailable() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    MockReply::json(200, r#"{"done":true,"response":{"assetId":"333444"}}"#)
+                }
+                ("GET", "/assetdelivery/v2/assetId/333444") => {
+                    MockReply::json(403, r#"{"errors":[{"message":"Forbidden"}]}"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset("Decal", "Icon", "", None, "icon.png", "image/png", b"\x89PNG\r\n\x1a\n")
+            .expect("should still succeed with fallback decal id");
+        assert_eq!(id, 333444);
+    }
+
+    #[test]
+    fn upload_model_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Model"));
+            assert!(req.path.contains("name=Starter%20Kit"));
+            assert!(req.path.contains("groupId=1234"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"<roblox!model>");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"44556677".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset(
+                "Model",
+                "Starter Kit",
+                "Published model",
+                Some(1234),
+                "Starter_Kit.rbxm",
+                "model/x-rbxm",
+                b"<roblox!model>",
+            )
+            .expect("legacy model upload should succeed");
+        assert_eq!(id, 44556677);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn upload_mesh_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Mesh"));
+            assert!(req.path.contains("name=CubeMesh"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"version 2.00\n");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"88990011".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_mesh("CubeMesh", "Uploaded from Rustudio", None, b"version 2.00\n")
+            .expect("legacy mesh upload should succeed");
+        assert_eq!(id, 88990011);
         assert_eq!(server.requests().len(), 1);
     }
 }

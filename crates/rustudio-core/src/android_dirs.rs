@@ -39,6 +39,8 @@ fn make(files: PathBuf, external: Option<PathBuf>) -> Dirs {
     let cache = files.parent().map(|p| p.join("cache")).unwrap_or_else(|| files.join("cache"));
     let _ = std::fs::create_dir_all(&files);
     let _ = std::fs::create_dir_all(&cache);
+    let data = external.as_ref().unwrap_or(&files);
+    let _ = std::fs::create_dir_all(data.join("content"));
     Dirs { files, external, cache }
 }
 

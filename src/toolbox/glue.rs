@@ -267,6 +267,27 @@ impl Editor {
                     let refs = self.game.doc.paste_dom_groups(dom, vec![(roots, parent)], &label);
                     self.select(refs.clone());
                     refs
+                } else if (kind == Kind::Accessory || insert::is_accessory_dom(&dom, &roots))
+                    && explicit.is_none()
+                    && tool_parent.is_none()
+                    && {
+                        let candidate = match target {
+                            Target::Drop { part: Some(p), .. } if self.game.doc.exists(p) => Some(p),
+                            _ => sel_first,
+                        };
+                        insert::selected_humanoid_model(&self.game.doc.dom, candidate).is_some()
+                    }
+                {
+                    let candidate = match target {
+                        Target::Drop { part: Some(p), .. } if self.game.doc.exists(p) => Some(p),
+                        _ => sel_first,
+                    };
+                    let rig = insert::selected_humanoid_model(&self.game.doc.dom, candidate).expect("checked");
+                    let refs = self.game.doc.paste_dom_groups(dom, vec![(roots, rig)], &label);
+                    if !refs.is_empty() {
+                        self.select(refs.clone());
+                    }
+                    refs
                 } else {
                     let is_anim_asset = kind == Kind::Animation
                         || (!roots.is_empty()

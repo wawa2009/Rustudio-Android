@@ -1199,7 +1199,7 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
     }
     for (r, class) in &nodes {
         if class == "Sound" && in_dm(world(lua)?.d(), *r) {
-            let id = pstr(world(lua)?.d(), *r, "SoundId");
+            let id = sound_id(world(lua)?.d(), *r);
             update_sound_asset(lua, *r, id, None)?;
         }
     }
@@ -1521,7 +1521,7 @@ fn sound_loudness(lua: &Lua, r: Ref) -> mlua::Result<f64> {
         (
             w.input.sound_playing.contains(&r),
             w.input.sound_pos.get(&r).copied().unwrap_or(0.0),
-            pstr(w.d(), r, "SoundId"),
+            sound_id(w.d(), r),
         )
     };
     if !playing {
@@ -1652,7 +1652,10 @@ fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     let is = |b: &str| rustudio_core::doc::is_a(&class, b);
     Ok(if is("BasePart") {
         Some(part_xform(lua, t)?)
-    } else if class == "Attachment" {
+    } else if class == "Bone" {
+        let w = world(lua)?;
+        Some(rustudio_core::attachment::world(w.d(), t, true).unwrap_or_else(|| rustudio_core::attachment::local(w.d(), t, true)))
+    } else if is("Attachment") {
         let (local, part) = attachment_frames(lua, t)?;
         Some(compose(&part, &local))
     } else if class == "Camera" {
@@ -1959,8 +1962,7 @@ pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if d.class_of(r).as_deref() != Some("Sound") {
             return Ok(());
         }
-        let sid = pstr(d, r, "SoundId");
-        let id = if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid };
+        let id = sound_id(d, r);
         (in_dm(d, r), id)
     };
     if !inside {
@@ -2014,13 +2016,18 @@ fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::
     Ok(())
 }
 
+fn sound_id(d: &Document, r: Ref) -> String {
+    let sid = pstr(d, r, "SoundId");
+    if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid }
+}
+
 fn sound_loads(lua: &Lua) -> mlua::Result<()> {
     let items: Vec<(Ref, String, Option<Load>)> = {
         let mut m = media(lua)?;
         m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
     };
     for (r, id, l) in items {
-        if pstr(world(lua)?.d(), r, "SoundId") != id {
+        if sound_id(world(lua)?.d(), r) != id {
             continue;
         }
         let got = match l {

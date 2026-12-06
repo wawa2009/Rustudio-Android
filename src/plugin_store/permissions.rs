@@ -63,10 +63,17 @@ pub struct Permissions {
 /// `https://Api.Example.com/x` → `api.example.com`, `http://localhost:8000/a` → `localhost:8000`.
 pub fn domain_of(url: &str) -> String {
     let s = url.trim();
-    let s = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
-    let s = s.split(['/', '?', '#']).next().unwrap_or("");
-    let s = s.rsplit_once('@').map(|(_, h)| h).unwrap_or(s);
-    s.to_ascii_lowercase()
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (Some(sc.to_ascii_lowercase()), r),
+        None => (None, s),
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = host_port.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_port).to_ascii_lowercase();
+    match scheme.as_deref() {
+        Some("https" | "wss") => host_port.strip_suffix(":443").unwrap_or(&host_port).to_string(),
+        Some("http" | "ws") => host_port.strip_suffix(":80").unwrap_or(&host_port).to_string(),
+        _ => host_port,
+    }
 }
 
 impl Permissions {
@@ -233,6 +240,9 @@ mod tests {
         assert_eq!(domain_of("127.0.0.1:8791"), "127.0.0.1:8791");
         assert_eq!(domain_of("example.com"), "example.com");
         assert_eq!(domain_of("http://user@host.io/p"), "host.io");
+        assert_eq!(domain_of("https://Api.Revix.Tech:443/v1/login"), "api.revix.tech");
+        assert_eq!(domain_of("http://example.com:80/api"), "example.com");
+        assert_eq!(domain_of("https://example.com:8443/api"), "example.com:8443");
     }
 
     #[test]

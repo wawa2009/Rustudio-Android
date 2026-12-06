@@ -53,6 +53,8 @@ struct Equipped {
     /// Each tool part relative to the handle.
     offsets: Vec<(Ref, Xform)>,
     client_told: bool,
+    /// Last client Document journal position scanned by `follow_client_tool_welds`.
+    welds_journal: Option<u64>,
 }
 
 /// A Tool's handle: its child BasePart named "Handle" (Roblox's RequiresHandle part).
@@ -193,6 +195,12 @@ pub struct GameState {
     /// strips unmodified key events from egui's input while playing, so
     /// `key_pressed` never sees them there (only presses no TextBox took).
     pub hotbar_taps: Vec<egui::Key>,
+    /// Reusable per-frame scratch buffers for `game_tick_end` and `update_slots`.
+    scratch_walks: Vec<(Ref, Vec3, f64)>,
+    scratch_finished: Vec<(Ref, bool)>,
+    scratch_sound_keys: Vec<u64>,
+    scratch_tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)>,
+    scratch_slots: Vec<Ref>,
 }
 
 impl GameState {
@@ -1169,6 +1177,22 @@ impl Game {
         let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
             return;
         };
+        // Wait until replication has moved `ct` into the client's character model so
+        // `Tool.Equipped` handlers checking `tool.Parent == character` see the equipped parent.
+        let in_client_char = self.play.as_ref().is_some_and(|s| {
+            let client_model = s
+                .character
+                .as_ref()
+                .filter(|c| !c.dead)
+                .and_then(|c| s.map.s2c.get(&c.model).copied());
+            match (client_model, s.other_doc.as_ref()) {
+                (Some(cm), Some(cd)) => cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm),
+                _ => true,
+            }
+        });
+        if !in_client_char {
+            return;
+        }
         let Some(s) = self.play.as_mut() else { return };
         let mouse = s
             .client
@@ -1213,9 +1237,13 @@ impl Game {
                 Side::Client => (self.server_of(r), Some(r)),
             };
             if cmd == SoundCmd::PlayLocal {
-                // The client's own instance only (its copy of a server Sound
-                // plays the same asset there).
-                self.sound_command(None, Some(r), cmd);
+                // Play on the calling side's instance (supports both client
+                // LocalScripts and server/Run-mode scripts).
+                let (ls, lc) = match side {
+                    Side::Server => (Some(r), None),
+                    Side::Client => (None, Some(r)),
+                };
+                self.sound_command(ls, lc, cmd);
                 continue;
             }
             self.sound_command(server, client, cmd);
@@ -1263,10 +1291,8 @@ impl Game {
                     if let Some(s) = self.play.as_mut() {
                         let v = s
                             .physics
-                            .velocities()
-                            .get(&root)
-                            .copied()
-                            .unwrap_or(Vec3::ZERO);
+                            .part_motion(root)
+                            .map_or(Vec3::ZERO, |(v, _)| v);
                         s.physics.set_velocity(root, Vec3::new(v.x, power, v.z));
                     }
                 }
@@ -1322,6 +1348,21 @@ impl Game {
         for e in reqs.explosions {
             if side == Side::Server {
                 self.explode(e);
+            }
+        }
+        for (tool, activated) in reqs.tool_activate {
+            let ev = if activated { "Activated" } else { "Deactivated" };
+            match side {
+                Side::Client => {
+                    if let Some(st) = self.server_of(tool) {
+                        self.with_side(Side::Server, |rt, _, _| rt.fire(st, ev, vec![]));
+                    }
+                }
+                Side::Server => {
+                    if let Some(ct) = self.client_of(tool) {
+                        self.with_side(Side::Client, |rt, _, _| rt.fire(ct, ev, vec![]));
+                    }
+                }
             }
         }
         for (h, state) in reqs.change_state {
@@ -1440,6 +1481,7 @@ impl Game {
                 parts,
                 offsets,
                 client_told: false,
+                welds_journal: None,
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
@@ -1492,7 +1534,7 @@ impl Game {
         };
         let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
         s.client_sim.hold(&parts, true);
-        s.game.client_tool = Some(Equipped { tool, parts, offsets, client_told: true });
+        s.game.client_tool = Some(Equipped { tool, parts, offsets, client_told: true, welds_journal: None });
         let mouse = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.input.mouse);
         // In the hand before Equipped fires: Roblox has the grip made by then, so a script
         // that reads Handle.CFrame there (a hanging lantern's, building on it) gets the hand.
@@ -1551,6 +1593,11 @@ impl Game {
     fn follow_client_tool_welds(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_mut(), s.other_doc.as_ref()) else { return };
+        let j = cd.journal_end();
+        if e.welds_journal == Some(j) {
+            return;
+        }
+        e.welds_journal = Some(j);
         let Some(handle) = tool_handle(cd, e.tool) else { return };
         let Some(hx) = rustudio_render::scene::xform_of(cd, handle) else { return };
         let mut edges: Vec<(Ref, Ref)> = Vec::new();
@@ -1613,19 +1660,34 @@ impl Game {
     /// destroyed) isn't held any more.
     pub(super) fn check_equipped_tool(&mut self) {
         let Some(s) = self.play.as_ref() else { return };
-        let Some(e) = s.game.equipped.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
-        let held = model.is_some_and(|m| self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m));
-        if !held {
-            let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
-                return;
-            };
-            if let Some(s) = self.play.as_mut() {
-                s.physics.skip.retain(|r| !e.parts.contains(r));
-                s.physics.refresh(e.parts);
+        if let Some(e) = s.game.equipped.as_ref() {
+            let held = model.is_some_and(|m| self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m));
+            if !held {
+                let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
+                    return;
+                };
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.skip.retain(|r| !e.parts.contains(r));
+                    s.physics.refresh(e.parts);
+                }
+                if self.doc.exists(e.tool) {
+                    self.fire_both(e.tool, "Unequipped");
+                }
             }
-            if self.doc.exists(e.tool) {
-                self.fire_both(e.tool, "Unequipped");
+        }
+        // Detect Tools parented directly into the character (`tool.Parent = character`)
+        // without going through `Humanoid:EquipTool`, so `Equipped`, `Activated`,
+        // `Deactivated`, and `Unequipped` all work identically to Roblox.
+        let already_equipped = self.play.as_ref().is_some_and(|s| s.game.equipped.is_some());
+        if !already_equipped {
+            let direct_tool = model.and_then(|m| {
+                self.doc.dom.get_by_ref(m)?.children().iter().copied().find(|&c| {
+                    self.doc.class_of(c).is_some_and(|cls| doc::is_a(&cls, "BackpackItem"))
+                })
+            });
+            if let Some(t) = direct_tool {
+                self.equip_tool(t);
             }
         }
     }
@@ -1634,13 +1696,42 @@ impl Game {
     /// destroyed) isn't held any more.
     pub(super) fn check_client_tool(&mut self) {
         let Some(s) = self.play.as_ref() else { return };
-        let Some(e) = s.game.client_tool.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).and_then(|c| s.map.s2c.get(&c.model).copied());
-        let held = s.other_doc.as_ref().is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)));
-        if !held {
-            self.unequip_client_tool(false);
-        } else {
-            self.follow_client_tool_welds();
+        if let Some(e) = s.game.client_tool.as_ref() {
+            let held = s.other_doc.as_ref().is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)));
+            if !held {
+                self.unequip_client_tool(false);
+            } else {
+                self.follow_client_tool_welds();
+            }
+        }
+        // Detect client-side direct parenting (`tool.Parent = character`):
+        // either promote a replicated tool to `equip_tool(server_ref)` or track
+        // a client-only tool via `equip_client_tool(client_ref)`.
+        let (has_client_tool, current_server_tool, direct_client_tool) = match self.play.as_ref() {
+            Some(s) => {
+                let direct = model.and_then(|m| {
+                    let cd = s.other_doc.as_ref()?;
+                    cd.dom.get_by_ref(m)?.children().iter().copied().find(|&c| {
+                        cd.class_of(c).is_some_and(|cls| doc::is_a(&cls, "BackpackItem"))
+                    })
+                });
+                (
+                    s.game.client_tool.is_some(),
+                    s.game.equipped.as_ref().map(|e| e.tool),
+                    direct,
+                )
+            }
+            None => return,
+        };
+        if let Some(ct) = direct_client_tool {
+            if let Some(st) = self.server_of(ct) {
+                if current_server_tool != Some(st) {
+                    self.equip_tool(st);
+                }
+            } else if !has_client_tool {
+                self.equip_client_tool(ct);
+            }
         }
     }
 
@@ -1826,8 +1917,17 @@ impl Game {
 
     /// Keeps the hotbar list in step with the Backpack and the equipped tool.
     fn update_slots(&mut self) {
-        let mut present: Vec<Ref> = Vec::new();
-        if let Some(bp) = self.backpack() {
+        let bp = self.backpack();
+        let equipped = self
+            .play
+            .as_ref()
+            .and_then(|s| s.game.equipped.as_ref())
+            .map(|e| e.tool)
+            .filter(|t| self.doc.exists(*t));
+        let Some(s) = self.play.as_mut() else { return };
+        let mut present = std::mem::take(&mut s.game.scratch_slots);
+        present.clear();
+        if let Some(bp) = bp {
             if let Some(i) = self.doc.dom.get_by_ref(bp) {
                 present.extend(i.children().iter().copied().filter(|c| {
                     self.doc
@@ -1836,18 +1936,17 @@ impl Game {
                 }));
             }
         }
-        if let Some(e) = self.play.as_ref().and_then(|s| s.game.equipped.as_ref()) {
-            if self.doc.exists(e.tool) {
-                present.push(e.tool);
-            }
+        if let Some(tool) = equipped {
+            present.push(tool);
         }
-        let Some(s) = self.play.as_mut() else { return };
         s.game.slots.retain(|t| present.contains(t));
-        for t in present {
+        for &t in &present {
             if !s.game.slots.contains(&t) {
                 s.game.slots.push(t);
             }
         }
+        present.clear();
+        s.game.scratch_slots = present;
     }
 
     // --------------------------------------------------------- explosions
@@ -1900,10 +1999,8 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     let v = s
                         .physics
-                        .velocities()
-                        .get(&r)
-                        .copied()
-                        .unwrap_or(Vec3::ZERO);
+                        .part_motion(r)
+                        .map_or(Vec3::ZERO, |(v, _)| v);
                     s.physics.set_velocity(r, v + dir * dv);
                 }
             }
@@ -2085,12 +2182,15 @@ impl Game {
                 } else {
                     rustudio_engine::audio::Region::default()
                 };
-                let id = match d.prop(r, "SoundId") {
-                    Some(Variant::ContentId(c)) => c.as_str().to_string(),
-                    Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-                    Some(Variant::String(s)) => s,
-                    _ => String::new(),
-                };
+                let id = ["SoundId", "AudioContent"]
+                    .into_iter()
+                    .find_map(|k| match d.prop(r, k) {
+                        Some(Variant::ContentId(c)) if !c.as_str().trim().is_empty() => Some(c.as_str().to_string()),
+                        Some(Variant::Content(c)) => c.as_uri().filter(|u| !u.trim().is_empty()).map(str::to_string),
+                        Some(Variant::String(s)) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 (
                     id,
                     f32_prop(d, r, "Volume", 0.5),
@@ -2330,19 +2430,21 @@ impl Game {
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
         // NPC Humanoid:MoveTo.
-        let walks: Vec<(Ref, Vec3, f64)> = self
+        let has_walks = self.play.as_ref().is_some_and(|s| !s.game.walks.is_empty());
+        if has_walks {
+        let (mut walks, mut finished) = self
             .play
-            .as_ref()
+            .as_mut()
             .map(|s| {
-                s.game
-                    .walks
-                    .iter()
-                    .map(|(h, w)| (*h, w.target, w.since))
-                    .collect()
+                let mut w = std::mem::take(&mut s.game.scratch_walks);
+                w.clear();
+                w.extend(s.game.walks.iter().map(|(h, w)| (*h, w.target, w.since)));
+                let mut f = std::mem::take(&mut s.game.scratch_finished);
+                f.clear();
+                (w, f)
             })
             .unwrap_or_default();
-        let mut finished: Vec<(Ref, bool)> = Vec::new();
-        for (h, target, since) in walks {
+        for &(h, target, since) in &walks {
             let Some(root) = self.npc_root(h) else {
                 finished.push((h, false));
                 continue;
@@ -2366,10 +2468,8 @@ impl Game {
             }
             let v = s
                 .physics
-                .velocities()
-                .get(&root)
-                .copied()
-                .unwrap_or(Vec3::ZERO);
+                .part_motion(root)
+                .map_or(Vec3::ZERO, |(v, _)| v);
             if reached || timed_out {
                 s.physics.set_velocity(root, Vec3::new(0.0, v.y, 0.0));
                 finished.push((h, reached));
@@ -2379,7 +2479,7 @@ impl Game {
                     .set_velocity(root, Vec3::new(dir.x * speed, v.y, dir.z * speed));
             }
         }
-        for (h, reached) in finished {
+        for &(h, reached) in &finished {
             if let Some(s) = self.play.as_mut() {
                 s.game.walks.remove(&h);
             }
@@ -2387,55 +2487,78 @@ impl Game {
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
         }
+        walks.clear();
+        finished.clear();
+        if let Some(s) = self.play.as_mut() {
+            s.game.scratch_walks = walks;
+            s.game.scratch_finished = finished;
+        }
+        }
 
         // A Sound taken out of the game (Destroy, Debris, Parent = nil)
         // stops, as in Roblox: Place A removes each SoundBank clip with Debris.
-        let gone: Vec<u64> = self
-            .play
-            .as_ref()
-            .map(|s| {
+        if self.play.as_ref().is_some_and(|s| !s.game.tracks.is_empty()) {
+            let mut keys = self
+                .play
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.game.scratch_sound_keys))
+                .unwrap_or_default();
+            keys.clear();
+            if let Some(s) = self.play.as_ref() {
                 let alive = |d: Option<&Document>, r: Option<Ref>| {
                     d.zip(r)
                         .is_some_and(|(d, r)| d.exists(r) && d.is_ancestor(d.dom.root_ref(), r))
                 };
-                s.game
-                    .tracks
-                    .iter()
-                    .filter(|(_, t)| {
-                        (t.server.is_some() || t.client.is_some())
-                            && !alive(Some(&self.doc), t.server)
-                            && !alive(s.other_doc.as_ref(), t.client)
-                    })
-                    .map(|(k, _)| *k)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(s) = self.play.as_mut() {
-            for k in gone {
-                s.game.tracks.remove(&k);
-                if let Some(a) = s.game.audio.as_mut() {
-                    a.stop(k);
+                keys.extend(
+                    s.game
+                        .tracks
+                        .iter()
+                        .filter(|(_, t)| {
+                            (t.server.is_some() || t.client.is_some())
+                                && !alive(Some(&self.doc), t.server)
+                                && !alive(s.other_doc.as_ref(), t.client)
+                        })
+                        .map(|(k, _)| *k),
+                );
+            }
+            if let Some(s) = self.play.as_mut() {
+                for &k in &keys {
+                    s.game.tracks.remove(&k);
+                    if let Some(a) = s.game.audio.as_mut() {
+                        a.stop(k);
+                    }
                 }
+                keys.clear();
+                s.game.scratch_sound_keys = keys;
             }
         }
 
         self.play_removed_sounds();
 
         // Sounds still downloading.
-        let pending: Vec<u64> = self
-            .play
-            .as_ref()
-            .map(|s| {
-                s.game
-                    .tracks
-                    .iter()
-                    .filter(|(_, t)| t.pending.is_some())
-                    .map(|(k, _)| *k)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for k in pending {
-            self.start_sound(k);
+        if self.play.as_ref().is_some_and(|s| !s.game.tracks.is_empty()) {
+            let mut pending = self
+                .play
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.game.scratch_sound_keys))
+                .unwrap_or_default();
+            pending.clear();
+            if let Some(s) = self.play.as_ref() {
+                pending.extend(
+                    s.game
+                        .tracks
+                        .iter()
+                        .filter(|(_, t)| t.pending.is_some())
+                        .map(|(k, _)| *k),
+                );
+            }
+            for &k in &pending {
+                self.start_sound(k);
+            }
+            pending.clear();
+            if let Some(s) = self.play.as_mut() {
+                s.game.scratch_sound_keys = pending;
+            }
         }
 
         // Ended / DidLoop, playback position and 3D volume.
@@ -2485,18 +2608,22 @@ impl Game {
             };
             self.fire_sound_event(server, client, "DidLoop", &id, Some(count));
         }
-        let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
+        if self.play.as_ref().is_some_and(|s| !s.game.tracks.is_empty()) {
+        let mut tracks = self
             .play
-            .as_ref()
-            .map(|s| {
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.game.scratch_tracks))
+            .unwrap_or_default();
+        tracks.clear();
+        if let Some(s) = self.play.as_ref() {
+            tracks.extend(
                 s.game
                     .tracks
                     .iter()
-                    .map(|(k, t)| (*k, t.server, t.client, t.detached))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (k, server, client, detached) in tracks {
+                    .map(|(k, t)| (*k, t.server, t.client, t.detached)),
+            );
+        }
+        for &(k, server, client, detached) in &tracks {
             let playing = self
                 .play
                 .as_ref()
@@ -2533,6 +2660,11 @@ impl Game {
                 a.set_speed(k, speed);
                 a.set_looped(k, looped);
             }
+        }
+        tracks.clear();
+        if let Some(s) = self.play.as_mut() {
+            s.game.scratch_tracks = tracks;
+        }
         }
 
         if let Some(s) = self.play.as_mut() {
@@ -2582,6 +2714,10 @@ impl Game {
             .map(|i| i.referent())
             .filter(|r| !queued.contains(r))
             .collect();
+        let player_gui = self
+            .play
+            .as_ref()
+            .and_then(|s| self.doc.find_child(s.player, "PlayerGui"));
         for r in sounds {
             if self
                 .doc
@@ -2591,6 +2727,7 @@ impl Game {
                     .doc
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
+                || player_gui.is_some_and(|pg| self.doc.is_ancestor(pg, r))
             {
                 let client = self.client_of(r);
                 self.sound_command(Some(r), client, SoundCmd::Play);
@@ -2598,6 +2735,56 @@ impl Game {
                     inp.sound_playing.insert(x);
                 });
             }
+        }
+    }
+
+    /// Starts sounds saved with `Playing = true` inside newly cloned subtrees
+    /// (such as `StarterGui` children copied into `PlayerGui` on spawn).
+    pub(super) fn start_autoplay_sounds_in(&mut self, roots: &[Ref]) {
+        if roots.is_empty() {
+            return;
+        }
+        let queued: HashSet<Ref> = self
+            .play
+            .as_ref()
+            .map(|s| {
+                let server = s.server.as_ref().and_then(|server| server.world.as_ref()).map(|w| &w.requests.sounds);
+                let client = s
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .map(|w| &w.requests.sounds);
+                server
+                    .into_iter()
+                    .chain(client)
+                    .flatten()
+                    .map(|(r, _)| *r)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sounds = Vec::new();
+        let mut stack: Vec<Ref> = roots.to_vec();
+        while let Some(r) = stack.pop() {
+            if let Some(inst) = self.doc.dom.get_by_ref(r) {
+                if inst.class == "Sound"
+                    && matches!(inst.properties.get(&ustr("Playing")), Some(Variant::Bool(true)))
+                    && !queued.contains(&r)
+                {
+                    sounds.push(r);
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        for r in sounds {
+            let key = sound_key(r);
+            if self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key)) {
+                continue;
+            }
+            let client = self.client_of(r);
+            self.sound_command(Some(r), client, SoundCmd::Play);
+            self.set_sound_info(Some(r), client, |inp, x| {
+                inp.sound_playing.insert(x);
+            });
         }
     }
 

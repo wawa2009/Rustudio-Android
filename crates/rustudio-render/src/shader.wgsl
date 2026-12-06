@@ -1552,14 +1552,19 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     // its byte value, then squared. The part colour is squared already.
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
-    let decal_clamp = select(0u, u32(in.extra.w + 0.5), SPEC_TEXTURED) == 2u && all(abs(in.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
-    let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(in.uv, clamp(in.uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
-    let t_s = textureSample(tex, tex_sampler, suv);
-    let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
-    let t = vec4<f32>(t_raw * t_raw, t_s.a);
-    let emask = textureSample(emissive_tex, tex_sampler, in.uv).r;
     let mode = select(0u, u32(in.extra.w + 0.5), SPEC_TEXTURED);
+    var t_raw = vec3<f32>(0.0);
+    var t = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    var emask = 0.0;
+    if (SPEC_TEXTURED) {
+        let decal_clamp = mode == 2u && all(abs(in.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
+        let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
+        let suv = select(in.uv, clamp(in.uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+        let t_s = textureSample(tex, tex_sampler, suv);
+        t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
+        t = vec4<f32>(t_raw * t_raw, t_s.a);
+        emask = textureSample(emissive_tex, tex_sampler, in.uv).r;
+    }
     if (SPEC_SPECIAL_KINDS && kind == 6.0) {
         // DefaultUnifiedForcefieldFS: the texture encodes pulse phase in
         // red (not albedo), with a minimum 5% rim coverage. No lighting.
@@ -1579,31 +1584,33 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     // vertex colour only the part colour (VARYING2); every AlphaMode mixes
     // before squaring. Overlay: mix(VARYING2, texel x Color, a); Transparency:
     // texel x Color, alpha x a; TintMask: mix(texel, texel x Color, a).
-    let surface = in.tint.w > 0.5;
-    let sa_raw = t_raw * in.tint.rgb * sqrt(max(in.emissive_albedo, 0.0));
-    if (mode == 1u && surface) {
-        let under = sqrt(max(in.color.rgb, vec3<f32>(0.0))) * in.vtint.rgb;
-        let raw = mix(under, sa_raw, t.a);
-        base = raw * raw;
-    } else if (mode == 1u) {
-        base = mix(base, t.rgb * in.emissive_albedo * vtint, t.a);
-    } else if (mode == 6u) {
-        let raw = t_raw * mix(vec3<f32>(1.0), in.tint.rgb, t.a) * sqrt(max(in.emissive_albedo, 0.0));
-        base = raw * raw;
-    } else if (mode == 2u) {
-        base = t.rgb * base;
-        alpha = alpha * t.a;
-    } else if (mode == 3u) {
-        base = t.rgb * in.emissive_albedo * vtint;
-        if (translucent) { alpha = alpha * t.a; }
-    } else if (mode == 5u) {
-        base = t.rgb * in.color.rgb * vtint;
-        if (translucent) { alpha = alpha * t.a; }
-    } else if (mode == 4u) {
-        // SurfaceAppearance AlphaMode Transparency: texel x Color, blended
-        // by VARYING2.w x texel alpha at any Transparency (render.rs pass_of).
-        base = select(t.rgb * in.emissive_albedo * vtint, sa_raw * sa_raw, surface);
-        alpha = in.color.a * in.vtint.a * t.a;
+    if (SPEC_TEXTURED) {
+        let surface = in.tint.w > 0.5;
+        let sa_raw = t_raw * in.tint.rgb * sqrt(max(in.emissive_albedo, 0.0));
+        if (mode == 1u && surface) {
+            let under = sqrt(max(in.color.rgb, vec3<f32>(0.0))) * in.vtint.rgb;
+            let raw = mix(under, sa_raw, t.a);
+            base = raw * raw;
+        } else if (mode == 1u) {
+            base = mix(base, t.rgb * in.emissive_albedo * vtint, t.a);
+        } else if (mode == 6u) {
+            let raw = t_raw * mix(vec3<f32>(1.0), in.tint.rgb, t.a) * sqrt(max(in.emissive_albedo, 0.0));
+            base = raw * raw;
+        } else if (mode == 2u) {
+            base = t.rgb * base;
+            alpha = alpha * t.a;
+        } else if (mode == 3u) {
+            base = t.rgb * in.emissive_albedo * vtint;
+            if (translucent) { alpha = alpha * t.a; }
+        } else if (mode == 5u) {
+            base = t.rgb * in.color.rgb * vtint;
+            if (translucent) { alpha = alpha * t.a; }
+        } else if (mode == 4u) {
+            // SurfaceAppearance AlphaMode Transparency: texel x Color, blended
+            // by VARYING2.w x texel alpha at any Transparency (render.rs pass_of).
+            base = select(t.rgb * in.emissive_albedo * vtint, sa_raw * sa_raw, surface);
+            alpha = in.color.a * in.vtint.a * t.a;
+        }
     }
     // Performance > Shading detail: Low skips the material atlas below and
     // takes part_shade_low after the box faces' surfaces. Glass, water and
@@ -1618,24 +1625,26 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     // Tiled FS); -1 = the flat parts' per-material value (env_spec.y).
     var mat_rough = -1.0;
     var mat_metal = 0.0;
-    let sa = textureSample(surface_tex, tex_sampler, in.uv);
-    let udx = dpdx(in.uv);
-    let udy = dpdy(in.uv);
-    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
-        mat_rough = sa.b;
-        mat_metal = sa.a;
-        let det = udx.x * udy.y - udx.y * udy.x;
-        if (abs(det) > 1e-10) {
-            let tangent = (wdx * udy.y - wdy * udx.y) / det;
-            let bitangent = (wdy * udx.x - wdx * udy.x) / det;
-            // The HQ SurfaceAppearance pass fades the tangent-space normal
-            // toward the geometric normal with the environment specular distance.
-            let distance = length(g.cam_pos.xyz - in.world);
-            let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
-            let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), normal_weight);
-            let tt = normalize(tangent - n * dot(n, tangent));
-            let bb = normalize(bitangent - n * dot(n, bitangent));
-            n = normalize(tt * tn.x - bb * tn.y + n * tn.z);
+    if (SPEC_TEXTURED) {
+        let sa = textureSample(surface_tex, tex_sampler, in.uv);
+        let udx = dpdx(in.uv);
+        let udy = dpdy(in.uv);
+        if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
+            mat_rough = sa.b;
+            mat_metal = sa.a;
+            let det = udx.x * udy.y - udx.y * udy.x;
+            if (abs(det) > 1e-10) {
+                let tangent = (wdx * udy.y - wdy * udx.y) / det;
+                let bitangent = (wdy * udx.x - wdx * udy.x) / det;
+                // The HQ SurfaceAppearance pass fades the tangent-space normal
+                // toward the geometric normal with the environment specular distance.
+                let distance = length(g.cam_pos.xyz - in.world);
+                let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
+                let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), normal_weight);
+                let tt = normalize(tangent - n * dot(n, tangent));
+                let bb = normalize(bitangent - n * dot(n, bitangent));
+                n = normalize(tt * tn.x - bb * tn.y + n * tn.z);
+            }
         }
     }
     var material_emission = vec3<f32>(0.0);
@@ -1824,27 +1833,38 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         // Neon glows at its own colour, unlit (and blooms). See-through
         // Neon blends the same radiance (neon_over_scene below).
         c = base * base * NEON_GLOW;
-    } else if (spec_pred(2u, g.perf.x < 1.5)) {
+    } else if (spec_pred(2u, g.perf.x < 1.5) && !(SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5)) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
         // environment BRDF, sky reflections, sun highlight or local lights.
+        // Glass (kind == 3) keeps its own composite path below (pipe_glass has
+        // no hardware alpha blend, so skipping is_glass would overwrite pixels
+        // with opaque darkened diffuse at quality levels 1..=14).
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in.world, normalize(in.normal)), ndl > 0.0);
-        let sv = light_grid(in.world, normalize(in.normal));
+        let geom_n = normalize(in.normal);
+        var shadow = 1.0;
+        if (ndl > 0.0) {
+            shadow = sun_shadow(in.world, geom_n);
+        }
+        let sv = light_grid(in.world, geom_n);
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
         if (spec_pred(4u, g.perf.w > 0.5)) {
-            c += base * local_grid_light(in.world, normalize(in.normal));
+            c += base * local_grid_light(in.world, geom_n);
         }
     } else {
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in.world, normalize(in.normal)), ndl > 0.0);
+        let geom_n = normalize(in.normal);
+        var shadow = 1.0;
+        if (ndl > 0.0) {
+            shadow = sun_shadow(in.world, geom_n);
+        }
         // Studio's skylight scales OutdoorAmbient and the sky's diffuse
         // light (SkyAmbient, AmbientCube[0..5] in the FS): the light grid,
         // parts and terrain alike.
-        let sv = light_grid(in.world, normalize(in.normal));
+        let sv = light_grid(in.world, geom_n);
         let is_glass = SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5;
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
@@ -1902,7 +1922,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         var back = select(0.0, -nl, nl < 0.0 && g.bloom.z < 0.5);
         if (voxel_sun && nl < 0.0) {
-            back = -nl * sun_shadow(in.world, normalize(in.normal));
+            back = -nl * sun_shadow(in.world, geom_n);
         }
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
@@ -1910,7 +1930,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
             + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + (kd - fs * sS * kd) * sun_light
             + g.lamp1.rgb * kd * back;
-        let local = local_pbr(in.world, select(n, normalize(in.normal), spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sS);
+        let local = local_pbr(in.world, select(n, geom_n, spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sS);
         light += local.diffuse;
         sun_spec += local.specular;
         // RUSTUDIO_SHADE_DEBUG light / local / sun / ambient: that light alone, no albedo.
@@ -1960,7 +1980,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     c += material_emission * base;
     // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
     // EmissiveStrength, unlit.
-    if ((mode == 1u || mode >= 3u) && any(in.emissive > vec3<f32>(0.0))) {
+    if (SPEC_TEXTURED && (mode == 1u || mode >= 3u) && any(in.emissive > vec3<f32>(0.0))) {
         c += t.rgb * emask * in.emissive;
     }
     // Debug views (RUSTUDIO_SHADE_DEBUG): world normal, or surface colour.

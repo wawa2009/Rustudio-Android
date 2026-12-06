@@ -12,16 +12,18 @@ pub enum Tab {
     Inventory,
     Recent,
     Creations,
+    Catalog,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Store, Tab::Inventory, Tab::Recent, Tab::Creations];
+    pub const ALL: [Tab; 5] = [Tab::Store, Tab::Inventory, Tab::Recent, Tab::Creations, Tab::Catalog];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Store => "Creator Store",
             Tab::Inventory => "Inventory",
             Tab::Recent => "Recent",
             Tab::Creations => "Creations",
+            Tab::Catalog => "Catalog",
         }
     }
 }
@@ -39,10 +41,11 @@ pub enum Kind {
     Video,
     Animation,
     Package,
+    Accessory,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [Kind::Model, Kind::Audio, Kind::Decal, Kind::MeshPart, Kind::Plugin, Kind::Font, Kind::Video, Kind::Animation, Kind::Package];
+    pub const ALL: [Kind; 10] = [Kind::Model, Kind::Audio, Kind::Decal, Kind::MeshPart, Kind::Plugin, Kind::Font, Kind::Video, Kind::Animation, Kind::Package, Kind::Accessory];
 
     /// Enum.AssetType value.
     pub fn asset_type(self) -> u32 {
@@ -55,6 +58,7 @@ impl Kind {
             Kind::Font => 73,
             Kind::Video => 62,
             Kind::Animation => 24,
+            Kind::Accessory => 8,
         }
     }
 
@@ -68,12 +72,13 @@ impl Kind {
             73 => Kind::Font,
             62 => Kind::Video,
             24 => Kind::Animation,
+            8 | 41..=47 | 64..=72 | 76..=77 => Kind::Accessory,
             _ => return None,
         })
     }
 
     /// `searchCategoryType` of the v2 search; None: not searchable there
-    /// (Animation, Package use the v1 routes).
+    /// (Animation, Package use the v1 routes; Accessory uses Catalog).
     pub fn v2(self) -> Option<&'static str> {
         Some(match self {
             Kind::Model | Kind::Package => "Model",
@@ -83,7 +88,7 @@ impl Kind {
             Kind::Plugin => "Plugin",
             Kind::Font => "FontFamily",
             Kind::Video => "Video",
-            Kind::Animation => return None,
+            Kind::Animation | Kind::Accessory => return None,
         })
     }
 
@@ -99,6 +104,7 @@ impl Kind {
             Kind::Video => "video",
             Kind::Animation => "animation",
             Kind::Package => "package",
+            Kind::Accessory => "accessory",
         }
     }
 
@@ -114,13 +120,14 @@ impl Kind {
             Kind::Video => "Video",
             Kind::Animation => "Animation",
             Kind::Package => "Package",
+            Kind::Accessory => "Accessory",
         }
     }
 
     /// `cat` of autocomplete-studio (Category.lua AUTOCOMPLETE_API_NAMES).
     pub fn autocomplete(self) -> &'static str {
         match self {
-            Kind::Model | Kind::Package | Kind::Animation => "model",
+            Kind::Model | Kind::Package | Kind::Animation | Kind::Accessory => "model",
             Kind::Audio => "audio",
             Kind::Decal => "image",
             Kind::MeshPart => "mesh",
@@ -140,7 +147,7 @@ impl Kind {
             Kind::Plugin => "PRODUCT_TYPE_PLUGIN",
             Kind::Font => "PRODUCT_TYPE_FONT_FAMILY",
             Kind::Video => "PRODUCT_TYPE_VIDEO",
-            Kind::Animation => return None,
+            Kind::Animation | Kind::Accessory => return None,
         })
     }
 
@@ -156,6 +163,7 @@ impl Kind {
             Kind::Video => "Video",
             Kind::Animation => "Animation",
             Kind::Package => "Package",
+            Kind::Accessory => "Accessory",
         }
     }
 
@@ -198,6 +206,27 @@ pub const TOP: &[StoreCat] = &[
     top("gameplay", "Gameplay", Kind::Model, Some("gameplay"), "Ready-made mechanics, systems and interfaces for your experience.", "gameplay"),
     top("plugins", "Plugins", Kind::Plugin, None, "Studio extensions that enhance workflows and speed up your creative process.", "plugin"),
     top("audio", "Audio", Kind::Audio, None, "Wide sound library of music and sound effects that fit any mood.", "audio"),
+    top("catalog", "Catalog", Kind::Accessory, None, "Avatar accessories from the Roblox Marketplace: hair, hats, capes, and more.", "catalog"),
+];
+
+/// Sub-filter pills for the Catalog (Marketplace Accessories) tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogSubcat {
+    pub label: &'static str,
+    /// Roblox Catalog API `Subcategory` id (`None` = All accessories under `Category=11`).
+    pub id: Option<u32>,
+}
+
+pub const CATALOG_SUBCATS: &[CatalogSubcat] = &[
+    CatalogSubcat { label: "All", id: None },
+    CatalogSubcat { label: "Hair", id: Some(20) },
+    CatalogSubcat { label: "Back / Capes", id: Some(24) },
+    CatalogSubcat { label: "Hat", id: Some(9) },
+    CatalogSubcat { label: "Face", id: Some(21) },
+    CatalogSubcat { label: "Neck", id: Some(22) },
+    CatalogSubcat { label: "Shoulder", id: Some(23) },
+    CatalogSubcat { label: "Front", id: Some(25) },
+    CatalogSubcat { label: "Waist", id: Some(26) },
 ];
 
 /// Each top category's children (the hamburger tree / the category page's pills).
@@ -268,6 +297,7 @@ pub fn find(key: &str) -> Option<StoreCat> {
         "fonts" | "font" => cat("2d__fonts", "Fonts", Kind::Font, None),
         "animations" | "animation" => cat("animations", "Animations", Kind::Animation, None),
         "packages" | "package" => StoreCat { sub_type: Some("Package"), ..cat("gameplay__packages", "Packages", Kind::Package, None) },
+        "catalog" | "accessories" | "accessory" => TOP[6].clone(),
         _ => return None,
     })
 }
@@ -355,7 +385,7 @@ pub fn list_cats(tab: Tab) -> &'static [ListCat] {
         Tab::Inventory => INVENTORY,
         Tab::Recent => RECENT,
         Tab::Creations => CREATIONS,
-        Tab::Store => &[],
+        Tab::Store | Tab::Catalog => &[],
     }
 }
 

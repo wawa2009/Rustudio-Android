@@ -276,6 +276,12 @@ fn resolve_gizmo_adornee(
             glam::Vec3::ZERO,
         ));
     }
+    if target_cls == "Bone" {
+        return Some((rustudio_core::attachment::world(doc, target_ref, true)?, glam::Vec3::ZERO));
+    }
+    if rustudio_core::doc::is_a(&target_cls, "Attachment") {
+        return Some((rustudio_core::attachment::world(doc, target_ref, false)?, glam::Vec3::ZERO));
+    }
     if target_cls == "Model" {
         let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
         for sub in doc.subtree(target_ref) {

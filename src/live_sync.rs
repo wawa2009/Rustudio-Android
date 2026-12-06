@@ -65,9 +65,10 @@ pub fn plan(
     if marks.is_empty() {
         return out;
     }
-    if marks.iter().any(|m| matches!(m, Mark::Tree(_))) {
-        bind_services(doc, model);
-    }
+    // Always bind local services (e.g. HttpService) before planning property
+    // edits so toggling HttpService.HttpEnabled replicates even when the
+    // service already existed locally without a Mark::Tree event.
+    bind_services(doc, model);
     let root = doc.dom.root_ref();
     let mut trees = Vec::new();
     let mut seen = HashSet::new();
@@ -220,12 +221,17 @@ pub fn plan(
                 }
             }
         }
-        if server_owned(inst.class.as_str(), name.as_str())
-            || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
+        let wire_name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            name
+        };
+        if server_owned(inst.class.as_str(), wire_name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), wire_name.as_str())
         {
             continue;
         }
-        if name.as_str() == "Source" {
+        if wire_name.as_str() == "Source" {
             let text = match doc.prop(r, "Source") {
                 Some(Variant::String(text)) => text,
                 _ => String::new(),
@@ -260,7 +266,7 @@ pub fn plan(
                 reference: r,
                 id,
                 class: inst.class.to_string(),
-                name: name.to_string(),
+                name: wire_name.to_string(),
                 value,
             }),
             None => out.unsynced.push(format!("{}.{name}: Team Create cannot synchronize this value yet", path(doc, r))),
@@ -317,6 +323,14 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
     let mut names: Vec<_> = inst.properties.iter().collect();
     names.sort_by_key(|(name, _)| name.as_str());
     for (name, value) in names {
+        let name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr("PlaybackSpeed")) {
+                continue;
+            }
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            *name
+        };
         if server_owned(inst.class.as_str(), name.as_str())
             || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
         {
@@ -546,6 +560,448 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
         V::Ref(v) if v.is_none() => P::Ref(None), V::Ref(v) => P::Ref(Some(model.server_id(*v)?)),
         other => rustudio_net::model::typed_value(other)?,
     })
+}
+
+/// Maximum number of automatic background Team Create enable/reconnect attempts
+/// after falling back to a standalone local cloud copy.
+pub const TC_FALLBACK_MAX_AUTO_ATTEMPTS: u32 = 2;
+
+/// Delay after opening the standalone local copy before the first automatic
+/// background attempt to turn Team Create on.
+pub const TC_FALLBACK_FIRST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Delay before the second automatic background Team Create reconnect attempt.
+pub const TC_FALLBACK_SECOND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// RTT threshold (ms) at or above which the connection is classified as unplayable.
+/// Conservative so normal mobile 4G/5G/Wi-Fi never triggers warnings.
+pub const UNPLAYABLE_RTT_MS: u64 = 2000;
+
+/// Number of consecutive probe timeouts required before classifying the
+/// connection as unplayable.
+pub const UNPLAYABLE_CONSECUTIVE_TIMEOUTS: u32 = 3;
+
+/// Gentle background interval between network quality probes when cloud/TC is active.
+pub const NETWORK_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Per-probe TCP connect timeout (must exceed `UNPLAYABLE_RTT_MS`).
+pub const NETWORK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(4000);
+
+/// Stage of the automatic Team Create fallback & background reconnect state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamCreateFallbackStage {
+    /// Initial Team Create join failed; downloading the place as a standalone
+    /// non-Team-Create local cloud copy so the user can start editing right away.
+    DownloadingLocalCopy,
+    /// Standalone copy is open; waiting briefly before automatically turning
+    /// Team Create on / reconnecting in the background.
+    ScheduledAutoEnable {
+        attempt: u32,
+        retry_at: std::time::Instant,
+    },
+    /// Actively enabling/joining Team Create in the background.
+    EnablingTeamCreate { attempt: u32 },
+    /// Automatic background retries did not succeed; a non-blocking 1-tap
+    /// "Retry Team Create" banner stays available while the user edits locally.
+    RetryAvailable { attempts: u32, last_error: String },
+}
+
+/// Automatic fallback state when joining a Team Create session fails:
+/// opens the place as a standalone copy without Team Create, then turns
+/// Team Create on / reconnects in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamCreateFallback {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub place_name: String,
+    pub initial_error: String,
+    pub document_id: Option<u64>,
+    pub preserve_next_doc_reset: bool,
+    pub dismissed: bool,
+    pub stage: TeamCreateFallbackStage,
+}
+
+impl TeamCreateFallback {
+    /// Starts fallback after an initial Team Create join failure by downloading
+    /// the place as a standalone local cloud copy.
+    pub fn begin(
+        universe_id: u64,
+        place_id: u64,
+        place_name: String,
+        initial_error: String,
+    ) -> Self {
+        Self {
+            universe_id,
+            place_id,
+            place_name,
+            initial_error,
+            document_id: None,
+            preserve_next_doc_reset: true,
+            dismissed: false,
+            stage: TeamCreateFallbackStage::DownloadingLocalCopy,
+        }
+    }
+
+    /// Starts fallback directly on an already-open standalone copy of the place.
+    pub fn begin_for_open_doc(
+        universe_id: u64,
+        place_id: u64,
+        place_name: String,
+        document_id: u64,
+        initial_error: String,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            universe_id,
+            place_id,
+            place_name,
+            initial_error,
+            document_id: Some(document_id),
+            preserve_next_doc_reset: false,
+            dismissed: false,
+            stage: TeamCreateFallbackStage::ScheduledAutoEnable {
+                attempt: 1,
+                retry_at: now + TC_FALLBACK_FIRST_RETRY_DELAY,
+            },
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.place_name.trim().is_empty() {
+            self.place_name.clone()
+        } else {
+            format!("Place {}", self.place_id)
+        }
+    }
+
+    pub fn is_downloading_local_copy(&self) -> bool {
+        matches!(self.stage, TeamCreateFallbackStage::DownloadingLocalCopy)
+    }
+
+    pub fn is_enabling(&self) -> bool {
+        matches!(self.stage, TeamCreateFallbackStage::EnablingTeamCreate { .. })
+    }
+
+    /// Preserves the fallback state across the single document reset that
+    /// installs the downloaded standalone copy. Returns `true` if kept alive.
+    pub fn on_document_reset(&mut self) -> bool {
+        if self.preserve_next_doc_reset {
+            self.preserve_next_doc_reset = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called once the standalone/non-Team-Create local copy finishes loading.
+    /// Schedules the first automatic background Team Create turn-on attempt.
+    pub fn on_local_copy_opened(
+        &mut self,
+        document_id: u64,
+        universe_id: u64,
+        place_name: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.is_downloading_local_copy() {
+            return false;
+        }
+        self.document_id = Some(document_id);
+        self.preserve_next_doc_reset = false;
+        if self.universe_id == 0 && universe_id > 0 {
+            self.universe_id = universe_id;
+        }
+        if self.place_name.trim().is_empty() && !place_name.trim().is_empty() {
+            self.place_name = place_name.to_string();
+        }
+        self.stage = TeamCreateFallbackStage::ScheduledAutoEnable {
+            attempt: 1,
+            retry_at: now + TC_FALLBACK_FIRST_RETRY_DELAY,
+        };
+        true
+    }
+
+    /// Returns the attempt number when an automatic background enable/reconnect
+    /// is due to start.
+    pub fn due_auto_attempt(&self, now: std::time::Instant) -> Option<u32> {
+        match self.stage {
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, retry_at } if now >= retry_at => {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the background Team Create enable/reconnect attempt as in flight.
+    pub fn mark_enabling(&mut self, attempt: u32) {
+        self.stage = TeamCreateFallbackStage::EnablingTeamCreate { attempt };
+    }
+
+    /// Called when a background Team Create enable or join attempt fails.
+    /// Automatically schedules another retry up to `TC_FALLBACK_MAX_AUTO_ATTEMPTS`,
+    /// then settles into `RetryAvailable` so the user can retry with 1 tap
+    /// without ever looping back into another full local-copy download.
+    pub fn on_reconnect_failed(&mut self, error: String, now: std::time::Instant) {
+        let attempt = match self.stage {
+            TeamCreateFallbackStage::EnablingTeamCreate { attempt } => attempt,
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, .. } => attempt,
+            TeamCreateFallbackStage::RetryAvailable { attempts, .. } => attempts,
+            TeamCreateFallbackStage::DownloadingLocalCopy => 1,
+        };
+        if attempt < TC_FALLBACK_MAX_AUTO_ATTEMPTS {
+            let next = attempt + 1;
+            let delay = if next == 2 {
+                TC_FALLBACK_SECOND_RETRY_DELAY
+            } else {
+                TC_FALLBACK_SECOND_RETRY_DELAY
+            };
+            self.stage = TeamCreateFallbackStage::ScheduledAutoEnable {
+                attempt: next,
+                retry_at: now + delay,
+            };
+        } else {
+            self.stage = TeamCreateFallbackStage::RetryAvailable {
+                attempts: attempt,
+                last_error: error,
+            };
+        }
+    }
+
+    /// Defers automatic background retry when the network probe already knows
+    /// the device is offline, offering a 1-tap manual retry instead of spamming
+    /// Roblox endpoints.
+    pub fn on_offline_defer(&mut self, attempt: u32) {
+        self.stage = TeamCreateFallbackStage::RetryAvailable {
+            attempts: attempt,
+            last_error: "Network is offline — tap Retry Team Create once reconnected".into(),
+        };
+    }
+
+    /// Starts an immediate user-triggered retry from the 1-tap banner.
+    pub fn request_manual_retry(&mut self) -> u32 {
+        let next = match self.stage {
+            TeamCreateFallbackStage::RetryAvailable { attempts, .. } => attempts.saturating_add(1),
+            TeamCreateFallbackStage::ScheduledAutoEnable { attempt, .. } => attempt,
+            TeamCreateFallbackStage::EnablingTeamCreate { attempt } => attempt,
+            TeamCreateFallbackStage::DownloadingLocalCopy => 1,
+        };
+        self.dismissed = false;
+        self.stage = TeamCreateFallbackStage::EnablingTeamCreate { attempt: next };
+        next
+    }
+}
+
+/// Raw result of a single lightweight connectivity/latency probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkProbeOutcome {
+    Connected { rtt_ms: u64 },
+    Timeout,
+    Offline(String),
+}
+
+/// Conservative connection quality classification. Only `Offline` and
+/// `Unplayable` trigger UI warnings; normal Wi-Fi / 4G / 5G stays silent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetworkQuality {
+    #[default]
+    Unknown,
+    Playable { rtt_ms: u64 },
+    Unplayable {
+        rtt_ms: Option<u64>,
+        consecutive_timeouts: u32,
+    },
+    Offline { reason: String },
+}
+
+impl NetworkQuality {
+    /// True only when the connection is genuinely offline or unplayable.
+    pub fn should_warn(&self) -> bool {
+        matches!(self, NetworkQuality::Offline { .. } | NetworkQuality::Unplayable { .. })
+    }
+
+    pub fn is_offline(&self) -> bool {
+        matches!(self, NetworkQuality::Offline { .. })
+    }
+
+    pub fn badge_text(&self) -> Option<String> {
+        match self {
+            NetworkQuality::Unknown | NetworkQuality::Playable { .. } => None,
+            NetworkQuality::Offline { .. } => Some("Offline — no internet connection".into()),
+            NetworkQuality::Unplayable { rtt_ms: Some(ms), .. } => {
+                Some(format!("Unplayable connection ({ms} ms)"))
+            }
+            NetworkQuality::Unplayable { rtt_ms: None, consecutive_timeouts } => {
+                Some(format!("Unplayable connection ({consecutive_timeouts} timeouts)"))
+            }
+        }
+    }
+
+    pub fn tooltip(&self) -> Option<String> {
+        match self {
+            NetworkQuality::Unknown | NetworkQuality::Playable { .. } => None,
+            NetworkQuality::Offline { reason } => Some(format!(
+                "Cannot reach Roblox cloud servers ({reason}). Check Wi-Fi or mobile data."
+            )),
+            NetworkQuality::Unplayable { rtt_ms: Some(ms), .. } => Some(format!(
+                "Network latency is {ms} ms (unplayable threshold: {UNPLAYABLE_RTT_MS} ms). Cloud saves and Team Create may stall."
+            )),
+            NetworkQuality::Unplayable { rtt_ms: None, consecutive_timeouts } => Some(format!(
+                "{consecutive_timeouts} consecutive network probes timed out. Cloud saves and Team Create may stall."
+            )),
+        }
+    }
+}
+
+/// Tracks lightweight background connectivity probes and classifies whether
+/// the connection has crossed the unplayable threshold.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkQualityTracker {
+    pub quality: NetworkQuality,
+    pub consecutive_timeouts: u32,
+    pub last_probe_at: Option<std::time::Instant>,
+    pub probe_inflight: bool,
+    pub dismissed_warning: bool,
+}
+
+impl NetworkQualityTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies a completed probe outcome and returns `true` if `should_warn()`
+    /// changed state (entered warning or recovered back to playable).
+    pub fn record(&mut self, outcome: NetworkProbeOutcome, now: std::time::Instant) -> bool {
+        let prev_warn = self.quality.should_warn();
+        self.probe_inflight = false;
+        self.last_probe_at = Some(now);
+
+        match outcome {
+            NetworkProbeOutcome::Connected { rtt_ms } => {
+                self.consecutive_timeouts = 0;
+                if rtt_ms >= UNPLAYABLE_RTT_MS {
+                    self.quality = NetworkQuality::Unplayable {
+                        rtt_ms: Some(rtt_ms),
+                        consecutive_timeouts: 0,
+                    };
+                } else {
+                    self.quality = NetworkQuality::Playable { rtt_ms };
+                    self.dismissed_warning = false;
+                }
+            }
+            NetworkProbeOutcome::Timeout => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                if self.consecutive_timeouts >= UNPLAYABLE_CONSECUTIVE_TIMEOUTS {
+                    self.quality = NetworkQuality::Unplayable {
+                        rtt_ms: None,
+                        consecutive_timeouts: self.consecutive_timeouts,
+                    };
+                }
+            }
+            NetworkProbeOutcome::Offline(reason) => {
+                self.quality = NetworkQuality::Offline { reason };
+            }
+        }
+
+        let now_warn = self.quality.should_warn();
+        if now_warn && !prev_warn {
+            self.dismissed_warning = false;
+        }
+        now_warn != prev_warn
+    }
+
+    /// Whether a new background probe should be launched now.
+    pub fn should_probe(&self, active_cloud: bool, now: std::time::Instant) -> bool {
+        if !active_cloud || self.probe_inflight {
+            return false;
+        }
+        match self.last_probe_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= NETWORK_PROBE_INTERVAL,
+        }
+    }
+
+    pub fn should_show_banner(&self) -> bool {
+        self.quality.should_warn() && !self.dismissed_warning
+    }
+
+    pub fn dismiss_warning(&mut self) {
+        self.dismissed_warning = true;
+    }
+
+    pub fn force_probe_now(&mut self) {
+        self.last_probe_at = None;
+    }
+}
+
+/// Extracts `host:port` from an HTTP(S) endpoint URL for lightweight TCP
+/// reachability probing (defaults to `apis.roblox.com:443`).
+pub fn probe_host_port_from_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        (443u16, trimmed)
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return "apis.roblox.com:443".to_string();
+    }
+    if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    }
+}
+
+/// Performs a single lightweight, blocking TCP connect probe (always call on a
+/// background thread, never on `android_main`).
+pub fn probe_tcp_endpoint(host_port: &str, timeout: std::time::Duration) -> NetworkProbeOutcome {
+    use std::io::ErrorKind;
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let t0 = std::time::Instant::now();
+    let addrs: Vec<_> = match host_port.to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(e) => {
+            return match e.kind() {
+                ErrorKind::TimedOut => NetworkProbeOutcome::Timeout,
+                _ => NetworkProbeOutcome::Offline(e.to_string()),
+            };
+        }
+    };
+    if addrs.is_empty() {
+        return NetworkProbeOutcome::Offline("DNS returned no addresses".into());
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs.into_iter().take(2) {
+        let remaining = timeout.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            return NetworkProbeOutcome::Timeout;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(_stream) => {
+                let rtt_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return NetworkProbeOutcome::Connected { rtt_ms };
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    match last_err {
+        Some(e) if e.kind() == ErrorKind::TimedOut => NetworkProbeOutcome::Timeout,
+        Some(e) => NetworkProbeOutcome::Offline(e.to_string()),
+        None => NetworkProbeOutcome::Offline("connection failed".into()),
+    }
 }
 
 #[cfg(test)]
@@ -1137,5 +1593,149 @@ mod studio_parity_tests {
                 println!("{} {class} {} bytes; wire: {}; writer skipped: {skipped:?}", path(&doc, reference), frame.len(), wire.join(" | "));
             }
         }
+    }
+
+    #[test]
+    fn tc_fallback_state_machine_opens_local_copy_auto_retries_then_offers_manual_retry() {
+        let t0 = std::time::Instant::now();
+        let mut fb = TeamCreateFallback::begin(
+            42,
+            1001,
+            "My Place".into(),
+            "handshake timeout".into(),
+        );
+        assert!(fb.is_downloading_local_copy());
+        assert!(fb.on_document_reset(), "first doc reset must preserve fallback while installing local copy");
+        assert!(!fb.preserve_next_doc_reset);
+
+        assert!(fb.on_local_copy_opened(77, 42, "My Place", t0));
+        assert_eq!(fb.document_id, Some(77));
+        assert_eq!(fb.due_auto_attempt(t0), None);
+        assert_eq!(fb.due_auto_attempt(t0 + TC_FALLBACK_FIRST_RETRY_DELAY), Some(1));
+
+        // Attempt 1 starts and fails -> schedules attempt 2.
+        fb.mark_enabling(1);
+        assert!(fb.is_enabling());
+        let t1 = t0 + TC_FALLBACK_FIRST_RETRY_DELAY;
+        fb.on_reconnect_failed("server busy".into(), t1);
+        assert_eq!(fb.due_auto_attempt(t1), None);
+        assert_eq!(fb.due_auto_attempt(t1 + TC_FALLBACK_SECOND_RETRY_DELAY), Some(2));
+
+        // Attempt 2 starts and fails -> settles in RetryAvailable (never loops local download).
+        fb.mark_enabling(2);
+        let t2 = t1 + TC_FALLBACK_SECOND_RETRY_DELAY;
+        fb.on_reconnect_failed("session unavailable".into(), t2);
+        assert_eq!(
+            fb.stage,
+            TeamCreateFallbackStage::RetryAvailable {
+                attempts: 2,
+                last_error: "session unavailable".into(),
+            }
+        );
+        assert_eq!(fb.due_auto_attempt(t2 + std::time::Duration::from_secs(60)), None);
+
+        // User taps 1-tap "Retry Team Create" -> enters EnablingTeamCreate attempt 3.
+        fb.dismissed = true;
+        let next = fb.request_manual_retry();
+        assert_eq!(next, 3);
+        assert!(!fb.dismissed);
+        assert_eq!(fb.stage, TeamCreateFallbackStage::EnablingTeamCreate { attempt: 3 });
+
+        // Subsequent doc reset (user opened a different place) clears fallback.
+        assert!(!fb.on_document_reset());
+    }
+
+    #[test]
+    fn tc_fallback_offline_defers_to_manual_retry() {
+        let t0 = std::time::Instant::now();
+        let mut fb = TeamCreateFallback::begin_for_open_doc(
+            99,
+            555,
+            "".into(),
+            12,
+            "connection reset".into(),
+            t0,
+        );
+        assert_eq!(fb.display_name(), "Place 555");
+        assert_eq!(fb.due_auto_attempt(t0 + TC_FALLBACK_FIRST_RETRY_DELAY), Some(1));
+        fb.on_offline_defer(1);
+        assert!(matches!(
+            fb.stage,
+            TeamCreateFallbackStage::RetryAvailable { attempts: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn network_quality_classifier_ignores_normal_mobile_and_warns_only_at_unplayable_or_offline() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = NetworkQualityTracker::new();
+        assert!(!tracker.quality.should_warn());
+        assert!(!tracker.should_show_banner());
+        assert!(tracker.should_probe(true, t0));
+        assert!(!tracker.should_probe(false, t0));
+
+        // Normal Wi-Fi / 4G / 5G latencies (even high mobile latency like 1999ms) stay quiet.
+        for rtt in [35u64, 180, 450, 1200, UNPLAYABLE_RTT_MS - 1] {
+            assert!(!tracker.record(NetworkProbeOutcome::Connected { rtt_ms: rtt }, t0));
+            assert_eq!(tracker.quality, NetworkQuality::Playable { rtt_ms: rtt });
+            assert!(!tracker.quality.should_warn());
+            assert!(tracker.quality.badge_text().is_none());
+        }
+
+        // 1 or 2 transient timeouts do NOT nag.
+        assert!(!tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert!(!tracker.quality.should_warn());
+        assert!(!tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert!(!tracker.quality.should_warn());
+
+        // 3rd consecutive timeout crosses the unplayable threshold.
+        assert!(tracker.record(NetworkProbeOutcome::Timeout, t0));
+        assert_eq!(
+            tracker.quality,
+            NetworkQuality::Unplayable {
+                rtt_ms: None,
+                consecutive_timeouts: UNPLAYABLE_CONSECUTIVE_TIMEOUTS,
+            }
+        );
+        assert!(tracker.quality.should_warn());
+        assert!(tracker.should_show_banner());
+
+        // Dismissal hides banner for current incident.
+        tracker.dismiss_warning();
+        assert!(!tracker.should_show_banner());
+
+        // Recovery to playable immediately clears warning & resets dismissal.
+        assert!(tracker.record(NetworkProbeOutcome::Connected { rtt_ms: 140 }, t0));
+        assert_eq!(tracker.quality, NetworkQuality::Playable { rtt_ms: 140 });
+        assert_eq!(tracker.consecutive_timeouts, 0);
+        assert!(!tracker.quality.should_warn());
+
+        // RTT >= 2000ms triggers Unplayable warning again.
+        assert!(tracker.record(NetworkProbeOutcome::Connected { rtt_ms: UNPLAYABLE_RTT_MS }, t0));
+        assert_eq!(
+            tracker.quality,
+            NetworkQuality::Unplayable {
+                rtt_ms: Some(UNPLAYABLE_RTT_MS),
+                consecutive_timeouts: 0,
+            }
+        );
+        assert!(tracker.should_show_banner());
+
+        // Offline classification triggers warning with reason.
+        assert!(!tracker.record(NetworkProbeOutcome::Offline("no route to host".into()), t0));
+        assert!(tracker.quality.is_offline());
+        assert!(tracker.quality.should_warn());
+        assert!(tracker.quality.badge_text().unwrap().contains("Offline"));
+
+        // Interval throttling prevents probe spam.
+        assert!(!tracker.should_probe(true, t0 + std::time::Duration::from_secs(5)));
+        assert!(tracker.should_probe(true, t0 + NETWORK_PROBE_INTERVAL));
+    }
+
+    #[test]
+    fn probe_host_port_parses_https_http_and_fallback() {
+        assert_eq!(probe_host_port_from_endpoint("https://apis.roblox.com"), "apis.roblox.com:443");
+        assert_eq!(probe_host_port_from_endpoint("http://127.0.0.1:8080/v1"), "127.0.0.1:8080");
+        assert_eq!(probe_host_port_from_endpoint(""), "apis.roblox.com:443");
     }
 }

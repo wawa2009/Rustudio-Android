@@ -126,6 +126,25 @@ impl Physics {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
+        if self.studio.is_some() && self.live_joints.is_empty() {
+            let mut seat_sig: u64 = 0;
+            for (&model, hb) in &self.hums.by_model {
+                if let Some((seat_part, Some(_))) = hb.seat {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = rustc_hash::FxHasher::default();
+                    model.hash(&mut h);
+                    seat_part.hash(&mut h);
+                    hb.parts.len().hash(&mut h);
+                    seat_sig ^= h.finish();
+                }
+            }
+            let nc_sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len(), seat_sig);
+            if !self.no_collide_dirty && self.no_collide_sig == nc_sig {
+                return;
+            }
+            self.no_collide_sig = nc_sig;
+            self.no_collide_dirty = false;
+        }
         let cons: Vec<Ref> = self.joint_cons.iter().copied().collect();
         let mut keep: HashSet<Ref> = HashSet::default();
         let mut no_collide: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
@@ -167,10 +186,23 @@ impl Physics {
                 }
                 continue;
             }
-            if !bool_prop(doc, r, "Enabled", true) {
+            let enabled = if self.studio.is_none() && self.hums.client_driven_joints.contains(&r) {
+                self.hums.owned_rapier_joints.contains_key(&r)
+            } else {
+                bool_prop(doc, r, "Enabled", true)
+            };
+            if !enabled {
                 continue;
             }
-            let Some((data, b0, b1, sig)) = self.joint_data(doc, r, &class) else { continue };
+            let Some((data, b0, b1, sig)) = self
+                .hums
+                .owned_rapier_joints
+                .get(&r)
+                .cloned()
+                .or_else(|| self.joint_data(doc, r, &class))
+            else {
+                continue;
+            };
             keep.insert(r);
             let live = self.live_joints.get(&r).filter(|l| {
                 self.world.impulse_joints.get(l.handle).is_some()
@@ -227,7 +259,7 @@ impl Physics {
     }
 
     /// The rapier joint for a constraint, its bodies and its signature.
-    fn joint_data(
+    pub(super) fn joint_data(
         &mut self,
         doc: &Document,
         r: Ref,
@@ -506,6 +538,8 @@ use solver_joints::instance::Class as SClass;
 /// The last frame's connector descriptions (`studio_constraints`' change tracking).
 pub(super) struct SjCache {
     sig: (u64, usize, usize),
+    /// Whether the previous frame upserted any `foreign_descs` or `seat_welds`.
+    had_extras: bool,
     refs: Vec<Ref>,
     known: HashSet<Ref>,
     descs: Vec<Option<solver_joints::Desc>>,
@@ -521,6 +555,32 @@ impl Physics {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
+        let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
+        if let (Some(c), doc::Marks::Some(ms)) = (&self.sj_cache, &marks) {
+            if c.sig == sig
+                && !c.had_extras
+                && ms.is_empty()
+                && c.volatile.is_empty()
+                && self.hums.owned_movers.is_empty()
+                && self.hums.foreign_descs.is_empty()
+                && self
+                    .joint_cons
+                    .iter()
+                    .chain(self.ropes.iter())
+                    .chain(self.movers.keys())
+                    .all(|r| c.known.contains(r))
+                && c.refs.iter().all(|r| {
+                    self.joint_cons.contains(r)
+                        || self.ropes.contains(r)
+                        || self.movers.contains_key(r)
+                })
+                && !self.hums.by_model.values().any(|hb| {
+                    matches!(hb.seat, Some((seat_part, Some(_))) if self.body_of(seat_part).and_then(|sb| self.world.bodies.get(sb)).is_some_and(|b| b.is_dynamic()))
+                })
+            {
+                return;
+            }
+        }
         let mut seen: HashSet<Ref> = HashSet::default();
         let mut refs: Vec<Ref> = self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).copied().filter(|r| seen.insert(*r)).collect();
         // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
@@ -553,7 +613,6 @@ impl Physics {
         // of constraints, the bodies (dyn_version) or the collider / body counts change,
         // or the journal was lost. Ends on a Humanoid's body and client-owned movers read
         // live state: read every frame.
-        let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
         let mut wake_joints = HashSet::default();
         let full = match (&self.sj_cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
@@ -597,6 +656,13 @@ impl Physics {
                         d.extend(v.iter().map(|&i| i as usize));
                     }
                 }
+                if !self.hums.owned_movers.is_empty() {
+                    for (i, r) in c.refs.iter().enumerate() {
+                        if self.hums.owned_movers.contains(r) {
+                            d.push(i);
+                        }
+                    }
+                }
                 d.sort_unstable();
                 d.dedup();
                 d
@@ -612,7 +678,7 @@ impl Physics {
                 c
             }
             None => {
-                let mut c = SjCache { sig, known: refs.iter().copied().collect(), refs: refs.clone(), descs: Vec::with_capacity(refs.len()), volatile: Vec::new(), deps: HashMap::default() };
+                let mut c = SjCache { sig, had_extras: false, known: refs.iter().copied().collect(), refs: refs.clone(), descs: Vec::with_capacity(refs.len()), volatile: Vec::new(), deps: HashMap::default() };
                 for (i, &r) in refs.iter().enumerate() {
                     c.descs.push(self.studio_desc_of(doc, ws, r));
                     let mut dep = vec![r];
@@ -674,7 +740,8 @@ impl Physics {
         for (i, (r, d)) in c.refs.iter().zip(&c.descs).enumerate() {
             let Some(d) = d else { continue };
             if changed.contains(&i) {
-                for body in sv.joints.upsert(*r, d, wake_joints.contains(r)).into_iter().flatten() {
+                let wake = wake_joints.contains(r) || self.hums.owned_movers.contains(r);
+                for body in sv.joints.upsert(*r, d, wake).into_iter().flatten() {
                     sv.property_wake(body);
                 }
             } else {
@@ -692,6 +759,7 @@ impl Physics {
             }
         }
         sv.joints.end_sync();
+        c.had_extras = !self.hums.foreign_descs.is_empty() || !seat_welds.is_empty();
         c.sig = sig;
         self.sj_cache = Some(c);
     }

@@ -163,41 +163,13 @@ struct Root {
     is_core: bool,
 }
 
-fn opaque_core_panels() -> &'static std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn record_opaque_core_hits(d: &Document, rect: Rect, hits: &[Hit], out: &mut HashSet<Ref>) {
-    let max_w = rect.width() * 0.95;
-    let max_h = rect.height() * 0.95;
-    for h in hits {
-        if (!h.painted && !h.scrolling) || h.scrollbar.is_some() {
-            continue;
-        }
-        if !boolp(d, h.r, "Visible", true) {
-            continue;
-        }
-        let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
-        if !h.scrolling && bg_alpha <= 0.01 {
-            continue;
-        }
-        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
-        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
-        for q in h.quad {
-            min_x = min_x.min(q.x);
-            max_x = max_x.max(q.x);
-            min_y = min_y.min(q.y);
-            max_y = max_y.max(q.y);
-        }
-        let w = max_x - min_x;
-        let ht = max_y - min_y;
-        if w >= max_w && ht >= max_h {
-            continue;
-        }
-        out.insert(h.r);
-    }
+fn rect_bits(r: Rect) -> [u32; 4] {
+    [
+        r.min.x.to_bits(),
+        r.min.y.to_bits(),
+        r.max.x.to_bits(),
+        r.max.y.to_bits(),
+    ]
 }
 
 impl Gui {
@@ -409,6 +381,10 @@ impl Gui {
     /// GUIs: src/plugin_host/widgets_ui.rs). Keeps the BillboardGuis /
     /// SurfaceGuis under CoreGui and the handle adornments under CoreGui or
     /// Workspace (Studio draws a plugin's handles in the edit view).
+    pub fn has_synced(&self) -> bool {
+        self.roots_doc != 0
+    }
+
     pub fn sync_plugin(&mut self, d: &Document, marks: &doc::Marks) {
         let _p = rustudio_core::bench::scope("gui_roots_plugin");
         self.cache_marks(d, marks);
@@ -449,7 +425,7 @@ impl Gui {
                         self.adorn_roots.remove(t);
                     }
                 }
-                self.adorn_roots.retain(|r| d.exists(*r));
+                self.adorn_roots.retain(|r| d.exists(*r) && under(*r));
             }
             _ => {
                 self.roots_doc = d.id;
@@ -599,8 +575,8 @@ impl Gui {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
             _ => false,
         };
-        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scrollbar == b.scrollbar;
-        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.scrollbar == b.scrollbar;
+        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar && a.opaque_core == b.opaque_core;
+        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
         let (n_shape, n_hit) = if screen {
             (
                 (k.shapes.len() != shapes.len()).then_some(usize::MAX).or_else(|| k.shapes.iter().zip(shapes).position(|(a, b)| !same_shape(a, b))),
@@ -1324,7 +1300,9 @@ impl Gui {
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
+        self.image_use_tick = self.image_use_tick.wrapping_add(1).max(1);
         self.hits.clear();
+        self.hits_gen = self.hits_gen.wrapping_add(1);
         self.world_batches.clear();
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
@@ -1533,9 +1511,16 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
-                            clip_safe: false,
+                                    clip_safe: false,
                                     is_core: true,
                                 });
+                                let mut sub: Vec<Ref> = children(d, g);
+                                sub.reverse();
+                                for c in sub {
+                                    if matches!(d.class_of(c).as_deref(), Some("ScreenGui" | "Folder")) {
+                                        stack.push(c);
+                                    }
+                                }
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
                             let mut k = children(d, g);
@@ -1620,28 +1605,15 @@ impl Gui {
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
-            // (stably by order, then far to near: the same order as a
-            // stable sort of the roots, sorting small keys instead)
-            let mut keys: Vec<(i64, f32, u32)> =
-                roots.iter().enumerate().map(|(i, r)| (r.order, r.dist, i as u32)).collect();
-            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-            let mut slots: Vec<Option<Root>> = roots.drain(..).map(Some).collect();
-            roots.extend(keys.iter().map(|k| slots[k.2 as usize].take().expect("each root once")));
+            roots.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| b.dist.total_cmp(&a.dist)));
         }
         drop(place);
 
-        // (No prepared discs: they only speed up small circles.)
-        let atlas = ctx.fonts(|f| f.font_image_size());
         // The renderer's reverse-Z projection: the depth the world GUI pass tests.
         let view_proj_rz = inp.cam.view_proj_reverse_z(rect);
-        let mut tess = Tessellator::new(
-            ctx.pixels_per_point(),
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
+        // (No prepared discs: they only speed up small circles; lazily initialized on cache miss.)
+        let mut tess: Option<Tessellator> = None;
         let mut out: Vec<Shape> = Vec::new();
-        let mut opaque_core_set: HashSet<Ref> = HashSet::new();
         // World GUI triangles in root order: each world root's own batches,
         // or a SurfaceGui reprojection job run after the loop (on several
         // threads when there are many vertices), appended in this order.
@@ -1731,7 +1703,8 @@ impl Gui {
                 rot: 0.0,
                 ..Default::default()
             };
-            if self.layout.insert(g, root_box) != Some(root_box) {
+            if self.layout.get(&g) != Some(&root_box) {
+                self.layout.insert(g, root_box);
                 self.layout_changed = true;
             }
             drawn_roots.push(g);
@@ -1802,11 +1775,8 @@ impl Gui {
                 } else if vfs_ok && screen_root {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
-                    let cached_hits_from = self.hits.len();
                     self.hits.extend(c.hits.iter().cloned());
-                    if root.is_core {
-                        record_opaque_core_hits(d, rect, &self.hits[cached_hits_from..], &mut opaque_core_set);
-                    }
+                    self.hits_gen = self.hits_gen.wrapping_add(1);
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -1969,6 +1939,7 @@ impl Gui {
                             z: 0,
                             turn: 0.0,
                             interactable: true,
+                            scroll_ancestor: None,
                         },
                     );
                     drop(walk_scope);
@@ -1999,7 +1970,7 @@ impl Gui {
                             replaying: 0,
                             table_cells: HashMap::new(),
                         };
-                        w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0, interactable: true });
+                        w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
                         let (items2, hits2, boxes2) = (std::mem::take(&mut w.items), std::mem::take(&mut w.hits), std::mem::take(&mut w.boxes));
                         self.memo_off = false;
                         self.no_cache = saved.0;
@@ -2015,8 +1986,16 @@ impl Gui {
                         if items.len() != items2.len() {
                             bad = Some(format!("{} / {} items", items.len(), items2.len()));
                         } else {
+                            let tess_ref = tess.get_or_insert_with(|| {
+                                Tessellator::new(
+                                    ctx.pixels_per_point(),
+                                    TessellationOptions::default(),
+                                    ctx.fonts(|f| f.font_image_size()),
+                                    Vec::new(),
+                                )
+                            });
                             for (i, (a, b)) in items.iter().zip(&items2).enumerate() {
-                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(&mut tess, a) != tess_of(&mut tess, b) {
+                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(tess_ref, a) != tess_of(tess_ref, b) {
                                     let path = |r: Ref| {
                                         let mut n = Vec::new();
                                         let mut c = r;
@@ -2030,7 +2009,7 @@ impl Gui {
                                         n.reverse();
                                         n.join(".")
                                     };
-                                    let (ta, tb) = (tess_of(&mut tess, a), tess_of(&mut tess, b));
+                                    let (ta, tb) = (tess_of(tess_ref, a), tess_of(tess_ref, b));
                                     bad = Some(format!(
                                         "item {i} by {} / {}: z {} {} seq {} {} clip {:?} {:?} verts {:?} / {:?}",
                                         path(a.by), path(b.by), a.z, b.z, a.seq, b.seq, a.clip, b.clip,
@@ -2040,7 +2019,7 @@ impl Gui {
                                 }
                             }
                         }
-                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.aff.same(&b.aff) && a.scrollbar == b.scrollbar;
+                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.aff.same(&b.aff) && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
                         if bad.is_none() && (hits.len() != hits2.len() || !hits.iter().zip(&hits2).all(|(a, b)| same_hit(a, b))) {
                             bad = Some(format!("hits {} / {}", hits.len(), hits2.len()));
                         }
@@ -2069,7 +2048,15 @@ impl Gui {
                         let kept = it.tess.get_or_init(|| {
                             let b = canvas_bounds(it)?;
                             let mut mesh = Mesh::default();
-                            tess.tessellate_shape(it.shape.clone(), &mut mesh);
+                            let tess_ref = tess.get_or_insert_with(|| {
+                                Tessellator::new(
+                                    ctx.pixels_per_point(),
+                                    TessellationOptions::default(),
+                                    ctx.fonts(|f| f.font_image_size()),
+                                    Vec::new(),
+                                )
+                            });
+                            tess_ref.tessellate_shape(it.shape.clone(), &mut mesh);
                             if mesh.is_empty() {
                                 return None;
                             }
@@ -2213,6 +2200,8 @@ impl Gui {
             triangle_counts[2] += n_out;
             drop(project_scope);
             let hit_scope = (!lhits.is_empty()).then(|| rustudio_core::bench::scope("gui_project_hits"));
+            let max_w = rect.width() * 0.95;
+            let max_h = rect.height() * 0.95;
             for h in if !inp.playing || root_active { &lhits[..] } else { &[] } {
                 let corners = [
                     h.rect.left_top(),
@@ -2226,6 +2215,25 @@ impl Gui {
                 let clip = h.clip.and_then(|c| {
                     project_quad([c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom()])
                 });
+                let opaque_core = if root.is_core && (h.painted || h.scrolling) && h.scrollbar.is_none() {
+                    let visible = boolp(d, h.r, "Visible", true);
+                    let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
+                    if visible && (h.scrolling || bg_alpha > 0.01) {
+                        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+                        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+                        for q in quad {
+                            min_x = min_x.min(q.x);
+                            max_x = max_x.max(q.x);
+                            min_y = min_y.min(q.y);
+                            max_y = max_y.max(q.y);
+                        }
+                        !(max_x - min_x >= max_w && max_y - min_y >= max_h)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 self.hits.push(Hit {
                     r: h.r,
                     quad,
@@ -2235,16 +2243,18 @@ impl Gui {
                     sink: h.sink,
                     active: h.active,
                     scrolling: h.scrolling,
+                    scroll_ancestor: h.scroll_ancestor,
                     page_layout: h.page_layout,
                     drag: h.drag,
                     painted: h.painted,
                     scrollbar: h.scrollbar,
+                    opaque_core,
                 });
             }
-            drop(hit_scope);
-            if root.is_core {
-                record_opaque_core_hits(d, rect, &self.hits[hits_from..], &mut opaque_core_set);
+            if self.hits.len() > hits_from {
+                self.hits_gen = self.hits_gen.wrapping_add(1);
             }
+            drop(hit_scope);
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
                 c.citems = citems;
@@ -2287,15 +2297,6 @@ impl Gui {
                         _ => "new or view changed".to_string(),
                     }
                 );
-            }
-        }
-        if !opaque_core_set.is_empty() {
-            let core_key = (self as *const Gui as usize, self.roots_doc);
-            if let Ok(mut map) = opaque_core_panels().lock() {
-                if map.len() > 32 && !map.contains_key(&core_key) {
-                    map.clear();
-                }
-                map.insert(core_key, opaque_core_set);
             }
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
@@ -2414,7 +2415,7 @@ impl Gui {
     /// consumes scroll / pointer input (an Active/sink object, ScrollingFrame, or UIPageLayout).
     pub fn sinks_wheel_at(&self, p: Pos2) -> bool {
         self.hits.iter().rev().any(|h| {
-            (h.sink || h.scrolling || h.page_layout.is_some())
+            (h.sink || h.scrolling || h.scroll_ancestor.is_some() || h.page_layout.is_some())
                 && point_in_quad(&h.quad, p)
                 && h.clip.is_none_or(|c| point_in_quad(&c, p))
         })
@@ -2423,20 +2424,14 @@ impl Gui {
     /// Whether `pos` lands on an interactive GUI control (`sink` or `ScrollingFrame`)
     /// or a visible, painted, non-fullscreen `CoreGui` panel with `bg_alpha > 0.01`.
     pub fn has_interactive_or_opaque_core_at(&self, pos: egui::Pos2) -> bool {
-        let guard = opaque_core_panels().lock().ok();
-        let core_key = (self as *const Gui as usize, self.roots_doc);
-        let core_set = guard.as_deref().and_then(|m| m.get(&core_key));
         self.hits.iter().rev().any(|h| {
             if !(point_in_quad(&h.quad, pos) && h.clip.is_none_or(|c| point_in_quad(&c, pos))) {
                 return false;
             }
-            if h.button || h.textbox || h.scrollbar.is_some() || h.drag || h.scrolling {
+            if h.button || h.textbox || h.scrollbar.is_some() || h.drag || h.scrolling || h.sink {
                 return true;
             }
-            if h.sink {
-                return true;
-            }
-            (h.painted || h.scrolling) && core_set.is_some_and(|s| s.contains(&h.r))
+            (h.painted || h.scrolling) && h.opaque_core
         })
     }
 
@@ -2618,7 +2613,10 @@ impl Gui {
                     let scroll = if dragging.is_some() {
                         None
                     } else {
-                        all_under[occlude_idx..].iter().rev().find(|h| h.scrolling).map(|h| h.r)
+                        under
+                            .iter()
+                            .rev()
+                            .find_map(|h| h.scrolling.then_some(h.r).or(h.scroll_ancestor))
                     };
                     if let Some(sf) = scroll {
                         // (a finger landing stops the canvas gliding)
@@ -2781,10 +2779,17 @@ impl Gui {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
+        let has_wheel_event = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO))
+        });
         let pointer_active = self.dragging.is_some()
             || self.scrollbar_drag.is_some()
             || self.pressed[0].is_some()
             || self.pressed[1].is_some()
+            || has_wheel_event
             || ctx.input(|i| {
                 i.pointer.primary_down()
                     || i.pointer.secondary_down()
@@ -2978,7 +2983,8 @@ impl Gui {
                             || (b == 1
                                 && (self.dragging.is_some()
                                     || self.scrollbar_drag.is_some()
-                                    || self.tb_selecting.is_some()));
+                                    || self.tb_selecting.is_some()
+                                    || super::share().adorn_hot));
                         if !had_active {
                             continue;
                         }
@@ -3238,7 +3244,10 @@ impl Gui {
             // Mouse activity hides the keyboard/gamepad selection cursor (matching Roblox).
             super::share().selection_visible = false;
         }
-        if any_wheel && resp.hovered() {
+        if any_wheel
+            && (self.pointer_override.is_some_and(|p| rect.contains(p))
+                || pointer.is_some_and(|p| ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)))
+        {
             // Every object under the pointer hears the notch (MouseWheelForward
             // / Backward and InputChanged with a MouseWheel InputObject).
             if wheel_y != 0.0 {
@@ -3262,12 +3271,16 @@ impl Gui {
                     }
                 }
             }
-            if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
+            if let Some(sf_r) = under
+                .iter()
+                .rev()
+                .find_map(|h| h.scrolling.then_some(h.r).or(h.scroll_ancestor))
+            {
                 if point_delta != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::ScrollDrag(sf.r, [-point_delta.x, -point_delta.y]));
+                    self.events.push(GuiEvent::ScrollDrag(sf_r, [-point_delta.x, -point_delta.y]));
                 }
                 if notch_wheel != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::Scroll(sf.r, [-notch_wheel.x, -notch_wheel.y]));
+                    self.events.push(GuiEvent::Scroll(sf_r, [-notch_wheel.x, -notch_wheel.y]));
                 }
                 took = true;
                 self.last_wheel_sunk = true;
@@ -3864,15 +3877,40 @@ impl Gui {
     /// (UIDragDetectors, scrollbars, and compact buttons/sliders) so touch input
     /// can route drags on them directly into `Mode::Press` instead of `Mode::Scroll`.
     pub fn direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.drag_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
         let mut out = Vec::new();
-        let scrolling_hits: Vec<&Hit> = self.hits.iter().filter(|h| h.scrolling).collect();
+        let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
+        let scrolling_hits: Vec<(&Hit, Rect)> = self
+            .hits
+            .iter()
+            .filter(|h| h.scrolling)
+            .map(|h| {
+                let mut sr = Rect::NOTHING;
+                for &p in &h.quad {
+                    sr.extend_with(p);
+                }
+                if let Some(c) = h.clip {
+                    let mut cr = Rect::NOTHING;
+                    for &p in &c {
+                        cr.extend_with(p);
+                    }
+                    sr = sr.intersect(cr);
+                }
+                (h, sr.intersect(clip_rect))
+            })
+            .collect();
         for h in &self.hits {
             if h.scrolling || h.textbox {
                 continue;
             }
             let is_slider_or_drag = h.drag || h.scrollbar.is_some();
-            let is_interactive = h.button || h.active;
-            if !is_slider_or_drag && !is_interactive {
+            let is_active_panel = !is_slider_or_drag && !h.button && h.active && h.painted;
+            if !is_slider_or_drag && !h.button && !is_active_panel {
                 continue;
             }
             let mut r = Rect::NOTHING;
@@ -3890,22 +3928,114 @@ impl Gui {
             if !r.is_positive() {
                 continue;
             }
-            if !is_slider_or_drag && !scrolling_hits.is_empty() {
-                let inside_scroll = scrolling_hits.iter().any(|sf| {
-                    point_in_quad(&sf.quad, r.center())
-                        && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
-                });
+            if !is_slider_or_drag {
+                let inside_scroll = h.scroll_ancestor.is_some()
+                    || (!scrolling_hits.is_empty()
+                        && scrolling_hits.iter().any(|(sf, _)| {
+                            point_in_quad(&sf.quad, r.center())
+                                && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
+                        }));
                 if inside_scroll {
                     continue;
+                }
+                if is_active_panel {
+                    if r.width() * r.height() > clip_area * 0.65 {
+                        continue;
+                    }
+                    if scrolling_hits.iter().any(|(_, sr)| sr.is_positive() && sr.intersects(r)) {
+                        continue;
+                    }
                 }
             }
             out.push(r);
         }
+        *self.drag_rects_cache.borrow_mut() = Some((key, out.clone()));
+        out
+    }
+
+    pub fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.core_drag_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
+        let mut out = self.direct_drag_rects(clip_rect);
+        if !self.hits.iter().any(|h| h.opaque_core) {
+            *self.core_drag_rects_cache.borrow_mut() = Some((key, out.clone()));
+            return out;
+        }
+        let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
+        let scrolling_hits: Vec<(&Hit, Rect)> = self
+            .hits
+            .iter()
+            .filter(|h| h.scrolling)
+            .map(|h| {
+                let mut sr = Rect::NOTHING;
+                for &p in &h.quad {
+                    sr.extend_with(p);
+                }
+                if let Some(c) = h.clip {
+                    let mut cr = Rect::NOTHING;
+                    for &p in &c {
+                        cr.extend_with(p);
+                    }
+                    sr = sr.intersect(cr);
+                }
+                (h, sr.intersect(clip_rect))
+            })
+            .collect();
+        for h in &self.hits {
+            if h.scrolling
+                || h.textbox
+                || h.drag
+                || h.scrollbar.is_some()
+                || h.button
+                || (h.active && h.painted)
+            {
+                continue;
+            }
+            if !h.painted || !h.opaque_core {
+                continue;
+            }
+            let mut r = Rect::NOTHING;
+            for &p in &h.quad {
+                r.extend_with(p);
+            }
+            if let Some(c) = h.clip {
+                let mut cr = Rect::NOTHING;
+                for &p in &c {
+                    cr.extend_with(p);
+                }
+                r = r.intersect(cr);
+            }
+            r = r.intersect(clip_rect);
+            if !r.is_positive() || r.width() * r.height() > clip_area * 0.65 {
+                continue;
+            }
+            let overlaps_scroll = h.scroll_ancestor.is_some()
+                || scrolling_hits.iter().any(|(sf, sr)| {
+                    (sr.is_positive() && sr.intersects(r))
+                        || (point_in_quad(&sf.quad, r.center())
+                            && sf.clip.is_none_or(|c| point_in_quad(&c, r.center())))
+                });
+            if overlaps_scroll {
+                continue;
+            }
+            out.push(r);
+        }
+        *self.core_drag_rects_cache.borrow_mut() = Some((key, out.clone()));
         out
     }
 
     /// Screen-space bounding rects of visible `ScrollingFrame`s (clipped to `clip_rect`).
     pub fn scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.scroll_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
         let mut out = Vec::new();
         for h in &self.hits {
             if !h.scrolling || h.scrollbar.is_some() {
@@ -3927,6 +4057,7 @@ impl Gui {
                 out.push(r);
             }
         }
+        *self.scroll_rects_cache.borrow_mut() = Some((key, out.clone()));
         out
     }
 }
@@ -3998,16 +4129,9 @@ fn place_3d(
     };
     let (base, half_ext) = if doc::is_a(&host_class, "BasePart") {
         (part_position(host)?, part_half(host))
-    } else if host_class == "Attachment" {
-        let pxf = xform_of(d, d.dom.get_by_ref(host)?.parent())?;
-        let cf = match d.prop(host, "CFrame") {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
-        (pxf.apply(cf.pos), Vec3::ZERO)
+    } else if doc::is_a(&host_class, "Attachment") {
+        let xf = rustudio_core::attachment::world(d, host, host_class == "Bone")?;
+        (xf.pos, Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
         (*model_centers.entry(host).or_insert_with(|| {
             let mut lo = Vec3::splat(f32::INFINITY);
@@ -4801,10 +4925,12 @@ mod touch_scroll_tests {
             sink: button,
             active: button,
             scrolling,
+            scroll_ancestor: None,
             page_layout: None,
             drag: false,
             painted: true,
             scrollbar: None,
+            opaque_core: false,
         }
     }
 
@@ -4947,5 +5073,179 @@ mod device_emulator_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_drag_rects_tests {
+    use super::*;
+
+    fn mk_hit(r: Ref, rect: Rect) -> Hit {
+        Hit {
+            r,
+            quad: [
+                Pos2::new(rect.min.x, rect.min.y),
+                Pos2::new(rect.max.x, rect.min.y),
+                Pos2::new(rect.max.x, rect.max.y),
+                Pos2::new(rect.min.x, rect.max.y),
+            ],
+            clip: None,
+            button: false,
+            textbox: false,
+            sink: false,
+            active: false,
+            scrolling: false,
+            scroll_ancestor: None,
+            page_layout: None,
+            drag: false,
+            painted: true,
+            scrollbar: None,
+            opaque_core: false,
+        }
+    }
+
+    #[test]
+    fn excludes_active_only_container_frames_and_keeps_buttons_scrollbars_draggables() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let container_rect = vp;
+        let btn_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(100.0, 40.0));
+        let drag_rect = Rect::from_min_size(Pos2::new(160.0, 20.0), egui::vec2(80.0, 80.0));
+        let sb_rect = Rect::from_min_size(Pos2::new(780.0, 50.0), egui::vec2(12.0, 120.0));
+
+        let mut container = mk_hit(Ref::new(), container_rect);
+        container.active = true;
+        container.sink = true;
+
+        let mut btn = mk_hit(Ref::new(), btn_rect);
+        btn.button = true;
+        btn.active = true;
+
+        let mut draggable = mk_hit(Ref::new(), drag_rect);
+        draggable.drag = true;
+
+        let mut scrollbar = mk_hit(Ref::new(), sb_rect);
+        scrollbar.scrollbar = Some(ScrollBarHit {
+            vertical: true,
+            max_scroll: 400.0,
+            track_travel: 200.0,
+            thumb_len: 120.0,
+            current_cp: 0.0,
+        });
+
+        let mut gui = Gui::default();
+        gui.hits.extend([container, btn, draggable, scrollbar]);
+
+        let rects = gui.direct_drag_rects(vp);
+        assert!(
+            !rects.contains(&container_rect),
+            "Active-only container Frame must not hijack direct_drag_rects"
+        );
+        assert_eq!(rects, vec![btn_rect, drag_rect, sb_rect]);
+    }
+
+    #[test]
+    fn mouse_wheel_over_child_button_bubbles_to_scrolling_frame() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let sf = Ref::new();
+        let btn = Ref::new();
+
+        let mut sf_hit = mk_hit(sf, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        sf_hit.scrolling = true;
+        sf_hit.active = true;
+        sf_hit.sink = true;
+
+        let mut btn_hit = mk_hit(btn, Rect::from_min_size(Pos2::new(30.0, 30.0), egui::vec2(160.0, 40.0)));
+        btn_hit.button = true;
+        btn_hit.active = true;
+        btn_hit.sink = true;
+        btn_hit.scroll_ancestor = Some(sf);
+
+        let mut gui = Gui::default();
+        gui.hits.extend([sf_hit, btn_hit]);
+        gui.pointer_override = Some(Pos2::new(80.0, 50.0));
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(vp);
+        raw.events.push(egui::Event::PointerMoved(Pos2::new(80.0, 50.0)));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = ui.interact(vp, ui.id().with("vp"), egui::Sense::click_and_drag());
+            let took = gui.input(ui.ctx(), &resp, vp);
+            assert!(took, "mouse wheel over child button must be consumed by ScrollingFrame");
+        });
+        out.textures_delta.clear();
+
+        assert!(gui.wheel_sunk(), "wheel_sunk must be true");
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Scroll(r, [_, dy]) if *r == sf && *dy > 0.0)),
+            "expected GuiEvent::Scroll on enclosing ScrollingFrame, got {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn touch_drag_over_active_frame_and_button_inside_scrolling_frame_bubbles_scroll() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let sf = Ref::new();
+        let card = Ref::new();
+        let btn = Ref::new();
+        let modal = Ref::new();
+
+        let mut sf_hit = mk_hit(sf, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        sf_hit.scrolling = true;
+
+        // Active child Frame inside ScrollingFrame (must NOT block scroll bubbling).
+        let mut card_hit = mk_hit(card, Rect::from_min_size(Pos2::new(30.0, 30.0), egui::vec2(180.0, 60.0)));
+        card_hit.active = true;
+        card_hit.sink = true;
+        card_hit.scroll_ancestor = Some(sf);
+
+        let mut btn_hit = mk_hit(btn, Rect::from_min_size(Pos2::new(40.0, 40.0), egui::vec2(120.0, 40.0)));
+        btn_hit.button = true;
+        btn_hit.active = true;
+        btn_hit.sink = true;
+        btn_hit.scroll_ancestor = Some(sf);
+
+        let mut gui = Gui::default();
+        gui.hits.extend([sf_hit.clone(), card_hit, btn_hit]);
+
+        // Dragging on the child button inside the Active Frame must scroll the enclosing ScrollingFrame.
+        let t = |state: TouchState, x: f32, y: f32| GuiTouch { id: 7, state, pos: Pos2::new(x, y) };
+        gui.touch_input(&[t(TouchState::Begin, 80.0, 55.0)], vp);
+        gui.touch_input(&[t(TouchState::Change, 80.0, 30.0)], vp);
+        gui.touch_input(&[t(TouchState::End, 80.0, 30.0)], vp);
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(r, [_, dy]) if *r == sf && *dy > 0.0)),
+            "expected ScrollDrag on enclosing ScrollingFrame, got {:?}",
+            gui.events
+        );
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
+            "dragging to scroll must not fire button click"
+        );
+
+        // A modal Active Frame NOT inside the ScrollingFrame (scroll_ancestor = None) still blocks background scroll.
+        let mut modal_hit = mk_hit(modal, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        modal_hit.active = true;
+        modal_hit.sink = true;
+        gui.hits.clear();
+        gui.events.clear();
+        gui.hits.extend([sf_hit, modal_hit]);
+
+        gui.touch_input(&[t(TouchState::Begin, 80.0, 55.0)], vp);
+        gui.touch_input(&[t(TouchState::Change, 80.0, 30.0)], vp);
+        gui.touch_input(&[t(TouchState::End, 80.0, 30.0)], vp);
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..))),
+            "modal Active Frame outside ScrollingFrame must block background scroll: {:?}",
+            gui.events
+        );
     }
 }

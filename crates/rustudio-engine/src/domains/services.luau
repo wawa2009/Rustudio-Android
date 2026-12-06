@@ -381,7 +381,7 @@ function M.on_sim_step(dt)
 	run_binds(binds.sim, dt)
 end
 
-local function bind(self, kind, fname, fn, freq, priority)
+local function bind(self, kind, fname, fn, freq, priority, name)
 	if type(fn) ~= "function" then
 		fail(string.format("Unable to cast %s to Function", if fn == nil then "nil" elseif type(fn) == "number" then "double" else type(fn)))
 	end
@@ -416,14 +416,43 @@ local function bind(self, kind, fname, fn, freq, priority)
 	-- The returned connection is a real one (on a private signal): its
 	-- Disconnect / Connected are the bind's.
 	local conn = __rs_new_signal(self, "__svc_bind" .. bind_seq):Connect(fn)
-	local b = { fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn }
+	local b = { name = name, fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn }
 	local list = binds[kind]
+	if name ~= nil then
+		for i = #list, 1, -1 do
+			if list[i].name == name then
+				if list[i].conn and list[i].conn.Connected then
+					list[i].conn:Disconnect()
+				end
+				table.remove(list, i)
+			end
+		end
+	end
 	table.insert(list, b)
 	sort_binds(list)
 	return conn
 end
-function M.BindToSimulation(self, fn, freq, priority) return bind(self, "sim", "BindToSimulation", fn, freq, priority) end
-function M.BindToAnimation(self, fn, freq, priority) return bind(self, "anim", "BindToAnimation", fn, freq, priority) end
+function M.BindToSimulation(self, a1, a2, a3)
+	if type(a1) == "string" then
+		return bind(self, "sim", "BindToSimulation", a3, nil, a2, a1)
+	end
+	return bind(self, "sim", "BindToSimulation", a1, a2, a3, nil)
+end
+function M.UnbindFromSimulation(self, name)
+	if type(name) ~= "string" then
+		fail("Unable to cast " .. typeof(name) .. " to string")
+	end
+	local list = binds.sim
+	for i = #list, 1, -1 do
+		if list[i].name == name then
+			if list[i].conn and list[i].conn.Connected then
+				list[i].conn:Disconnect()
+			end
+			table.remove(list, i)
+		end
+	end
+end
+function M.BindToAnimation(self, fn, freq, priority) return bind(self, "anim", "BindToAnimation", fn, freq, priority, nil) end
 
 ----------------------------------------------------------- TweenService.SmoothDamp
 -- Studio's own (from Studio, scalar / vector /

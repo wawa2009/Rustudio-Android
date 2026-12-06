@@ -104,6 +104,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Show Diagnostics Bar"),
     ("Studio", "Show plus button on hover in Explorer"),
     ("Studio", "AutoUpdateEnabled"),
+    ("Studio", "Enable Autocomplete"),
     ("Studio", "Tab Width"),
     ("Studio", "Indent Using Spaces"),
     ("Studio", "Script Editor Color Preset"),
@@ -231,6 +232,10 @@ fn default_dir(name: &str) -> String {
 /// Index of (class, member) in DEFS.
 pub fn index(class: &str, prop: &str) -> Option<usize> {
     static IDX: OnceLock<HashMap<(&'static str, &'static str), usize>> = OnceLock::new();
+    let (class, prop) = match (class, prop) {
+        ("Script Editor", "Autocomplete") => ("Studio", "Enable Autocomplete"),
+        other => other,
+    };
     IDX.get_or_init(|| DEFS.iter().enumerate().map(|(i, d)| ((d.class, d.prop), i)).collect())
         .get(&(class, prop))
         .copied()
@@ -2123,6 +2128,11 @@ impl Dialog {
                                 });
                             if let Some(n) = picked {
                                 rs::set_choice(o.key, items[n].0, items[0].0);
+                                if o.key == "present" {
+                                    eframe::egui_wgpu::winit::set_runtime_present_mode(
+                                        crate::offscreen::present_mode(false),
+                                    );
+                                }
                             }
                         }
                         (OptKind::Path, Shown::Path(path)) => {

@@ -128,11 +128,11 @@ impl Game {
     /// and an unanchored HumanoidRootPart, alive, not the player's character.
     fn npc_scan(&mut self) {
         let Some(ws) = self.doc.workspace() else { return };
-        let mine = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+        let mine = self.play.as_ref().map(|s| s.all_character_models()).unwrap_or_default();
         let doc = &self.doc;
         let drivable = |h: Ref| -> Option<(Ref, Ref, Ref)> {
             let model = doc.dom.get_by_ref(h)?.parent();
-            if Some(model) == mine || !doc.class_of(model).is_some_and(|c| c == "Model") {
+            if mine.contains(&model) || !doc.class_of(model).is_some_and(|c| c == "Model") {
                 return None;
             }
             let root = doc.find_named(model, "HumanoidRootPart")?;
@@ -252,7 +252,7 @@ impl Game {
             };
             if rustudio_physics::physics::hum_debug() {
                 let name = |r: Ref| self.doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
-                eprintln!("HUMDBG npc added: {} {:?} at {:?} (player's character: {:?})", name(model), model, rustudio_render::scene::xform_of(&self.doc, root).map(|x| x.pos), mine.map(name));
+                eprintln!("HUMDBG npc added: {} {:?} at {:?} (player characters: {:?})", name(model), model, rustudio_render::scene::xform_of(&self.doc, root).map(|x| x.pos), mine.iter().copied().map(name).collect::<Vec<_>>());
             }
             if let Some(s) = self.play.as_mut() {
                 // Out of the general assemblies: the character is one body
@@ -306,9 +306,14 @@ impl Game {
         {
             let kept = rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id);
             let s = self.play.as_mut().expect("playing");
-            let server: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| kept.contains(&n.root)).map(|(m, _)| *m).collect();
-            let client = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
-            s.physics.set_ownership_split(client, &server);
+            let mut server: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| kept.contains(&n.root)).map(|(m, _)| *m).collect();
+            if s.server_authority {
+                server.extend(s.live_character_models());
+                s.physics.set_ownership_split(None, &server);
+            } else {
+                let client = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
+                s.physics.set_ownership_split(client, &server);
+            }
         }
         let workspace = self.doc.workspace();
         // Build bodies and apply script teleports before taking the frame's
@@ -541,12 +546,24 @@ impl Game {
                 }
             }
         }
-        for humanoid in jump_spent {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+        if !jump_spent.is_empty() {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    for &humanoid in &jump_spent {
+                        rt.apply_prop(humanoid, "Jump", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            for humanoid in jump_spent {
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(humanoid, ustr("Jump"));
+                }
+                self.record(RepOp::Prop(humanoid, "Jump".into()));
             }
-            self.doc.mark_prop(humanoid, ustr("Jump"));
-            self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
     }
 
@@ -558,6 +575,7 @@ impl Game {
     fn npc_journal(&mut self) {
         let marks = self.doc.marks_for(doc::Reader::Npcs);
         let Some(s) = self.play.as_mut() else { return };
+        let mine = s.all_character_models();
         let npcs = &mut s.npcs;
         // The scan's Humanoids: new ones arrive by tree changes.
         npcs.cands_pos = self.doc.journal_end();
@@ -575,7 +593,6 @@ impl Game {
         let mut dirty: Vec<Ref> = Vec::new();
         // The player's character: something put in it (a part welded on, an
         // accessory) gets carried by its rig too (Rig::refresh_attached).
-        let mine = s.character.as_ref().map(|c| c.model);
         let mut mine_dirty = matches!(marks, doc::Marks::All);
         match marks {
             doc::Marks::All => dirty.extend(npcs.by_model.keys().copied()),
@@ -611,7 +628,7 @@ impl Game {
                                     if npcs.by_model.contains_key(&cur) {
                                         dirty.push(cur);
                                     }
-                                    if Some(cur) == mine {
+                                    if mine.contains(&cur) {
                                         mine_dirty = true;
                                     }
                                     cur = i.parent();
@@ -623,21 +640,17 @@ impl Game {
             }
         }
         if mine_dirty {
-            if let Some(ch) = s.character.as_mut().filter(|c| self.doc.exists(c.model)) {
+            let mut refresh_char = |ch: &mut Character, physics: &mut PlayPhysics| {
+                if !self.doc.exists(ch.model) {
+                    return;
+                }
                 ch.rig.refresh_attached(&self.doc, ch.model);
-                // A part welded on since spawn joins the character's assembly
-                // (Roblox moves it as one body with it): out of the loose
-                // simulation, as the spawn's parts are. Left there, it was
-                // simulated on its own as well and fell away from the body (an
-                // accessory's welded copy was destroyed below
-                // FallenPartsDestroyHeight while its original stayed hidden).
-                // A part that leaves the character goes back to the loose simulation.
                 if !ch.dead {
                     let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
                     let mut changed: Vec<Ref> = Vec::new();
                     for r in &now {
-                        if !s.physics.skip.contains(r) {
-                            s.physics.skip.insert(*r);
+                        if !physics.skip.contains(r) {
+                            physics.skip.insert(*r);
                             ch.carried.insert(*r);
                             changed.push(*r);
                         }
@@ -645,14 +658,22 @@ impl Game {
                     let gone: Vec<Ref> = ch.carried.iter().copied().filter(|r| !now.contains(r) && !self.doc.is_ancestor(ch.model, *r)).collect();
                     for r in gone {
                         ch.carried.remove(&r);
-                        s.physics.skip.remove(&r);
+                        physics.skip.remove(&r);
                         if self.doc.exists(r) {
                             changed.push(r);
                         }
                     }
                     if !changed.is_empty() {
-                        s.physics.refresh(changed);
+                        physics.refresh(changed);
                     }
+                }
+            };
+            if let Some(ch) = s.character.as_mut() {
+                refresh_char(ch, &mut s.physics);
+            }
+            for client in s.clients.iter_mut().flatten() {
+                if let Some(ch) = client.character.as_mut() {
+                    refresh_char(ch, &mut s.physics);
                 }
             }
         }
@@ -670,9 +691,7 @@ impl Game {
     pub(super) fn server_pose_rigs(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let mut skip: rustc_hash::FxHashSet<Ref> = s.npcs.by_model.keys().copied().collect();
-        if let Some(c) = &s.character {
-            skip.insert(c.model);
-        }
+        skip.extend(s.all_character_models());
         s.server_joints.solve_server_rigs(&mut self.doc, &skip);
     }
 
@@ -707,6 +726,11 @@ impl Game {
     /// After the world steps: each character's pose in both DataModels and
     /// its FloorMaterial.
     pub(super) fn npc_post(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            for npc in s.npcs.by_model.values_mut() {
+                npc.rig.refresh_bone_attachments(&self.doc);
+            }
+        }
         let Some(s) = self.play.as_ref() else { return };
         let fallen_height = s.physics.fallen_height;
         let poses = {
@@ -742,15 +766,22 @@ impl Game {
                 n.floor_material = floor;
                 floor
             });
-            if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
-            }
+            s.write_pose_all_clients(&pose);
             rig::write_pose(&mut self.doc, &pose, None);
             if let Some(m) = floor_changed {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                    inst.properties.insert(ustr("FloorMaterial"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m)));
+                let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
+                let set = self
+                    .with_side(Side::Server, |rt, _, _| {
+                        rt.apply_prop(humanoid, "FloorMaterial", v.clone());
+                        rt.dispatch();
+                    })
+                    .is_some();
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("FloorMaterial"), v);
+                    }
+                    self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
                 }
-                self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
                 self.record(RepOp::Prop(humanoid, "FloorMaterial".into()));
             }
             // Fell out of the world: Studio destroys what falls past

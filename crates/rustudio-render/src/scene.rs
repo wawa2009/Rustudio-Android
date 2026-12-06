@@ -430,7 +430,6 @@ fn style_prop(name: &str) -> bool {
             | "Color3uint8"
             | "BrickColor"
             | "Reflectance"
-            | "Material"
             | "CastShadow"
     )
 }
@@ -757,6 +756,25 @@ impl Scene {
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
+        let material_service_changed = marks.iter().any(|m| match *m {
+            doc::Mark::Prop(r, _) => doc
+                .class_any(r)
+                .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant")),
+            doc::Mark::Tree(r) => {
+                doc.class_any(r)
+                    .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant"))
+                    || doc.subtree(r).into_iter().any(|d| {
+                        doc.class_any(d).is_some_and(|c| {
+                            matches!(c.as_str(), "MaterialService" | "MaterialVariant")
+                        })
+                    })
+            }
+        });
+        if material_service_changed {
+            self.rebuild(doc);
+            self.terrain_dirty = true;
+            return;
+        }
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
@@ -869,11 +887,7 @@ impl Scene {
         if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
-                if p.skinned
-                    || (p.mesh_asset.is_some()
-                        && doc.class_of(p.r).is_some_and(|c| c == "MeshPart")
-                        && crate::skin::has_bones(doc, p.r))
-                {
+                if p.skinned || crate::skin::has_bones(doc, p.r) {
                     full.insert(p.r);
                 }
             }
@@ -979,6 +993,7 @@ impl Scene {
                     ];
                     p.draw.alpha = alpha;
                     p.draw.reflectance = reflectance;
+                    p.draw.cast_shadow = cast_shadow;
                     p.draw.material = material;
                     p.draw.material_id = material_id;
                     if wants_light {
@@ -1586,7 +1601,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     } else {
         0
     };
-    let skin_deps = (class == "MeshPart")
+    let skin_deps = (class == "MeshPart" || mesh_asset.is_some() || crate::skin::has_bones(doc, r))
         .then(|| crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str())));
     Some(ScenePart {
         layer: None,
@@ -1607,12 +1622,12 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
         skinned: skin_deps.as_ref().is_some_and(|d| !d.is_empty()),
-        deps: if class == "MeshPart" {
+        deps: {
             let mut deps = deps;
-            deps.extend(skin_deps.unwrap_or_default());
-            // The body part that draws a fitted garment redraws when the
-            // other body parts move (the garment is skinned to them, wrap.rs).
-            if crate::wrap::draws_garment(doc, inst.parent(), r) {
+            if let Some(sd) = skin_deps {
+                deps.extend(sd);
+            }
+            if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
                 if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
                     for c in m.children() {
                         if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
@@ -1621,8 +1636,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                     }
                 }
             }
-            deps
-        } else {
             deps
         },
         draw_offset,
@@ -2049,5 +2062,98 @@ mod tests {
             deformed[67 * 3],
             expected_67
         );
+    }
+
+    #[test]
+    fn glass_transparency_and_material_updates_in_edit_and_playtest() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("GlassPane")
+                .with_property("Material", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1568)))
+                .with_property("Transparency", Variant::Float32(0.0)),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+
+        let sp = scene.get(part).expect("glass part in scene");
+        assert_eq!(sp.draw.material, 3.0);
+        assert_eq!(sp.draw.material_id, 1568);
+        assert!((sp.draw.alpha - 1.0).abs() < 1e-5);
+        let gen0 = scene.glass_generation;
+
+        // Dynamic Transparency changes (0.0 -> 0.5 -> 0.8 -> 0.0 -> 1.0) during Playtest/Edit
+        let set_trans = |doc: &mut Document, t: f32| {
+            doc.dom
+                .get_by_ref_mut(part)
+                .unwrap()
+                .properties
+                .insert(rbx_dom_weak::ustr("Transparency"), Variant::Float32(t));
+            doc.mark_prop(part, rbx_dom_weak::ustr("Transparency"));
+        };
+
+        // 0.0 -> 0.5 crosses the opaque/see-through boundary and bumps glass_generation.
+        set_trans(&mut doc, 0.5);
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert_eq!(sp.draw.material_id, 1568);
+        assert!((sp.draw.alpha - 0.5).abs() < 1e-5);
+        assert_ne!(scene.glass_generation, gen0);
+        let gen1 = scene.glass_generation;
+
+        // 0.5 -> 0.8 stays see-through and updates alpha in place.
+        set_trans(&mut doc, 0.8);
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert!((sp.draw.alpha - 0.2).abs() < 1e-5);
+        assert_eq!(scene.glass_generation, gen1);
+
+        // 0.8 -> 0.0 returns to opaque and bumps glass_generation.
+        set_trans(&mut doc, 0.0);
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.restyled.contains(&part));
+        let sp = scene.get(part).unwrap();
+        assert_eq!(sp.draw.material, 3.0);
+        assert!((sp.draw.alpha - 1.0).abs() < 1e-5);
+        assert_ne!(scene.glass_generation, gen1);
+
+        // Changing Material (e.g. Plastic -> Glass) must emit `changed` (not `restyled`)
+        // so the viewport re-resolves material textures and shading kind.
+        let part2 = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("DynamicMat")
+                .with_property("Material", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(272)))
+                .with_property("Transparency", Variant::Float32(0.5)),
+        );
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+        doc.dom
+            .get_by_ref_mut(part2)
+            .unwrap()
+            .properties
+            .insert(
+                rbx_dom_weak::ustr("Material"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1568)),
+            );
+        doc.mark_prop(part2, rbx_dom_weak::ustr("Material"));
+        scene.sync(&mut doc);
+        let ch = scene.take_changes();
+        assert!(ch.changed.contains(&part2), "Material change must trigger full draw re-resolution");
+        assert!(!ch.restyled.contains(&part2));
+        let sp2 = scene.get(part2).unwrap();
+        assert_eq!(sp2.draw.material, 3.0);
+        assert_eq!(sp2.draw.material_id, 1568);
+        assert!((sp2.draw.alpha - 0.5).abs() < 1e-5);
     }
 }

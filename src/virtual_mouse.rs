@@ -240,10 +240,13 @@ impl VirtualMousePad {
         self.sync_buttons();
     }
 
-    fn sync_soft_cursor(&mut self, active: bool) {
+    fn sync_soft_cursor(&mut self, active: bool) -> bool {
         if self.soft_cursor_on != active {
             self.soft_cursor_on = active;
             set_soft_virtual_mouse(active);
+            true
+        } else {
+            false
         }
     }
 
@@ -400,6 +403,7 @@ impl VirtualMousePad {
         }
         self.pill_touch = None;
         self.pill_pressed = false;
+        self.sync_soft_cursor(true);
         let Some(pad_rect) = zones.virtual_mouse_pad.or(self.pad_rect) else {
             return;
         };
@@ -846,7 +850,9 @@ impl VirtualMousePad {
             return;
         }
 
-        self.sync_soft_cursor(true);
+        if self.sync_soft_cursor(true) {
+            ctx.request_repaint();
+        }
         self.pill_rect = None;
         zones.virtual_mouse_pill = None;
 

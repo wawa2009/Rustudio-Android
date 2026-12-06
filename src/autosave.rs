@@ -153,6 +153,11 @@ pub fn write_recovery(key: &RecoveryKey, bytes: &[u8], meta: &RecoveryMeta) -> s
         return Err(e);
     }
 
+    write_meta_atomic(key, seq, meta);
+    Ok(())
+}
+
+fn write_meta_atomic(key: &RecoveryKey, seq: u64, meta: &RecoveryMeta) {
     if let Ok(json) = serde_json::to_string_pretty(meta) {
         let tmp_meta = key.tmp_meta_path(seq);
         let dst_meta = key.meta_path();
@@ -171,6 +176,47 @@ pub fn write_recovery(key: &RecoveryKey, bytes: &[u8], meta: &RecoveryMeta) -> s
             let _ = std::fs::remove_file(&tmp_meta);
         }
     }
+}
+
+pub fn write_recovery_dom(
+    key: &RecoveryKey,
+    mut dom: rbx_dom_weak::WeakDom,
+    roots: Vec<rbx_dom_weak::types::Ref>,
+    meta: &RecoveryMeta,
+) -> std::io::Result<()> {
+    rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = dir();
+    std::fs::create_dir_all(&root)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_rbxl = key.tmp_rbxl_path(seq);
+    let dst_rbxl = key.rbxl_path();
+    let write_res: std::io::Result<std::fs::File> = (|| {
+        let file = std::fs::File::create(&tmp_rbxl)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        rbx_binary::to_writer(&mut writer, &dom, &roots)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        writer.into_inner().map_err(|e| e.into_error())
+    })();
+    drop(dom);
+    rustudio_core::heap::trim();
+    let file = match write_res {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_rbxl);
+            return Err(e);
+        }
+    };
+    if let Err(e) = file.sync_all() {
+        let _ = std::fs::remove_file(&tmp_rbxl);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp_rbxl, &dst_rbxl) {
+        let _ = std::fs::remove_file(&tmp_rbxl);
+        return Err(e);
+    }
+    write_meta_atomic(key, seq, meta);
     Ok(())
 }
 
@@ -271,40 +317,37 @@ impl AutoSaveState {
         self.last_attempt = Instant::now();
     }
 
-    /// Periodic per-frame tick (called from `RustudioApp::frame()`).
-    /// Serializes dirty places and writes recovery files on a background thread.
     pub fn tick(&mut self, doc: &Document, playing: bool) {
-        if !rustudio_core::rustudio_settings::autosave_enabled() {
-            return;
-        }
         if playing || self.pending_recovery.is_some() || !doc.dirty() {
             return;
         }
+        if self.in_flight.load(Ordering::Acquire) {
+            return;
+        }
         if (doc.id, doc.revision) == self.last_saved_tuple() {
+            return;
+        }
+        if !rustudio_core::rustudio_settings::autosave_enabled() {
             return;
         }
         let interval = Duration::from_secs(rustudio_core::rustudio_settings::autosave_interval_secs());
         if self.last_attempt.elapsed() < interval {
             return;
         }
-        if self.in_flight.load(Ordering::Acquire) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
 
         self.last_attempt = Instant::now();
-        let bytes = match doc.encode_all(false) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("autosave: encode failed: {e}");
-                return;
-            }
-        };
-
+        let (dom, roots) = doc.save_snapshot_raw();
         let key = RecoveryKey::for_doc(doc);
         let meta = RecoveryMeta::for_doc(doc);
         let doc_id = doc.id;
         let doc_rev = doc.revision;
-        self.in_flight.store(true, Ordering::Release);
 
         let in_flight = Arc::clone(&self.in_flight);
         let last_saved = Arc::clone(&self.last_saved);
@@ -312,7 +355,7 @@ impl AutoSaveState {
             .name("autosave".into())
             .spawn(move || {
                 let _clear = ClearOnDrop(in_flight);
-                match write_recovery(&key, &bytes, &meta) {
+                match write_recovery_dom(&key, dom, roots, &meta) {
                     Ok(()) => {
                         *last_saved.lock().unwrap_or_else(|e| e.into_inner()) = (doc_id, doc_rev);
                     }
@@ -326,7 +369,6 @@ impl AutoSaveState {
         }
     }
 
-    /// Synchronous flush for lifecycle pause / Android `eframe::App::save()`.
     pub fn flush_sync(&mut self, doc: &Document, playing: bool) {
         if !rustudio_core::rustudio_settings::autosave_enabled() {
             return;
@@ -343,14 +385,12 @@ impl AutoSaveState {
         if (doc.id, doc.revision) == self.last_saved_tuple() {
             return;
         }
-        if let Ok(bytes) = doc.encode_all(false) {
-            let key = RecoveryKey::for_doc(doc);
-            let meta = RecoveryMeta::for_doc(doc);
-            if write_recovery(&key, &bytes, &meta).is_ok() {
-                *self.last_saved.lock().unwrap_or_else(|e| e.into_inner()) =
-                    (doc.id, doc.revision);
-                self.last_attempt = Instant::now();
-            }
+        let (dom, roots) = doc.save_snapshot_raw();
+        let key = RecoveryKey::for_doc(doc);
+        let meta = RecoveryMeta::for_doc(doc);
+        if write_recovery_dom(&key, dom, roots, &meta).is_ok() {
+            *self.last_saved.lock().unwrap_or_else(|e| e.into_inner()) = (doc.id, doc.revision);
+            self.last_attempt = Instant::now();
         }
     }
 
@@ -564,5 +604,83 @@ impl Editor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_recovery_dom_round_trips_without_tmp_leftovers() {
+        let mut doc = Document::new_place();
+        doc.title = "RoundTripPlace".to_string();
+        doc.revision = doc.revision.max(1) + 1;
+        doc.mark_saved_at(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key = RecoveryKey::Local(PathBuf::from(format!(
+            "autosave_unit_test_{}_{}.rbxl",
+            std::process::id(),
+            seq
+        )));
+        clear_recovery(&key);
+
+        let (dom, roots) = doc.save_snapshot_raw();
+        let meta = RecoveryMeta::for_doc(&doc);
+        write_recovery_dom(&key, dom, roots, &meta).expect("write_recovery_dom failed");
+
+        let (rbxl_path, loaded_meta) = find_recovery(&key).expect("recovery not found");
+        let loaded_meta = loaded_meta.expect("meta not found");
+        assert_eq!(loaded_meta.title, "RoundTripPlace");
+        assert_eq!(loaded_meta.revision, doc.revision);
+
+        let bytes = std::fs::read(&rbxl_path).expect("read rbxl failed");
+        let decoded = Document::from_place_bytes(&bytes, "RoundTripPlace".to_string())
+            .expect("decode rbxl failed");
+        assert!(decoded.dom.descendants().count() > 0);
+
+        let stem = key.stem();
+        let prefix = format!("{stem}.");
+        let leftover_tmps: Vec<PathBuf> = std::fs::read_dir(dir())
+            .expect("read_dir failed")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        clear_recovery(&key);
+    }
+
+    #[test]
+    fn tick_respects_dirty_playing_and_in_flight_guards() {
+        let mut doc = Document::new_place();
+        doc.revision = doc.revision.max(1);
+        doc.mark_saved_at(doc.revision);
+
+        let mut state = AutoSaveState::new();
+        let past = Instant::now() - Duration::from_secs(3600);
+        state.last_attempt = past;
+
+        state.tick(&doc, false);
+        assert!(!state.in_flight.load(Ordering::Acquire));
+        assert_eq!(state.last_saved_tuple(), (0, 0));
+        assert_eq!(state.last_attempt, past);
+
+        doc.revision += 1;
+        state.tick(&doc, true);
+        assert!(!state.in_flight.load(Ordering::Acquire));
+        assert_eq!(state.last_saved_tuple(), (0, 0));
+        assert_eq!(state.last_attempt, past);
+
+        state.in_flight.store(true, Ordering::Release);
+        state.tick(&doc, false);
+        assert_eq!(state.last_saved_tuple(), (0, 0));
+        assert_eq!(state.last_attempt, past);
+        state.in_flight.store(false, Ordering::Release);
     }
 }

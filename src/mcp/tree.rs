@@ -181,7 +181,7 @@ pub fn value_json(class: &str, prop: &str, v: &Variant) -> J {
     rustudio_core::project_values::to_json(class, prop, v).unwrap_or_else(|| {
         let mut s = format!("{v:?}");
         if s.len() > 400 {
-            s.truncate(400);
+            s.truncate(s.floor_char_boundary(400));
             s.push('…');
         }
         J::String(s)

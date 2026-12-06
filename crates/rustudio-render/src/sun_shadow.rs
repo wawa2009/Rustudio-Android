@@ -179,7 +179,7 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
         let tile = mech::SUN_CASCADE_TILES[i];
         // The blur's reach in texels, the blur width through
         // the cascade's projection (1 / radius) times its tile, rounded.
-        let max_level = if cfg!(target_os = "android") { 6 } else { EVSM_H_WEIGHTS.len() as u32 };
+        let max_level = if cfg!(target_os = "android") { 2 } else { EVSM_H_WEIGHTS.len() as u32 };
         let level = ((tile as f32 * blur / radius + 0.5) as u32).clamp(1, max_level);
         Cascade { centre, radius, test_radius: radius - blur, level, tile, origin: origins[i], right, up, travel }
     })
@@ -268,7 +268,7 @@ fn moments(px: vec2<i32>) -> vec4<f32> {
 fn fs_h(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(floor(p.xy));
     var sum = moments(px) * u.hw[0].x;
-    for (var i = 1; i < 9; i++) {
+    for (var i = 1; i < EVSM_H_MAX_I; i++) {
         let w = u.hw[i / 4][i % 4];
         if (w <= 0.0) { break; }
         sum += (moments(px + vec2<i32>(i, 0)) + moments(px - vec2<i32>(i, 0))) * w;
@@ -284,7 +284,7 @@ fn fs_v(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let lo = 0.5;
     let hi = u.rect.x - 0.5;
     var sum = textureSampleLevel(moments_tex, moments_sampler, at / size, 0.0) * u.vw[0].x;
-    for (var i = 1; i < 5; i++) {
+    for (var i = 1; i < EVSM_V_MAX_I; i++) {
         let w = u.vw[i / 4][i % 4];
         if (w <= 0.0) { break; }
         let o = u.vo[i - 1];
@@ -338,6 +338,8 @@ pub struct SunShadows {
     last_dyn_gen: u64,
     dyn_idle_frames: u8,
     frame: u64,
+    /// Last cascade array uploaded into `pass_buf`, to skip redundant uniform writes.
+    last_uploaded: Option<[Cascade; CASCADES]>,
 }
 
 impl SunShadows {
@@ -459,9 +461,11 @@ impl SunShadows {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
                 crate::gpu_caps::shader_for(device, &format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}",
+                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_H_MAX_I: i32 = {};\nconst EVSM_V_MAX_I: i32 = {};\n{BLUR_WGSL}",
                     mech::EVSM_POS_EXP,
-                    mech::EVSM_NEG_EXP
+                    mech::EVSM_NEG_EXP,
+                    if cfg!(target_os = "android") { 3 } else { 9 },
+                    if cfg!(target_os = "android") { 2 } else { 5 },
                 ))
                 .into(),
             ),
@@ -496,7 +500,7 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
+        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0, last_uploaded: None }
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -519,10 +523,12 @@ impl SunShadows {
         } else {
             !dyn_active
         };
+        let cold_start = self.drawn.iter().any(Option::is_none);
+        let mut android_budget: u8 = if cfg!(target_os = "android") && !cold_start { 1 } else { CASCADES as u8 };
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
             let stale_dyn = self.drawn_dyn[i] != dyn_gen;
-            let turn = moving && if cfg!(target_os = "android") {
+            let turn = moving && stale_dyn && if cfg!(target_os = "android") {
                 [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i]
             } else {
                 [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i]
@@ -530,8 +536,10 @@ impl SunShadows {
             // Wait for 4 idle frames on Android before flushing all staggered
             // cascades so a single reused PlayWorker frame never causes a 4-cascade spike.
             let settle_flush = allow_settle && stale_dyn;
-            let due = turn || settle_flush || self.drawn[i] != Some(now);
+            let want = turn || settle_flush || self.drawn[i] != Some(now);
+            let due = want && android_budget > 0;
             if due {
+                android_budget -= 1;
                 self.drawn[i] = Some(now);
                 self.drawn_dyn[i] = dyn_gen;
             }
@@ -548,6 +556,16 @@ impl SunShadows {
     pub fn forget(&mut self) {
         self.drawn = [None; CASCADES];
         self.drawn_dyn = [u64::MAX; CASCADES];
+        self.last_uploaded = None;
+    }
+
+    /// Uploads the passes' constants only when they changed since the last upload.
+    pub fn upload_if_changed(&mut self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
+        if self.last_uploaded.as_ref() == Some(cascades) {
+            return;
+        }
+        self.upload(queue, cascades);
+        self.last_uploaded = Some(*cascades);
     }
 
     /// Uploads the passes' constants; before any of them is encoded.

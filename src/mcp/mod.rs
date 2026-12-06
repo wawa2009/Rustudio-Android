@@ -227,10 +227,17 @@ impl Mcp {
         }
         self.started = true;
         let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
+        let needs_persist = file.as_ref().is_some_and(|f| {
+            !f.exists()
+                || std::fs::read_to_string(f)
+                    .ok()
+                    .map(|raw| !raw.contains("\"connect_code\""))
+                    .unwrap_or(true)
+        });
         self.settings = McpSettings::load(file.as_deref());
-        // A token made now is kept, so the snippet stays valid.
+        // Persist newly generated token / permanent connect code so snippets and links stay valid.
         if let Some(f) = &file {
-            if !f.exists() {
+            if needs_persist {
                 let _ = self.settings.save(f);
             }
         }
@@ -280,8 +287,33 @@ impl Mcp {
                 self.settings.require_token = true;
                 self.save_settings();
             }
-            self.tunnel = Some(tunnel::PublicTunnel::start(port));
+            self.tunnel = Some(tunnel::PublicTunnel::start(
+                port,
+                self.settings.relay_url.clone(),
+                self.settings.connect_code.clone(),
+                self.settings.token.clone(),
+            ));
         }
+    }
+
+    /// Re-registers the active tunnel with the relay after `connect_code`,
+    /// `relay_url`, or `token` changes.
+    pub fn sync_tunnel_relay(&self) {
+        if let Some(t) = &self.tunnel {
+            t.update_relay(
+                self.settings.relay_url.clone(),
+                self.settings.connect_code.clone(),
+                self.settings.token.clone(),
+            );
+        }
+    }
+
+    /// Generates a new 100-character permanent connect code, persists it, and
+    /// re-registers with the relay if the public tunnel is active.
+    pub fn regenerate_connect_code(&mut self) {
+        self.settings.regenerate_connect_code();
+        self.save_settings();
+        self.sync_tunnel_relay();
     }
 
     pub fn tunnel_state(&self) -> tunnel::TunnelState {
@@ -331,6 +363,7 @@ impl Mcp {
     }
 
     fn stop_server(&mut self) {
+        self.tunnel = None;
         self.server = None;
         self.shared.lock().unwrap().clients.clear();
         // Calls still queued or running get an answer.
@@ -357,7 +390,7 @@ impl Mcp {
         self.next_id += 1;
         let mut args = job.args.to_string();
         if args.len() > 300 {
-            args.truncate(300);
+            args.truncate(args.floor_char_boundary(300));
             args.push('…');
         }
         self.activity.push_front(Activity {
@@ -380,7 +413,7 @@ impl Mcp {
             a.ok = Some(!r.is_error);
             let mut s = r.summary();
             if s.len() > 2000 {
-                s.truncate(2000);
+                s.truncate(s.floor_char_boundary(2000));
                 s.push('…');
             }
             a.result = s;
@@ -418,6 +451,12 @@ impl crate::app::Editor {
             self.mcp.doc_rev = (rev.0, rev.1, Instant::now());
         }
         self.mcp_publish_session();
+        if self.mcp.panel_open {
+            let ts = self.mcp.tunnel_state();
+            if ts.running && (ts.connecting || (!ts.relay_registered && ts.relay_error.is_none())) {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
         if self.mcp.server.is_none() {
             return;
         }

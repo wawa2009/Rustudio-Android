@@ -300,6 +300,7 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         return Some(v);
     }
     match (class, name) {
+        ("Workspace", "AuthorityMode") => Some(Variant::Enum(Enum::from_u32(1))),
         ("Lighting", "Brightness") => Some(Variant::Float32(crate::mech::LIGHTING_BRIGHTNESS_DEFAULT)),
         // Roblox Studio defaults for Lighting post-processing effects, sky/clouds, and light sources.
         ("BloomEffect", "Enabled") => Some(Variant::Bool(true)),
@@ -581,7 +582,11 @@ fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -
         return None;
     };
     if value.ty() == expected {
-        return None;
+        return match value {
+            Variant::ColorSequence(cs) => normalize_color_sequence_variant(cs).map(Variant::ColorSequence),
+            Variant::NumberSequence(ns) => normalize_number_sequence_variant(ns).map(Variant::NumberSequence),
+            _ => None,
+        };
     }
     match (expected, value) {
         (VariantType::Content, Variant::String(s)) => Some(Variant::Content(if s.is_empty() {
@@ -631,8 +636,87 @@ fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -
             c.g as f32 / 255.0,
             c.b as f32 / 255.0,
         ))),
+        (VariantType::Float32, Variant::Float64(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float32, Variant::Int32(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float32, Variant::Int64(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float64, Variant::Float32(v)) => Some(Variant::Float64(f64::from(*v))),
+        (VariantType::Float64, Variant::Int32(v)) => Some(Variant::Float64(f64::from(*v))),
+        (VariantType::Int32, Variant::Int64(v)) => i32::try_from(*v).ok().map(Variant::Int32),
+        (VariantType::Int64, Variant::Int32(v)) => Some(Variant::Int64(i64::from(*v))),
         _ => None,
     }
+}
+
+fn normalize_color_sequence_variant(cs: &rbx_dom_weak::types::ColorSequence) -> Option<rbx_dom_weak::types::ColorSequence> {
+    use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
+    let mut kps: Vec<ColorSequenceKeypoint> = cs
+        .keypoints
+        .iter()
+        .map(|k| {
+            let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+            let c = Color3::new(
+                if k.color.r.is_finite() { k.color.r.clamp(0.0, 1.0) } else { 1.0 },
+                if k.color.g.is_finite() { k.color.g.clamp(0.0, 1.0) } else { 1.0 },
+                if k.color.b.is_finite() { k.color.b.clamp(0.0, 1.0) } else { 1.0 },
+            );
+            ColorSequenceKeypoint::new(t, c)
+        })
+        .collect();
+    kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+    if kps.is_empty() {
+        let white = Color3::new(1.0, 1.0, 1.0);
+        kps.push(ColorSequenceKeypoint::new(0.0, white));
+        kps.push(ColorSequenceKeypoint::new(1.0, white));
+    } else {
+        if kps[0].time > 0.0 {
+            let first = kps[0];
+            kps.insert(0, ColorSequenceKeypoint::new(0.0, first.color));
+        } else {
+            kps[0].time = 0.0;
+        }
+        if kps.last().unwrap().time < 1.0 {
+            let last = *kps.last().unwrap();
+            kps.push(ColorSequenceKeypoint::new(1.0, last.color));
+        } else {
+            kps.last_mut().unwrap().time = 1.0;
+        }
+    }
+    let normalized = ColorSequence { keypoints: kps };
+    (normalized != *cs).then_some(normalized)
+}
+
+fn normalize_number_sequence_variant(ns: &rbx_dom_weak::types::NumberSequence) -> Option<rbx_dom_weak::types::NumberSequence> {
+    use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint};
+    let mut kps: Vec<NumberSequenceKeypoint> = ns
+        .keypoints
+        .iter()
+        .map(|k| {
+            let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+            let v = if k.value.is_finite() { k.value } else { 0.0 };
+            let e = if k.envelope.is_finite() { k.envelope.max(0.0) } else { 0.0 };
+            NumberSequenceKeypoint::new(t, v, e)
+        })
+        .collect();
+    kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+    if kps.is_empty() {
+        kps.push(NumberSequenceKeypoint::new(0.0, 0.0, 0.0));
+        kps.push(NumberSequenceKeypoint::new(1.0, 0.0, 0.0));
+    } else {
+        if kps[0].time > 0.0 {
+            let first = kps[0];
+            kps.insert(0, NumberSequenceKeypoint::new(0.0, first.value, first.envelope));
+        } else {
+            kps[0].time = 0.0;
+        }
+        if kps.last().unwrap().time < 1.0 {
+            let last = *kps.last().unwrap();
+            kps.push(NumberSequenceKeypoint::new(1.0, last.value, last.envelope));
+        } else {
+            kps.last_mut().unwrap().time = 1.0;
+        }
+    }
+    let normalized = NumberSequence { keypoints: kps };
+    (normalized != *ns).then_some(normalized)
 }
 
 fn dom_needs_serialization_sanitization(dom: &WeakDom, roots: &[Ref]) -> bool {
@@ -641,6 +725,12 @@ fn dom_needs_serialization_sanitization(dom: &WeakDom, roots: &[Ref]) -> bool {
         let Some(inst) = dom.get_by_ref(r) else {
             continue;
         };
+        if matches!(inst.class.as_str(), "TextLabel" | "TextButton" | "TextBox")
+            && matches!(inst.properties.get(&ustr("TextScaled")), Some(Variant::Bool(true)))
+            && !matches!(inst.properties.get(&ustr("TextWrapped")), Some(Variant::Bool(true)))
+        {
+            return true;
+        }
         for (name, val) in &inst.properties {
             if coerce_property_for_serialization(inst.class.as_str(), name.as_str(), val).is_some() {
                 return true;
@@ -671,6 +761,17 @@ pub fn sanitize_dom_for_serialization(dom: &mut WeakDom, roots: &[Ref]) {
             .collect();
         for (name, fixed) in updates {
             inst.properties.insert(name, fixed);
+        }
+        if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox")
+            && matches!(inst.properties.get(&ustr("TextScaled")), Some(Variant::Bool(true)))
+            && !matches!(inst.properties.get(&ustr("TextWrapped")), Some(Variant::Bool(true)))
+        {
+            inst.properties.insert(ustr("TextWrapped"), Variant::Bool(true));
+        }
+        if class.as_str() == "Sound" {
+            if let Some(pitch) = inst.properties.remove(&ustr("Pitch")) {
+                if !inst.properties.contains_key(&ustr("PlaybackSpeed")) { inst.properties.insert(ustr("PlaybackSpeed"), pitch); }
+            }
         }
         stack.extend_from_slice(inst.children());
     }
@@ -902,14 +1003,29 @@ pub fn content_string(v: Option<Variant>) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Built-in fallback enums that may predate the bundled reflection database
+/// or API dump (e.g. `Enum.AuthorityMode` for Server Authority).
+pub const BUILTIN_ENUMS: &[(&str, &[(&str, u32)])] = &[
+    ("AuthorityMode", &[("Server", 0), ("Automatic", 1)]),
+];
+
+/// Items for a built-in fallback enum, if `enum_type` is registered.
+pub fn builtin_enum_items(enum_type: &str) -> Option<&'static [(&'static str, u32)]> {
+    BUILTIN_ENUMS
+        .iter()
+        .find(|(name, _)| *name == enum_type)
+        .map(|(_, items)| *items)
+}
+
 /// `Enum.<enum_type>.<name>`'s value, from the reflection database (else the
-/// API dump); a legacy name is the item it became (the dump's LegacyNames).
+/// API dump or built-in fallback); a legacy name is the item it became (the
+/// dump's LegacyNames).
 pub fn enum_item_value(enum_type: &str, name: &str) -> Option<u32> {
     enum_item_by_name(enum_type, name).map(|(_, value)| value)
 }
 
 /// The canonical name and value, preserving reflection's exact-name and
-/// legacy-name precedence before falling back to a dump-only enum.
+/// legacy-name precedence before falling back to a dump-only or built-in enum.
 pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u32)> {
     match db().enums.get(enum_type) {
         Some(e) => {
@@ -919,18 +1035,71 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
             })?;
             Some((*name, *value))
         }
-        None => crate::api::get()?.enums.get(enum_type)?.iter()
-            .find(|(n, _)| n == name).map(|(n, v)| (n.as_str(), *v)),
+        None => crate::api::get()
+            .and_then(|api| api.enums.get(enum_type))
+            .and_then(|items| items.iter().find(|(n, _)| n == name).map(|(n, v)| (n.as_str(), *v)))
+            .or_else(|| {
+                builtin_enum_items(enum_type)?
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .copied()
+            }),
     }
 }
 
 /// The name of `Enum.<enum_type>`'s item `value` (the reflection database,
-/// else the API dump).
+/// else the API dump or built-in fallback).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
     match db().enums.get(enum_type) {
         Some(e) => e.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.to_string()),
-        None => crate::api::get()?.enums.get(enum_type)?.iter().find(|(_, v)| *v == value).map(|(n, _)| n.clone()),
+        None => crate::api::get()
+            .and_then(|api| api.enums.get(enum_type))
+            .and_then(|items| items.iter().find(|(_, v)| *v == value).map(|(n, _)| n.clone()))
+            .or_else(|| {
+                builtin_enum_items(enum_type)?
+                    .iter()
+                    .find(|(_, v)| *v == value)
+                    .map(|(n, _)| (*n).to_string())
+            }),
     }
+}
+
+fn server_authority_docs() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static DOCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    DOCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Records whether `doc_id` currently has `Workspace.AuthorityMode == Server`
+/// so callers that only hold a `doc_id` (such as `player_owned_roots`) can
+/// enforce Server Authority without a `&Document`.
+pub fn sync_doc_server_authority(doc_id: u64, enabled: bool) {
+    if let Ok(mut set) = server_authority_docs().lock() {
+        if enabled {
+            set.insert(doc_id);
+        } else {
+            set.remove(&doc_id);
+        }
+    }
+}
+
+/// Whether `doc_id` was last observed with `Workspace.AuthorityMode == Server`.
+pub fn doc_id_server_authority(doc_id: u64) -> bool {
+    server_authority_docs()
+        .lock()
+        .is_ok_and(|set| set.contains(&doc_id))
+}
+
+/// Whether `Workspace.AuthorityMode` is set to `Enum.AuthorityMode.Server` (`Enum(0)`).
+pub fn workspace_server_authority(d: &Document) -> bool {
+    let enabled = d.workspace().is_some_and(|ws| {
+        matches!(
+            d.prop(ws, "AuthorityMode"),
+            Some(Variant::Enum(e)) if e.to_u32() == 0
+        )
+    });
+    sync_doc_server_authority(d.id, enabled);
+    enabled
 }
 
 fn limbo_dom() -> WeakDom {
@@ -1392,15 +1561,11 @@ impl Document {
             rbx_xml::DecodeOptions::new()
                 .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown)
         };
-        match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
+        match rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
             Ok(dom) => Ok(dom),
             Err(first_err) => {
-                if let Ok(dom) = rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
-                    return Ok(dom);
-                }
                 if let Some(fixed) = normalize_roblox_xml(trimmed) {
-                    rbx_xml::from_reader_default(Cursor::new(&fixed))
-                        .or_else(|_| rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts()))
+                    rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts())
                         .map_err(|e| e.to_string())
                 } else {
                     Err(first_err.to_string())
@@ -1442,7 +1607,9 @@ impl Document {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        let kind_from_ext = Self::kind_for(path).map(|(k, _)| k);
+        let ext_info = Self::kind_for(path);
+        let kind_from_ext = ext_info.map(|(k, _)| k);
+        let is_rbxlx = ext_info == Some((DocKind::Place, true));
         if kind_from_ext.is_none() {
             use std::io::Read;
             let mut file = std::fs::File::open(path)
@@ -1455,9 +1622,46 @@ impl Document {
                 return Err("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)".into());
             }
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
-        let dom = Self::decode(&bytes)?;
+        let dom = if is_rbxlx {
+            use std::io::{BufRead, BufReader};
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut reader = BufReader::new(file);
+            if let Ok(buf) = reader.fill_buf() {
+                if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    reader.consume(3);
+                }
+            }
+            let opts = rbx_xml::DecodeOptions::new()
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+            match rbx_xml::from_reader(reader, opts) {
+                Ok(dom) => {
+                    crate::load_trace::mark(&format!(
+                        "place streamed ({:.1} MB)",
+                        file_len as f64 / 1e6
+                    ));
+                    dom
+                }
+                Err(_) => {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    crate::load_trace::mark(&format!(
+                        "place read ({:.1} MB)",
+                        bytes.len() as f64 / 1e6
+                    ));
+                    if strip_bom_and_leading_ws(&bytes).starts_with(b"<roblox!") {
+                        Self::decode(&bytes)?
+                    } else {
+                        Self::decode_xml(&bytes)?
+                    }
+                }
+            }
+        } else {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
+            Self::decode(&bytes)?
+        };
         crate::load_trace::mark("place parsed");
         let kind = kind_from_ext.unwrap_or_else(|| infer_doc_kind(&dom));
         let title = path
@@ -2027,6 +2231,42 @@ impl Document {
         }
     }
 
+    fn limbo_subtree_bytes(&self, r: Ref) -> usize {
+        let mut total = 0usize;
+        let mut stack = vec![r];
+        while let Some(cur) = stack.pop() {
+            if let Some(inst) = self.limbo.get_by_ref(cur) {
+                total = total
+                    .saturating_add(std::mem::size_of::<rbx_dom_weak::Instance>())
+                    .saturating_add(inst.name.len());
+                for (k, v) in &inst.properties {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(estimate_variant_bytes(v));
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        total
+    }
+
+    fn command_bytes(&self, cmd: &Command) -> usize {
+        let mut bytes = estimate_command_bytes(cmd);
+        let mut seen = std::collections::HashSet::new();
+        for c in &cmd.changes {
+            let r = match c {
+                Change::Create { r, .. }
+                | Change::Remove { r, .. }
+                | Change::Destroy { r } => *r,
+                _ => continue,
+            };
+            if seen.insert(r) && self.limbo.get_by_ref(r).is_some() {
+                bytes = bytes.saturating_add(self.limbo_subtree_bytes(r));
+            }
+        }
+        bytes
+    }
+
     pub(super) fn enforce_history_budget(&mut self, force_gc: bool) {
         let mut evicted = false;
         while self.undo.len() > mech::UNDO_LIMIT {
@@ -2037,11 +2277,16 @@ impl Document {
             .undo
             .iter()
             .chain(self.redo.iter())
-            .map(estimate_command_bytes)
+            .map(|c| self.command_bytes(c))
             .sum();
         while total_bytes > mech::UNDO_BYTE_BUDGET && self.undo.len() > 1 {
             let removed = self.undo.remove(0);
-            total_bytes = total_bytes.saturating_sub(estimate_command_bytes(&removed));
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
+            evicted = true;
+        }
+        while total_bytes > mech::UNDO_BYTE_BUDGET && !self.redo.is_empty() {
+            let removed = self.redo.remove(0);
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
             evicted = true;
         }
         if evicted || force_gc {
@@ -2049,9 +2294,6 @@ impl Document {
         }
     }
 
-    /// Emergency memory trim (e.g. Android `onTrimMemory`): clears redo,
-    /// truncates undo to at most the last 20 steps within a 16 MiB budget,
-    /// and garbage-collects unreachable limbo instances.
     pub fn trim_history_emergency(&mut self) {
         const MAX_STEPS: usize = 20;
         const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -2060,10 +2302,10 @@ impl Document {
             let drop_count = self.undo.len() - MAX_STEPS;
             self.undo.drain(0..drop_count);
         }
-        let mut total_bytes: usize = self.undo.iter().map(estimate_command_bytes).sum();
+        let mut total_bytes: usize = self.undo.iter().map(|c| self.command_bytes(c)).sum();
         while total_bytes > MAX_BYTES && !self.undo.is_empty() {
             let removed = self.undo.remove(0);
-            total_bytes = total_bytes.saturating_sub(estimate_command_bytes(&removed));
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
         }
         self.gc_limbo();
     }
@@ -2146,6 +2388,7 @@ impl Document {
                 let class = self.dom.get_by_ref(*r)?.class;
                 screen_insets_twin(class.as_str(), name.as_str(), value)
                     .or_else(|| lighting_time_twin(class.as_str(), name.as_str(), value))
+                    .or_else(|| text_scaled_twin(class.as_str(), name.as_str(), value))
                     .or_else(|| {
                         let twin = content_twin(name.as_str())?;
                         let v = match value {
@@ -2242,6 +2485,7 @@ impl Document {
             let class = inst.class.as_str();
             screen_insets_twin(class, name.as_str(), &value)
                 .or_else(|| lighting_time_twin(class, name.as_str(), &value))
+                .or_else(|| text_scaled_twin(class, name.as_str(), &value))
                 .or_else(|| {
                     let twin = content_twin(name.as_str())?;
                     let v = match &value {
@@ -5192,6 +5436,20 @@ pub fn lighting_time_twin(class: &str, name: &str, value: &Variant) -> Option<(&
     }
 }
 
+
+/// In Roblox Studio, enabling `TextScaled` on a `TextLabel`, `TextButton`, or
+/// `TextBox` also enables `TextWrapped` so scaled text replicates consistently.
+pub fn text_scaled_twin(class: &str, name: &str, value: &Variant) -> Option<(&'static str, Variant)> {
+    if matches!(class, "TextLabel" | "TextButton" | "TextBox")
+        && name == "TextScaled"
+        && matches!(value, Variant::Bool(true))
+    {
+        Some(("TextWrapped", Variant::Bool(true)))
+    } else {
+        None
+    }
+}
+
 /// The Content twin newer files keep a legacy asset-id property in
 /// (MeshId → MeshContent …). Roblox treats the pair as one property: setting
 /// either changes both.
@@ -6452,6 +6710,78 @@ mod studio_defaults_tests {
     }
 
     #[test]
+    fn rbxlx_open_streams_unknown_props_and_falls_back_on_malformed_xml() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let pid = std::process::id();
+
+        // 1. Valid .rbxlx with UTF-8 BOM and an unknown property (streaming ReadUnknown pass).
+        let mut bom_xml = vec![0xEF, 0xBB, 0xBF];
+        bom_xml.extend_from_slice(
+            br#"<roblox version="4">
+                <Item class="Workspace" referent="RBX0">
+                    <Properties><string name="Name">Workspace</string></Properties>
+                    <Item class="Part" referent="RBX1">
+                        <Properties>
+                            <string name="Name">StreamedPart</string>
+                            <int name="UnrecognizedFutureIntProp">42</int>
+                        </Properties>
+                    </Item>
+                </Item>
+            </roblox>"#,
+        );
+        let streamed_path =
+            std::env::temp_dir().join(format!("rustudio_streamed_{pid}_{nanos}.rbxlx"));
+        std::fs::write(&streamed_path, &bom_xml).expect("write streamed rbxlx");
+        let doc = Document::open(&streamed_path).expect("Document::open should stream .rbxlx");
+        let _ = std::fs::remove_file(&streamed_path);
+
+        assert_eq!(doc.kind, DocKind::Place);
+        let ws = doc.workspace().expect("Workspace present");
+        let part = doc.find_named(ws, "StreamedPart").expect("StreamedPart present");
+        assert_eq!(
+            doc.dom
+                .get_by_ref(part)
+                .unwrap()
+                .properties
+                .get(&ustr("UnrecognizedFutureIntProp")),
+            Some(&Variant::Int32(42))
+        );
+
+        // 2. Malformed .rbxlx (unescaped '&' + trailing junk) falls back to normalize_roblox_xml.
+        let malformed_xml = br#"<roblox version="4">
+            <Item class="Workspace" referent="RBX0">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties>
+                        <string name="Name">Tom & Jerry</string>
+                        <int name="UnrecognizedFutureIntProp">7</int>
+                    </Properties>
+                </Item>
+            </Item>
+        </roblox>TRAILING_JUNK"#;
+        let fallback_path =
+            std::env::temp_dir().join(format!("rustudio_fallback_{pid}_{nanos}.rbxlx"));
+        std::fs::write(&fallback_path, malformed_xml).expect("write malformed rbxlx");
+        let doc = Document::open(&fallback_path)
+            .expect("Document::open should fall back to decode_xml on malformed .rbxlx");
+        let _ = std::fs::remove_file(&fallback_path);
+
+        assert_eq!(doc.kind, DocKind::Place);
+        let ws = doc.workspace().expect("Workspace present");
+        let part = doc.find_named(ws, "Tom & Jerry").expect("sanitized part present");
+        assert_eq!(
+            doc.dom
+                .get_by_ref(part)
+                .unwrap()
+                .properties
+                .get(&ustr("UnrecognizedFutureIntProp")),
+            Some(&Variant::Int32(7))
+        );
+    }
+
+    #[test]
     fn salvage_handles_malformed_lengths_and_decompression_bombs_safely() {
         // 1. prop_type_from_decompressed with overflowing name_len = u32::MAX
         let mut overflow_prop = Vec::new();
@@ -7026,5 +7356,131 @@ mod binary_salvage_tests {
             .filter_map(|&r| repaired.get_by_ref(r).map(|i| i.name.as_str()))
             .collect();
         assert_eq!(names, vec!["FirstPart", "SecondPart"]);
+    }
+
+
+    #[test]
+    fn text_scaled_and_uigradient_binary_round_trip() {
+        use rbx_dom_weak::types::{
+            Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint,
+            Vector2,
+        };
+
+        let mut doc = Document::new_place();
+        let sg = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
+        let gui = doc.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Hud"));
+        let lbl = doc.insert(gui, InstanceBuilder::new("TextLabel").with_name("Title"));
+        let btn = doc.insert(gui, InstanceBuilder::new("TextButton").with_name("Action"));
+        let box_ref = doc.insert(gui, InstanceBuilder::new("TextBox").with_name("Input"));
+        let grad = doc.insert(lbl, InstanceBuilder::new("UIGradient").with_name("Grad"));
+
+        doc.set_props(
+            "Enable TextScaled",
+            vec![
+                (lbl, ustr("TextScaled"), Variant::Bool(true)),
+                (btn, ustr("TextScaled"), Variant::Bool(true)),
+                (box_ref, ustr("TextScaled"), Variant::Bool(true)),
+            ],
+            None,
+        );
+        // Verify TextWrapped twin was automatically set when enabling TextScaled.
+        assert_eq!(doc.prop(lbl, "TextWrapped"), Some(Variant::Bool(true)));
+
+        let expected_color = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(0.5, Color3::new(0.0, 1.0, 0.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+            ],
+        };
+        let expected_transp = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(0.5, 0.4, 0.05),
+                NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+            ],
+        };
+        // Intentionally supply Float64 for Rotation and unsorted/unpinned sequence endpoints
+        // to verify sanitization coerces and normalizes them before rbx_binary export.
+        let unsorted_color = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(0.5, Color3::new(0.0, 1.0, 0.0)),
+            ],
+        };
+        doc.set_props(
+            "Set UIGradient",
+            vec![
+                (grad, ustr("Color"), Variant::ColorSequence(unsorted_color)),
+                (grad, ustr("Transparency"), Variant::NumberSequence(expected_transp.clone())),
+                (grad, ustr("Offset"), Variant::Vector2(Vector2::new(0.25, -0.5))),
+                (grad, ustr("Rotation"), Variant::Float64(45.0)),
+                (grad, ustr("Enabled"), Variant::Bool(false)),
+            ],
+            None,
+        );
+
+        // 1. Zstd publish path (save_snapshot + rbx_binary::Serializer::Zstd)
+        let (dom, roots) = doc.save_snapshot();
+        let mut zstd_bytes = Vec::new();
+        rbx_binary::Serializer::new()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut zstd_bytes, &dom, &roots)
+            .expect("zstd serialize");
+
+        // 2. Local .rbxl path (encode_all)
+        let local_bytes = doc.encode_all(false).expect("local rbxl serialize");
+
+        for bytes in [&zstd_bytes, &local_bytes] {
+            let loaded = rbx_binary::from_reader(Cursor::new(bytes.as_slice())).expect("decode rbxl");
+            let loaded_lbl = loaded.descendants().find(|i| i.class == "TextLabel" && i.name == "Title").unwrap();
+            assert_eq!(loaded_lbl.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+            assert_eq!(loaded_lbl.properties.get(&ustr("TextWrapped")), Some(&Variant::Bool(true)));
+
+            let loaded_btn = loaded.descendants().find(|i| i.class == "TextButton" && i.name == "Action").unwrap();
+            assert_eq!(loaded_btn.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+
+            let loaded_box = loaded.descendants().find(|i| i.class == "TextBox" && i.name == "Input").unwrap();
+            assert_eq!(loaded_box.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+
+            let loaded_grad = loaded.descendants().find(|i| i.class == "UIGradient" && i.name == "Grad").unwrap();
+            assert_eq!(loaded_grad.properties.get(&ustr("Color")), Some(&Variant::ColorSequence(expected_color.clone())));
+            assert_eq!(loaded_grad.properties.get(&ustr("Transparency")), Some(&Variant::NumberSequence(expected_transp.clone())));
+            assert_eq!(loaded_grad.properties.get(&ustr("Offset")), Some(&Variant::Vector2(Vector2::new(0.25, -0.5))));
+            assert_eq!(loaded_grad.properties.get(&ustr("Rotation")), Some(&Variant::Float32(45.0)));
+            assert_eq!(loaded_grad.properties.get(&ustr("Enabled")), Some(&Variant::Bool(false)));
+        }
+    }
+
+    #[test]
+    fn authority_mode_enum_and_workspace_helper() {
+        assert_eq!(enum_item_by_name("AuthorityMode", "Server"), Some(("Server", 0)));
+        assert_eq!(enum_item_by_name("AuthorityMode", "Automatic"), Some(("Automatic", 1)));
+        assert_eq!(enum_item_by_name("AuthorityMode", "Bogus"), None);
+        assert_eq!(enum_item_name("AuthorityMode", 0).as_deref(), Some("Server"));
+        assert_eq!(enum_item_name("AuthorityMode", 1).as_deref(), Some("Automatic"));
+        assert_eq!(enum_item_name("AuthorityMode", 2), None);
+
+        let mut doc = Document::new_place();
+        assert!(!workspace_server_authority(&doc));
+        assert!(!doc_id_server_authority(doc.id));
+
+        let ws = doc.workspace().expect("Workspace");
+        doc.set_props(
+            "Enable Server Authority",
+            vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(0)))],
+            None,
+        );
+        assert!(workspace_server_authority(&doc));
+        assert!(doc_id_server_authority(doc.id));
+
+        doc.set_props(
+            "Disable Server Authority",
+            vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(1)))],
+            None,
+        );
+        assert!(!workspace_server_authority(&doc));
+        assert!(!doc_id_server_authority(doc.id));
     }
 }

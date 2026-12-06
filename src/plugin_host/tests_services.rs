@@ -534,3 +534,102 @@ fn editor_removal_fires_descendant_removing_in_place() {
     frames(&mut h, &mut doc, 1);
     assert!(doc.dom.get_by_ref(f).is_some_and(|i| i.parent() == ws));
 }
+
+#[test]
+fn plugin_http_works_with_http_enabled_false() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    temp_data();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let resp = if first_line.starts_with("POST /login ") {
+                let body = r#"{"token":"revix_ok"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sid=1\r\nSet-Cookie: csrf=2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if first_line.starts_with("POST /ping ") {
+                assert!(
+                    req.to_ascii_lowercase().contains("content-length: 0"),
+                    "bodyless POST must include Content-Length: 0, got: {req}"
+                );
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong".to_string()
+            } else if first_line.starts_with("GET /unauth ") {
+                let body = r#"{"error":"invalid_token"}"#;
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_string()
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let script = format!(
+        r#"
+        local HS = game:GetService("HttpService")
+        assert(HS.HttpEnabled == false, "HttpEnabled should default to false")
+
+        local r1 = HS:RequestAsync({{
+            Url = "http://{addr}/login",
+            Method = "POST",
+            Headers = {{ ["Content-Type"] = "application/json", Authorization = "Bearer test" }},
+            Body = '{{"user":"kaydnn"}}',
+        }})
+        print("r1", r1.Success, r1.StatusCode, r1.Body, r1.Headers["set-cookie"])
+
+        local r2 = HS:RequestAsync({{
+            Url = "http://{addr}/ping",
+            Method = "POST",
+        }})
+        print("r2", r2.Success, r2.StatusCode, r2.Body)
+
+        local r3 = HS:RequestAsync({{
+            Url = "http://{addr}/unauth",
+            Method = "GET",
+        }})
+        print("r3", r3.Success, r3.StatusCode, r3.Body)
+
+        local r4 = HS:GetAsync("http://{addr}/hello")
+        print("r4", r4)
+
+        plugin:OpenWikiPage("https://revix.tech/login")
+        "#,
+    );
+    h.load(source("RevixHttp", &script)).unwrap();
+    let mut out = Vec::new();
+    let mut reqs = Vec::new();
+    for _ in 0..80 {
+        frames(&mut h, &mut doc, 1);
+        out.extend(lines(&mut h));
+        reqs.extend(h.take_requests());
+        if out.iter().any(|l| l.starts_with("r4 ")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    server.join().unwrap();
+
+    assert!(has(&out, r#"r1 true 200 {"token":"revix_ok"} sid=1, csrf=2"#), "{out:#?}");
+    assert!(has(&out, "r2 true 200 pong"), "{out:#?}");
+    assert!(has(&out, r#"r3 false 401 {"error":"invalid_token"}"#), "{out:#?}");
+    assert!(has(&out, "r4 hello"), "{out:#?}");
+    assert!(
+        reqs.iter().any(|r| matches!(r, EditorRequest::OpenWikiPage(u) if u == "https://revix.tech/login")),
+        "plugin:OpenWikiPage should emit OpenWikiPage request: {reqs:#?}"
+    );
+}

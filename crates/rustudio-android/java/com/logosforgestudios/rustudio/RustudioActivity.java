@@ -613,6 +613,26 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void writeAnrMarker(long timestampMs, int reason) {
+        try {
+            File crashDir = new File(getFilesDir(), "crashes");
+            if (!crashDir.exists()) {
+                crashDir.mkdirs();
+            }
+            File flag = new File(crashDir, "last_anr_flag.txt");
+            byte[] payload = (timestampMs + "\n" + reason + "\n").getBytes(StandardCharsets.UTF_8);
+            FileOutputStream fos = new FileOutputStream(flag);
+            try {
+                fos.write(payload);
+                fos.flush();
+                fos.getFD().sync();
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * API 30+ harvester for uncatchable OS terminations (LMK SIGKILL, ANR, early native crash)
      * so Vivo/Funtouch OS silent kills still produce a readable .txt report in Downloads.
@@ -649,6 +669,9 @@ public class RustudioActivity extends NativeActivity {
                         || reason == ApplicationExitInfo.REASON_SIGNALED;
                 if (!interesting) {
                     continue;
+                }
+                if (reason == ApplicationExitInfo.REASON_ANR) {
+                    writeAnrMarker(ts, reason);
                 }
                 StringBuilder sb = new StringBuilder();
                 sb.append("=== Rustudio Android Process Exit Report (ApplicationExitInfo) ===\n");

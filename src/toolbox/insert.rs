@@ -170,8 +170,14 @@ fn is_raw_audio(bytes: &[u8]) -> bool {
 pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel: &dyn Fn() -> bool, stage: &dyn Fn(usize)) -> Result<Ready, Failure> {
     stage(0);
     if asset.type_id == 0 || asset.name.is_empty() {
-        if let Some(d) = api::fetch_details(h, &[asset.id], cancel)?.into_iter().next() {
-            asset.merge(&d);
+        match api::fetch_details(h, &[asset.id], cancel) {
+            Ok(list) => {
+                if let Some(d) = list.into_iter().next() {
+                    asset.merge(&d);
+                }
+            }
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
+            Err(_) => {}
         }
     }
     let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
@@ -238,6 +244,33 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
 /// Studio's insert waypoint name.
 pub fn waypoint(id: u64, kind: Kind) -> String {
     if kind == Kind::Plugin { format!("After attempt to install plugin {id}") } else { format!("After insert asset {id}") }
+}
+
+/// Returns true if any top-level root instance is an Accessory / Hat / Accoutrement.
+pub fn is_accessory_dom(dom: &WeakDom, roots: &[Ref]) -> bool {
+    roots.iter().any(|&r| {
+        dom.get_by_ref(r).is_some_and(|i| {
+            matches!(i.class.as_str(), "Accessory" | "Hat" | "Accoutrement")
+                || rustudio_core::doc::is_a(i.class.as_str(), "Accoutrement")
+        })
+    })
+}
+
+/// Walks up from `selected` to find an enclosing `Model` that contains a `Humanoid` child.
+pub fn selected_humanoid_model(dom: &WeakDom, selected: Option<Ref>) -> Option<Ref> {
+    let mut cur = selected?;
+    while cur.is_some() {
+        let inst = dom.get_by_ref(cur)?;
+        if inst.class.as_str() == "Model"
+            && inst.children().iter().any(|&c| {
+                dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Humanoid")
+            })
+        {
+            return Some(cur);
+        }
+        cur = inst.parent();
+    }
+    None
 }
 
 // ------------------------------------------------------------- placement
@@ -569,5 +602,29 @@ mod tests {
         assert_eq!(home_of("Model", &[]), Home::World);
         assert_eq!(snap(Vec3::new(1.4, 2.2, -0.6), 1.0), Vec3::new(1.0, 2.2, -1.0));
         assert_eq!(waypoint(5, Kind::Model), "After insert asset 5");
+    }
+
+    #[test]
+    fn accessory_rig_detection() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let rig = dom.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+        dom.insert(rig, InstanceBuilder::new("Humanoid"));
+        let head = dom.insert(rig, InstanceBuilder::new("Part").with_name("Head"));
+        let prop_model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Chair"));
+        let seat = dom.insert(prop_model, InstanceBuilder::new("Part").with_name("Seat"));
+
+        assert_eq!(selected_humanoid_model(&dom, Some(rig)), Some(rig));
+        assert_eq!(selected_humanoid_model(&dom, Some(head)), Some(rig));
+        assert_eq!(selected_humanoid_model(&dom, Some(prop_model)), None);
+        assert_eq!(selected_humanoid_model(&dom, Some(seat)), None);
+        assert_eq!(selected_humanoid_model(&dom, None), None);
+
+        let mut acc_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let acc_root = acc_dom.root_ref();
+        let acc = acc_dom.insert(acc_root, InstanceBuilder::new("Accessory").with_name("Cape"));
+        assert!(is_accessory_dom(&acc_dom, &[acc]));
+        assert!(!is_accessory_dom(&dom, &[prop_model]));
     }
 }

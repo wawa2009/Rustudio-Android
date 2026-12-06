@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use egui::{FontId, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Tags, Variant};
@@ -160,6 +161,25 @@ struct AnalysisDiag {
     message: String,
 }
 
+struct AnalysisJobResult {
+    generation: u64,
+    doc_id: u64,
+    checked_scripts: usize,
+    err_count: usize,
+    warn_count: usize,
+    diags: Vec<AnalysisDiag>,
+}
+
+struct ActivityRow {
+    script: Ref,
+    cls: String,
+    cls_lower: String,
+    path: String,
+    path_lower: String,
+    disabled: bool,
+    lines: usize,
+}
+
 #[derive(Clone)]
 struct HistoryRecord {
     label: String,
@@ -245,12 +265,23 @@ pub struct StudioToolsState {
     // Script Analysis
     analysis_diags: Vec<AnalysisDiag>,
     analysis_checked_scripts: usize,
+    analysis_err_count: usize,
+    analysis_warn_count: usize,
     analysis_has_run: bool,
     analysis_doc_id: u64,
     analysis_include_warnings: bool,
+    analysis_generation: u64,
+    analysis_rx: Option<Receiver<AnalysisJobResult>>,
 
     // Script Activity
     activity_filter: String,
+    activity_last_filter: String,
+    activity_doc_id: u64,
+    activity_last_rev: u64,
+    activity_has_run: bool,
+    activity_last_scan: Option<Instant>,
+    activity_rows: Vec<ActivityRow>,
+    activity_filtered: Vec<usize>,
 
     // Run Script
     run_script_code: String,
@@ -342,11 +373,22 @@ impl Default for StudioToolsState {
 
             analysis_diags: Vec::new(),
             analysis_checked_scripts: 0,
+            analysis_err_count: 0,
+            analysis_warn_count: 0,
             analysis_has_run: false,
             analysis_doc_id: 0,
             analysis_include_warnings: true,
+            analysis_generation: 0,
+            analysis_rx: None,
 
             activity_filter: String::new(),
+            activity_last_filter: String::new(),
+            activity_doc_id: 0,
+            activity_last_rev: u64::MAX,
+            activity_has_run: false,
+            activity_last_scan: None,
+            activity_rows: Vec::new(),
+            activity_filtered: Vec::new(),
 
             run_script_code: "-- Enter Luau code or pick a .lua / .luau file to run\nprint(\"Hello from Run Script!\")\n".to_string(),
             run_script_path: String::new(),
@@ -1407,35 +1449,50 @@ impl Editor {
 
         let mut jump: Option<(Ref, usize)> = None;
         let mut replace_hit: Option<(Ref, usize)> = None;
+        const FIND_ROW_H: f32 = 22.0;
+        let hit_count = self.ui.tools.find_hits.len();
         egui::ScrollArea::vertical()
             .id_salt("find_in_place_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for hit in &self.ui.tools.find_hits {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(can_edit, egui::Button::new("Replace").small())
-                            .on_hover_text("Replace matches on this line")
-                            .clicked()
-                        {
-                            replace_hit = Some((hit.script, hit.line));
-                        }
-                        let bg_idx = ui.painter().add(egui::Shape::Noop);
-                        let resp = ui
-                            .horizontal(|ui| {
-                                crate::icons::class_icon(ui, &hit.class, 14.0);
-                                ui.label(RichText::new(format!("{}:{}", hit.path, hit.line)).strong().small());
-                                ui.label(RichText::new(&hit.preview).font(FontId::monospace(12.0)).color(pal().text_muted));
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if resp.hovered() {
-                            ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
-                        }
-                        if resp.clicked() {
-                            jump = Some((hit.script, hit.line));
-                        }
-                    });
+            .show_rows(ui, FIND_ROW_H, hit_count, |ui, range| {
+                for idx in range {
+                    let hit = &self.ui.tools.find_hits[idx];
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width().max(1.0), FIND_ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            if ui
+                                .add_enabled(can_edit, egui::Button::new("Replace").small())
+                                .on_hover_text("Replace matches on this line")
+                                .clicked()
+                            {
+                                replace_hit = Some((hit.script, hit.line));
+                            }
+                            let bg_idx = ui.painter().add(egui::Shape::Noop);
+                            let resp = ui
+                                .horizontal(|ui| {
+                                    crate::icons::class_icon(ui, &hit.class, 14.0);
+                                    ui.label(RichText::new(format!("{}:{}", hit.path, hit.line)).strong().small());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&hit.preview)
+                                                .font(FontId::monospace(12.0))
+                                                .color(pal().text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.hovered() {
+                                ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
+                            }
+                            if resp.clicked() {
+                                jump = Some((hit.script, hit.line));
+                            }
+                        },
+                    );
                 }
             });
 
@@ -1947,11 +2004,44 @@ impl Editor {
     // =========================================================================
 
     pub fn script_analysis_panel_ui(&mut self, ui: &mut egui::Ui) {
-        if !self.ui.tools.analysis_has_run || self.ui.tools.analysis_doc_id != self.game.doc.id {
-            self.ui.tools.analysis_doc_id = self.game.doc.id;
-            self.run_script_analysis();
+        if let Some(rx) = self.ui.tools.analysis_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.ui.tools.analysis_rx = None;
+                    if res.generation == self.ui.tools.analysis_generation
+                        && res.doc_id == self.game.doc.id
+                    {
+                        self.ui.tools.analysis_diags = res.diags;
+                        self.ui.tools.analysis_checked_scripts = res.checked_scripts;
+                        self.ui.tools.analysis_err_count = res.err_count;
+                        self.ui.tools.analysis_warn_count = res.warn_count;
+                        self.ui.tools.analysis_has_run = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ui.tools.analysis_rx = None;
+                    self.ui.tools.analysis_has_run = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
+
+        if self.ui.tools.analysis_doc_id != self.game.doc.id {
+            self.ui.tools.analysis_doc_id = self.game.doc.id;
+            self.ui.tools.analysis_diags.clear();
+            self.ui.tools.analysis_checked_scripts = 0;
+            self.ui.tools.analysis_err_count = 0;
+            self.ui.tools.analysis_warn_count = 0;
+            self.ui.tools.analysis_has_run = false;
+            self.ui.tools.analysis_rx = None;
+        }
+
+        if !self.ui.tools.analysis_has_run && self.ui.tools.analysis_rx.is_none() {
+            self.start_script_analysis(ui.ctx());
+        }
+
         let mut refresh = false;
+        let analyzing = self.ui.tools.analysis_rx.is_some();
         ui.horizontal(|ui| {
             if ui.button("Refresh").clicked() {
                 refresh = true;
@@ -1960,61 +2050,100 @@ impl Editor {
                 refresh = true;
             }
             ui.separator();
-            let errs = self.ui.tools.analysis_diags.iter().filter(|d| d.severity == DiagSeverity::Error).count();
-            let warns = self.ui.tools.analysis_diags.iter().filter(|d| d.severity == DiagSeverity::Warning).count();
-            ui.label(
-                RichText::new(format!(
-                    "{} scripts checked · {} error{} · {} warning{}",
-                    self.ui.tools.analysis_checked_scripts,
-                    errs,
-                    if errs == 1 { "" } else { "s" },
-                    warns,
-                    if warns == 1 { "" } else { "s" },
-                ))
-                .small()
-                .color(pal().text_muted),
-            );
+            if analyzing {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Analyzing scripts…")
+                        .small()
+                        .color(pal().text_muted),
+                );
+            } else {
+                let errs = self.ui.tools.analysis_err_count;
+                let warns = self.ui.tools.analysis_warn_count;
+                ui.label(
+                    RichText::new(format!(
+                        "{} scripts checked · {} error{} · {} warning{}",
+                        self.ui.tools.analysis_checked_scripts,
+                        errs,
+                        if errs == 1 { "" } else { "s" },
+                        warns,
+                        if warns == 1 { "" } else { "s" },
+                    ))
+                    .small()
+                    .color(pal().text_muted),
+                );
+            }
         });
         if refresh {
-            self.run_script_analysis();
+            self.start_script_analysis(ui.ctx());
         }
         ui.separator();
 
         let mut jump: Option<(Ref, usize)> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("script_analysis_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.ui.tools.analysis_diags.is_empty() {
+        if self.ui.tools.analysis_diags.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("script_analysis_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("No syntax errors or warnings found.")
-                            .color(pal().success),
-                    );
-                    return;
-                }
-                for diag in &self.ui.tools.analysis_diags {
-                    let (badge, col) = match diag.severity {
-                        DiagSeverity::Error => ("ERR", pal().danger),
-                        DiagSeverity::Warning => ("WARN", pal().warning),
-                    };
-                    let bg_idx = ui.painter().add(egui::Shape::Noop);
-                    let resp = ui
-                        .horizontal(|ui| {
-                            ui.label(RichText::new(badge).small().strong().color(col));
-                            ui.label(RichText::new(format!("{}:{}", diag.path, diag.line)).strong().small());
-                            ui.label(RichText::new(&diag.message).small());
-                        })
-                        .response
-                        .interact(Sense::click());
-                    if resp.hovered() {
-                        ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
+                    if self.ui.tools.analysis_rx.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Analyzing scripts in background…")
+                                    .color(pal().text_muted),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("No syntax errors or warnings found.")
+                                .color(pal().success),
+                        );
                     }
-                    if resp.clicked() {
-                        jump = Some((diag.script, diag.line));
+                });
+        } else {
+            const DIAG_ROW_H: f32 = 20.0;
+            let total = self.ui.tools.analysis_diags.len();
+            egui::ScrollArea::vertical()
+                .id_salt("script_analysis_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, DIAG_ROW_H, total, |ui, range| {
+                    for idx in range {
+                        let diag = &self.ui.tools.analysis_diags[idx];
+                        let (badge, col) = match diag.severity {
+                            DiagSeverity::Error => ("ERR", pal().danger),
+                            DiagSeverity::Warning => ("WARN", pal().warning),
+                        };
+                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                        let resp = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(ui.available_width().max(1.0), DIAG_ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    ui.label(RichText::new(badge).small().strong().color(col));
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", diag.path, diag.line))
+                                            .strong()
+                                            .small(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&diag.message).small())
+                                            .truncate(),
+                                    );
+                                },
+                            )
+                            .response
+                            .interact(Sense::click());
+                        if resp.hovered() {
+                            ui.painter().set(bg_idx, egui::Shape::rect_filled(resp.rect, 2.0, pal().hover));
+                        }
+                        if resp.clicked() {
+                            jump = Some((diag.script, diag.line));
+                        }
                     }
-                }
-            });
+                });
+        }
 
         if let Some((r, line)) = jump {
             self.scripts.goto.insert(r, line);
@@ -2022,17 +2151,16 @@ impl Editor {
         }
     }
 
-    fn run_script_analysis(&mut self) {
+    fn start_script_analysis(&mut self, ctx: &egui::Context) {
         let include_warnings = self.ui.tools.analysis_include_warnings;
+        let doc_id = self.game.doc.id;
         let doc = &self.game.doc;
-        let mut diags = Vec::new();
-        let mut checked = 0usize;
+        let mut scripts: Vec<(Ref, String, String)> = Vec::new();
 
         for inst in doc.dom.descendants() {
             if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
                 continue;
             }
-            checked += 1;
             let r = inst.referent();
             let path = crate::mcp::tree::path(doc, r);
             // Prefer open editor buffer if present so live edits are analyzed immediately
@@ -2045,34 +2173,134 @@ impl Editor {
                     Some(Variant::String(s)) => s.clone(),
                     _ => String::new(),
                 });
-
-            for d in crate::luau_intellisense::analyze_script(&src, &path, include_warnings) {
-                diags.push(AnalysisDiag {
-                    script: r,
-                    path: path.clone(),
-                    line: d.line,
-                    severity: match d.severity {
-                        crate::luau_intellisense::ScriptDiagSeverity::Error => DiagSeverity::Error,
-                        crate::luau_intellisense::ScriptDiagSeverity::Warning => DiagSeverity::Warning,
-                    },
-                    message: format!("[{}] {}", d.code, d.message),
-                });
-            }
+            scripts.push((r, path, src));
         }
 
-        diags.sort_by_key(|d| (d.severity != DiagSeverity::Error, d.path.clone(), d.line));
-        self.ui.tools.analysis_diags = diags;
-        self.ui.tools.analysis_checked_scripts = checked;
-        self.ui.tools.analysis_has_run = true;
+        self.ui.tools.analysis_generation = self.ui.tools.analysis_generation.wrapping_add(1);
+        let generation = self.ui.tools.analysis_generation;
+        self.ui.tools.analysis_doc_id = doc_id;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let checked_scripts = scripts.len();
+            let mut diags = Vec::new();
+            let mut err_count = 0usize;
+            let mut warn_count = 0usize;
+
+            for (r, path, src) in scripts {
+                for d in crate::luau_intellisense::analyze_script(&src, &path, include_warnings) {
+                    let severity = match d.severity {
+                        crate::luau_intellisense::ScriptDiagSeverity::Error => {
+                            err_count += 1;
+                            DiagSeverity::Error
+                        }
+                        crate::luau_intellisense::ScriptDiagSeverity::Warning => {
+                            warn_count += 1;
+                            DiagSeverity::Warning
+                        }
+                    };
+                    diags.push(AnalysisDiag {
+                        script: r,
+                        path: path.clone(),
+                        line: d.line,
+                        severity,
+                        message: format!("[{}] {}", d.code, d.message),
+                    });
+                }
+            }
+
+            diags.sort_by(|a, b| {
+                (a.severity != DiagSeverity::Error)
+                    .cmp(&(b.severity != DiagSeverity::Error))
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+
+            let _ = tx.send(AnalysisJobResult {
+                generation,
+                doc_id,
+                checked_scripts,
+                err_count,
+                warn_count,
+                diags,
+            });
+            ctx.request_repaint();
+        });
+
+        self.ui.tools.analysis_rx = Some(rx);
     }
 
     // =========================================================================
     // 8. Script Activity
     // =========================================================================
 
+    fn refresh_script_activity(&mut self) {
+        let doc = &self.game.doc;
+        let mut rows: Vec<ActivityRow> = Vec::new();
+        for inst in doc.dom.descendants() {
+            let cls = inst.class.as_str();
+            if !matches!(cls, "Script" | "LocalScript" | "ModuleScript") {
+                continue;
+            }
+            let r = inst.referent();
+            let path = crate::mcp::tree::path(doc, r);
+            let disabled = matches!(inst.properties.get(&ustr("Disabled")), Some(Variant::Bool(true)))
+                || matches!(inst.properties.get(&ustr("Enabled")), Some(Variant::Bool(false)));
+            let lines = match inst.properties.get(&ustr("Source")) {
+                Some(Variant::String(s)) => {
+                    if s.is_empty() {
+                        0
+                    } else {
+                        s.bytes().filter(|&b| b == b'\n').count() + 1
+                    }
+                }
+                _ => 0,
+            };
+            let cls_string = cls.to_string();
+            let cls_lower = cls_string.to_lowercase();
+            let path_lower = path.to_lowercase();
+            rows.push(ActivityRow {
+                script: r,
+                cls: cls_string,
+                cls_lower,
+                path,
+                path_lower,
+                disabled,
+                lines,
+            });
+        }
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        self.ui.tools.activity_rows = rows;
+        self.ui.tools.activity_doc_id = self.game.doc.id;
+        self.ui.tools.activity_last_rev = self.game.doc.revision;
+        self.ui.tools.activity_has_run = true;
+        self.ui.tools.activity_last_scan = Some(Instant::now());
+        self.rebuild_script_activity_filter();
+    }
+
+    fn rebuild_script_activity_filter(&mut self) {
+        let q = self.ui.tools.activity_filter.trim().to_lowercase();
+        self.ui.tools.activity_filtered.clear();
+        if q.is_empty() {
+            self.ui.tools.activity_filtered.extend(0..self.ui.tools.activity_rows.len());
+        } else {
+            for (idx, row) in self.ui.tools.activity_rows.iter().enumerate() {
+                if row.path_lower.contains(&q) || row.cls_lower.contains(&q) {
+                    self.ui.tools.activity_filtered.push(idx);
+                }
+            }
+        }
+        self.ui.tools.activity_last_filter = self.ui.tools.activity_filter.clone();
+    }
+
     pub fn script_activity_panel_ui(&mut self, ui: &mut egui::Ui) {
         let playing = self.game.is_playing();
+        let mut force_refresh = false;
         ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() {
+                force_refresh = true;
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.ui.tools.activity_filter)
                     .hint_text("Filter scripts…")
@@ -2084,69 +2312,86 @@ impl Editor {
                 "Edit Mode".to_string()
             };
             ui.label(RichText::new(status).small().color(pal().text_muted));
+            ui.label(
+                RichText::new(format!("· {} scripts", self.ui.tools.activity_filtered.len()))
+                    .small()
+                    .color(pal().text_muted),
+            );
         });
         ui.separator();
 
-        let q = self.ui.tools.activity_filter.trim().to_lowercase();
-        let doc = &self.game.doc;
-        let mut rows: Vec<(Ref, String, String, bool, usize)> = Vec::new();
-        for inst in doc.dom.descendants() {
-            let cls = inst.class.as_str();
-            if !matches!(cls, "Script" | "LocalScript" | "ModuleScript") {
-                continue;
+        let doc_changed = !self.ui.tools.activity_has_run
+            || self.ui.tools.activity_doc_id != self.game.doc.id;
+        let rev_changed = self.ui.tools.activity_last_rev != self.game.doc.revision;
+        if force_refresh || doc_changed {
+            self.refresh_script_activity();
+        } else if rev_changed {
+            let cooldown_elapsed = self
+                .ui
+                .tools
+                .activity_last_scan
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(500));
+            if cooldown_elapsed {
+                self.refresh_script_activity();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
             }
-            let r = inst.referent();
-            let path = crate::mcp::tree::path(doc, r);
-            if !q.is_empty() && !path.to_lowercase().contains(&q) && !cls.to_lowercase().contains(&q) {
-                continue;
-            }
-            let disabled = matches!(inst.properties.get(&ustr("Disabled")), Some(Variant::Bool(true)))
-                || matches!(inst.properties.get(&ustr("Enabled")), Some(Variant::Bool(false)));
-            let lines = match inst.properties.get(&ustr("Source")) {
-                Some(Variant::String(s)) => s.lines().count().max(1),
-                _ => 0,
-            };
-            rows.push((r, cls.to_string(), path, disabled, lines));
         }
-        rows.sort_by(|a, b| a.2.cmp(&b.2));
+        if self.ui.tools.activity_filter != self.ui.tools.activity_last_filter {
+            self.rebuild_script_activity_filter();
+        }
 
         let mut open_ref: Option<Ref> = None;
         let mut toggle_disabled: Option<(Ref, bool)> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("script_activity_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if rows.is_empty() {
+        if self.ui.tools.activity_filtered.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("script_activity_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     ui.label(RichText::new("No scripts found.").color(pal().text_muted));
-                    return;
-                }
-                for (r, cls, path, disabled, lines) in rows {
-                    ui.horizontal(|ui| {
-                        crate::icons::class_icon(ui, &cls, 16.0);
-                        let active_badge = if cls == "ModuleScript" {
-                            ("Module", pal().text_muted)
-                        } else if disabled {
-                            ("Disabled", pal().text_muted)
-                        } else if playing {
-                            ("Running", pal().success)
-                        } else {
-                            ("Ready", pal().info)
-                        };
-                        ui.label(RichText::new(active_badge.0).small().color(active_badge.1));
-                        if ui.link(&path).clicked() {
-                            open_ref = Some(r);
-                        }
-                        ui.label(RichText::new(format!("{lines}L")).small().color(pal().text_muted));
-                        if cls != "ModuleScript" {
-                            let mut dis = disabled;
-                            if ui.add_enabled(!playing, egui::Checkbox::new(&mut dis, "Disabled")).changed() {
-                                toggle_disabled = Some((r, dis));
-                            }
-                        }
-                    });
-                }
-            });
+                });
+        } else {
+            const ACTIVITY_ROW_H: f32 = 22.0;
+            let total = self.ui.tools.activity_filtered.len();
+            egui::ScrollArea::vertical()
+                .id_salt("script_activity_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, ACTIVITY_ROW_H, total, |ui, range| {
+                    for idx in range {
+                        let row_idx = self.ui.tools.activity_filtered[idx];
+                        let row = &self.ui.tools.activity_rows[row_idx];
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width().max(1.0), ACTIVITY_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                crate::icons::class_icon(ui, &row.cls, 16.0);
+                                let active_badge = if row.cls == "ModuleScript" {
+                                    ("Module", pal().text_muted)
+                                } else if row.disabled {
+                                    ("Disabled", pal().text_muted)
+                                } else if playing {
+                                    ("Running", pal().success)
+                                } else {
+                                    ("Ready", pal().info)
+                                };
+                                ui.label(RichText::new(active_badge.0).small().color(active_badge.1));
+                                if ui.link(&row.path).clicked() {
+                                    open_ref = Some(row.script);
+                                }
+                                ui.label(RichText::new(format!("{}L", row.lines)).small().color(pal().text_muted));
+                                if row.cls != "ModuleScript" {
+                                    let mut dis = row.disabled;
+                                    if ui.add_enabled(!playing, egui::Checkbox::new(&mut dis, "Disabled")).changed() {
+                                        toggle_disabled = Some((row.script, dis));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                });
+        }
 
         if let Some(r) = open_ref {
             self.open_script.push(r);
@@ -2160,6 +2405,13 @@ impl Editor {
                 ],
                 None,
             );
+            for row in &mut self.ui.tools.activity_rows {
+                if row.script == r {
+                    row.disabled = dis;
+                    break;
+                }
+            }
+            self.ui.tools.activity_last_rev = self.game.doc.revision;
         }
     }
 

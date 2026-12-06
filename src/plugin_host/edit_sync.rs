@@ -86,81 +86,125 @@ fn edit_weld_offset(d: &Document, j: Ref, p0: Ref, p1: Ref) -> Option<Xform> {
 /// `Part1`, `Enabled`) to `Part1.CFrame` and downstream child limbs so
 /// animation plugins like Eclipse Animator visibly pose rigs in the Edit
 /// viewport, matching Roblox Studio.
-fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>) {
+#[derive(Default)]
+struct EditJointCache {
+    valid: bool,
+    doc_id: u64,
+    workspace: Option<Ref>,
+    tree_revision: u64,
+    by_part0: HashMap<Ref, Vec<Ref>>,
+    joints: Vec<Ref>,
+}
+
+impl EditJointCache {
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    fn ensure(&mut self, d: &Document) {
+        let ws = d.workspace();
+        if self.valid
+            && self.doc_id == d.id
+            && self.workspace == ws
+            && self.tree_revision == d.tree_revision
+        {
+            return;
+        }
+        self.by_part0.clear();
+        self.joints.clear();
+        if let Some(ws) = ws {
+            for inst in d.dom.descendants_of(ws) {
+                let cls = inst.class.as_str();
+                if !is_edit_joint_class(cls) {
+                    continue;
+                }
+                let j = inst.referent();
+                self.joints.push(j);
+                let parts = if cls == "WeldConstraint" {
+                    rustudio_core::body::joint_parts(d, j)
+                } else {
+                    rustudio_core::body::joint_frames_for(d, inst).map(|(p0, p1, _, _)| (p0, p1))
+                };
+                if let Some((p0, p1)) = parts {
+                    if p0 != p1
+                        && d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+                        && d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+                    {
+                        self.by_part0.entry(p0).or_default().push(j);
+                    }
+                }
+            }
+        }
+        self.valid = true;
+        self.doc_id = d.id;
+        self.workspace = ws;
+        self.tree_revision = d.tree_revision;
+    }
+}
+
+fn eval_edit_joint(d: &Document, j: Ref) -> Option<(Ref, Ref, Xform)> {
+    let inst = d.dom.get_by_ref(j)?;
+    let cls = inst.class.as_str();
+    if !is_edit_joint_class(cls) || !rustudio_core::body::joint_enabled(d, j) {
+        return None;
+    }
+    if cls == "WeldConstraint" {
+        let (p0, p1) = rustudio_core::body::joint_parts(d, j)?;
+        if p0 == p1 {
+            return None;
+        }
+        let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+        let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+        if !p0_ok || !p1_ok {
+            return None;
+        }
+        let rel = edit_weld_offset(d, j, p0, p1)?;
+        Some((p0, p1, rel))
+    } else {
+        let (p0, p1, c0, c1) = rustudio_core::body::joint_frames_for(d, inst)?;
+        if p0 == p1 {
+            return None;
+        }
+        let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+        let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+        if !p0_ok || !p1_ok {
+            return None;
+        }
+        let t = match cls {
+            "Motor6D" | "AnimationConstraint" => match d.prop(j, "Transform") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            },
+            "Motor" => {
+                let angle = match d.prop(j, "CurrentAngle") {
+                    Some(Variant::Float32(a)) => a,
+                    Some(Variant::Float64(a)) => a as f32,
+                    _ => 0.0,
+                };
+                Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(angle) }
+            }
+            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+        };
+        let rel = xform_compose(&xform_compose(&c0, &t), &c1.inverse());
+        Some((p0, p1, rel))
+    }
+}
+
+fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>, cache: &mut EditJointCache) {
     if dirty_joints.is_empty() {
         return;
     }
-    let Some(ws) = d.workspace() else { return };
-
-    // Collect all enabled joints under Workspace and their relative transforms
-    // `rel = C0 * Transform * C1^-1` so `Part1 = Part0 * rel`.
-    let mut by_part0: HashMap<Ref, Vec<(Ref, Ref, Xform)>> = HashMap::new();
-    let mut joint_info: HashMap<Ref, (Ref, Ref, Xform)> = HashMap::new();
-    for inst in d.dom.descendants_of(ws) {
-        let cls = inst.class.as_str();
-        if !is_edit_joint_class(cls) {
-            continue;
-        }
-        let j = inst.referent();
-        if !rustudio_core::body::joint_enabled(d, j) {
-            continue;
-        }
-        let (p0, p1, rel) = if cls == "WeldConstraint" {
-            let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) else {
-                continue;
-            };
-            if p0 == p1 {
-                continue;
-            }
-            let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-            let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-            if !p0_ok || !p1_ok {
-                continue;
-            }
-            let Some(rel) = edit_weld_offset(d, j, p0, p1) else {
-                continue;
-            };
-            (p0, p1, rel)
-        } else {
-            let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames_for(d, inst) else {
-                continue;
-            };
-            if p0 == p1 {
-                continue;
-            }
-            let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-            let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-            if !p0_ok || !p1_ok {
-                continue;
-            }
-            let t = match cls {
-                "Motor6D" | "AnimationConstraint" => match d.prop(j, "Transform") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                },
-                "Motor" => {
-                    let angle = match d.prop(j, "CurrentAngle") {
-                        Some(Variant::Float32(a)) => a,
-                        Some(Variant::Float64(a)) => a as f32,
-                        _ => 0.0,
-                    };
-                    Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(angle) }
-                }
-                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-            };
-            let rel = xform_compose(&xform_compose(&c0, &t), &c1.inverse());
-            (p0, p1, rel)
-        };
-        by_part0.entry(p0).or_default().push((j, p1, rel));
-        joint_info.insert(j, (p0, p1, rel));
+    if d.workspace().is_none() {
+        return;
     }
+    cache.ensure(d);
 
-    // Determine which Part1s are driven by dirty joints so multi-joint chains
-    // modified in the same frame (e.g. RootJoint + Right Shoulder) solve top-down.
+    let mut joint_info: HashMap<Ref, (Ref, Ref, Xform)> = HashMap::with_capacity(dirty_joints.len());
     let mut dirty_part1s: HashSet<Ref> = HashSet::new();
     for &j in dirty_joints {
-        if let Some(&(_, p1, _)) = joint_info.get(&j) {
-            dirty_part1s.insert(p1);
+        if let Some(info) = eval_edit_joint(d, j) {
+            dirty_part1s.insert(info.1);
+            joint_info.insert(j, info);
         }
     }
 
@@ -168,7 +212,6 @@ fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>) {
     let mut queue: VecDeque<Ref> = VecDeque::new();
     let mut writes: Vec<(Ref, Xform)> = Vec::new();
 
-    // Seed from dirty joints whose Part0 is not itself driven by another dirty joint.
     let mut seeded_any = false;
     for &j in dirty_joints {
         let Some(&(p0, p1, rel)) = joint_info.get(&j) else { continue };
@@ -186,7 +229,6 @@ fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>) {
             queue.push_back(p1);
         }
     }
-    // Fallback if dirty joints form a cycle without an external root.
     if !seeded_any {
         for &j in dirty_joints {
             let Some(&(p0, p1, rel)) = joint_info.get(&j) else { continue };
@@ -202,11 +244,13 @@ fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>) {
         }
     }
 
-    // Propagate downstream through all child joints / welds attached to moved parts.
     while let Some(part) = queue.pop_front() {
         let Some(&at) = placed.get(&part) else { continue };
-        let Some(children) = by_part0.get(&part) else { continue };
-        for &(_j, p1, rel) in children {
+        let Some(children) = cache.by_part0.get(&part) else { continue };
+        for &j in children {
+            let Some((_, p1, rel)) = joint_info.get(&j).copied().or_else(|| eval_edit_joint(d, j)) else {
+                continue;
+            };
             if placed.contains_key(&p1) {
                 continue;
             }
@@ -248,6 +292,7 @@ pub struct EditSync {
     parents: HashMap<Ref, Ref>,
     built: bool,
     selection: Vec<Ref>,
+    joint_cache: EditJointCache,
 }
 
 impl EditSync {
@@ -258,6 +303,7 @@ impl EditSync {
 
     fn rebuild(&mut self, d: &Document) {
         self.parents.clear();
+        self.joint_cache.invalidate();
         let root = d.dom.root_ref();
         for i in d.dom.descendants_of(root) {
             if i.referent() != root {
@@ -288,11 +334,18 @@ impl EditSync {
                 for m in list {
                     match m {
                         Mark::Prop(r, name) => {
+                            if matches!(
+                                name.as_str(),
+                                "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled"
+                            ) {
+                                self.joint_cache.invalidate();
+                            }
                             if seen_props.insert((r, name)) {
                                 out.props.push((r, name.to_string()));
                             }
                         }
                         Mark::Tree(r) => {
+                            self.joint_cache.invalidate();
                             if seen_trees.insert(r) {
                                 self.tree_change(d, r, &mut out);
                             }
@@ -383,6 +436,7 @@ impl EditSync {
             for m in list {
                 match m {
                     Mark::Tree(r) => {
+                        self.joint_cache.invalidate();
                         if seen.insert(r) {
                             let before = sink.trees.len();
                             let was_in = self.parents.contains_key(&r);
@@ -406,6 +460,12 @@ impl EditSync {
                             .get_by_ref(r)
                             .is_some_and(|i| is_edit_joint_class(i.class.as_str()))
                         {
+                            if matches!(
+                                name.as_str(),
+                                "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled"
+                            ) {
+                                self.joint_cache.invalidate();
+                            }
                             dirty_joints.insert(r);
                         } else if name.as_str() == "CFrame"
                             && d.dom
@@ -442,39 +502,23 @@ impl EditSync {
             }
         } else {
             self.rebuild(d);
-            if let Some(ws) = d.workspace() {
-                for inst in d.dom.descendants_of(ws) {
-                    if is_edit_joint_class(inst.class.as_str()) {
-                        dirty_joints.insert(inst.referent());
-                    }
-                }
-            }
+            self.joint_cache.ensure(d);
+            dirty_joints.extend(self.joint_cache.joints.iter().copied());
             touched = true;
         }
         if !dirty_cframe_parts.is_empty() {
-            if let Some(ws) = d.workspace() {
-                for inst in d.dom.descendants_of(ws) {
-                    if !is_edit_joint_class(inst.class.as_str()) {
-                        continue;
-                    }
-                    let j = inst.referent();
-                    if !rustudio_core::body::joint_enabled(d, j) {
-                        continue;
-                    }
-                    let p0 = if inst.class.as_str() == "WeldConstraint" {
-                        rustudio_core::body::joint_parts(d, j).map(|(p0, _)| p0)
-                    } else {
-                        rustudio_core::body::joint_frames_for(d, inst).map(|(p0, _, _, _)| p0)
-                    };
-                    if let Some(p0) = p0 {
-                        if dirty_cframe_parts.contains(&p0) {
+            self.joint_cache.ensure(d);
+            for &p0 in &dirty_cframe_parts {
+                if let Some(joints) = self.joint_cache.by_part0.get(&p0) {
+                    for &j in joints {
+                        if rustudio_core::body::joint_enabled(d, j) {
                             dirty_joints.insert(j);
                         }
                     }
                 }
             }
         }
-        solve_edit_joints(d, &dirty_joints);
+        solve_edit_joints(d, &dirty_joints, &mut self.joint_cache);
         // (The selection is compared at the next `take`: a plugin's own
         // Selection:Set is announced then too.)
         touched

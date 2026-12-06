@@ -503,7 +503,7 @@ use rustudio_render::{
 use crate::{
     game::GameHost,
     keys::PhysicalKeys,
-    play::{PlayKeyboard, PlaySession, game::{Flash, PlayInput}},
+    play::{PlayKeyboard, PlaySession, PlayViewTarget, game::{Flash, PlayInput}},
 };
 
 /// Information needed by the Play chrome and the game viewport. The
@@ -526,6 +526,10 @@ struct Presentation {
     view: PlayView,
     time: f64,
     showing: Side,
+    active_view: PlayViewTarget,
+    active_client: usize,
+    client_count: usize,
+    server_authority: bool,
     mouse_behavior: u32,
     mouse_icon: bool,
     cursor_image: Option<String>,
@@ -869,6 +873,10 @@ impl Publication {
                 view,
                 time: s.time,
                 showing: s.showing,
+                active_view: s.active_view,
+                active_client: s.active_client,
+                client_count: s.client_count,
+                server_authority: s.server_authority,
                 mouse_behavior: s.mouse_behavior,
                 mouse_icon: s.mouse_icon,
                 cursor_image: s.cursor_image.clone(),
@@ -917,6 +925,10 @@ impl Publication {
         }
         let s = game.play.as_mut().expect("Play presentation retained");
         s.showing = frame.showing;
+        s.active_view = frame.active_view;
+        s.active_client = frame.active_client;
+        s.client_count = frame.client_count;
+        s.server_authority = frame.server_authority;
         s.time = frame.time;
         s.mouse_behavior = frame.mouse_behavior;
         s.mouse_icon = frame.mouse_icon;
@@ -1006,6 +1018,10 @@ impl Game {
     }
 
     pub fn start_play_threaded(&mut self, mode: RunMode, host: &mut dyn GameHost, clear: bool, live_ids: Option<(u64, u64)>) {
+        self.start_play_threaded_with_clients(mode, host, clear, live_ids, 1);
+    }
+
+    pub fn start_play_threaded_with_clients(&mut self, mode: RunMode, host: &mut dyn GameHost, clear: bool, live_ids: Option<(u64, u64)>, client_count: u8) {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
@@ -1052,12 +1068,12 @@ impl Game {
             game.play_shows_client = show_client;
             game.keep_game_settings = keep_game_settings;
             game.fixed_dt = fixed_dt;
-            game.start_play(mode, worker_host, false, live_ids);
+            game.start_play_with_clients(mode, worker_host, false, live_ids, client_count);
         }) {
             Ok(worker) => worker,
             Err(err) => {
                 self.warn(format!("Play worker could not start ({err})"));
-                return self.start_play(mode, host, clear, live_ids);
+                return self.start_play_with_clients(mode, host, clear, live_ids, client_count);
             }
         };
         let Ok(reply) = worker.submit(|game, host| {
@@ -1233,7 +1249,7 @@ impl ThreadedPlay {
 }
 
 impl Game {
-    pub(super) fn show_worker_side(&mut self, side: Side, host: &mut dyn GameHost) {
+    pub(super) fn show_worker_target(&mut self, target: PlayViewTarget, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
         threaded.queue_edits(EditorEdits::take(self));
         match threaded.receive(self, host, true) {
@@ -1244,15 +1260,15 @@ impl Game {
             }
             Receive::Stopped => return,
         }
-        let edits = threaded.queued_edits.take().expect("edits scanned before side change");
+        let edits = threaded.queued_edits.take().expect("edits scanned before view target change");
         let mut source = threaded.source.take().expect("last snapshot was applied");
         let Ok(reply) = threaded.worker.submit(move |game, worker_host| {
             edits.apply(game);
-            game.show_play_side(side, worker_host);
+            game.show_play_target(target, worker_host);
             let ui = worker_host.hooks.capture_play_ui(game);
             (Publication::capture(game, &mut source, None, true, ui), source)
         }) else {
-            self.error("Play worker stopped before changing sides");
+            self.error("Play worker stopped before changing view target");
             self.stop_play(host);
             return;
         };

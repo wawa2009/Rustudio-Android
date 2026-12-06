@@ -90,8 +90,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     ctx.set(
         "owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
-            if kind == "GamePass" || kind == "Bundle" {
+        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
+            if kind == "GamePass" || kind == "Bundle" || kind == "Asset" {
                 state(lua)?.raw_set(format!("owned:{kind}:{user}:{id}"), true)?;
             }
             Ok(())
@@ -154,6 +154,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 inst,
                 kind: RemoteKind::Event,
                 args: xs,
+                target: None,
             });
             Ok(())
         })?,
@@ -205,7 +206,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
 pub const SOURCE: &str = r#"
 local ctx=...
-local pending={};local client={};local queue={};local active;local waiting={}
+local pending={};local completed={};local client={};local queue={};local active;local waiting={}
 local module={methods={}};local bound_handlers={}
 local names={PromptPurchase='Asset',PromptGamePassPurchase='GamePass',PromptProductPurchase='Product',PromptBundlePurchase='Bundle',PromptSubscriptionPurchase='Subscription',PromptPremiumPurchase='RobloxSubscription',PromptRobloxSubscriptionPurchase='RobloxSubscription'}
 local events={Asset='PromptPurchaseFinished',GamePass='PromptGamePassPurchaseFinished',Product='PromptProductPurchaseFinished',Bundle='PromptBundlePurchaseFinished',Subscription='PromptSubscriptionPurchaseFinished'}
@@ -215,7 +216,7 @@ local function fire(request,purchased)
     if request.kind=='RobloxSubscription' then
         ctx.fire(request.service,'PromptRobloxSubscriptionPurchaseFinished',request.player,purchased);return
     end
-    if purchased and ctx.owned then ctx.owned(request.kind,request.player.UserId,request.id) end
+    if purchased and ctx.owned and (request.kind=='GamePass' or request.kind=='Bundle' or request.kind=='Asset') then ctx.owned(request.kind,request.player.UserId,request.id) end
     local who=request.kind=='Product' and request.player.UserId or request.player
     ctx.fire(request.service,events[request.kind],who,request.id,purchased)
 end
@@ -255,7 +256,7 @@ end
 local function complete_server(token,player,purchased)
     local request=pending[token]
     if not request or request.player~=player then return end
-    pending[token]=nil
+    pending[token]=nil;completed[token]=true
     fire(request,purchased and request.purchased==true)
 end
 function module.close(token)
@@ -267,7 +268,7 @@ function module.close(token)
     local purchased=request.purchased==true
     if not request.signaled then
         if ctx.server() and not ctx.peer() then complete_server(token,request.player,purchased)
-        else fire(request,purchased);if ctx.peer() then ctx.send(request.service,'complete',token,purchased) end end
+        else fire(request,purchased);if ctx.peer() then ctx.send(request.service,'complete',token,purchased,request.kind,request.id) end end
     end
     module.pump()
 end
@@ -275,7 +276,7 @@ function module.confirm(token)
     local request=client[token]
     if not request or request.closed or request.purchased or request.error then return end
     request.purchased=true
-    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price)
+    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price,request.kind,request.id)
     else
         local server=pending[token];if server then server.purchased=true;receipt(server) end
         if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
@@ -285,7 +286,7 @@ function module.confirm(token)
         -- the mock server property replication (measured Client timeout: eight seconds).
         request.signaled=true
         if ctx.server() and not ctx.peer() then complete_server(token,request.player,true)
-        else fire(request,true);if ctx.peer() then ctx.send(request.service,'complete',token,true) end end
+        else fire(request,true);if ctx.peer() then ctx.send(request.service,'complete',token,true,request.kind,request.id) end end
         schedule(function()
             local start=os.clock()
             while not request.player.HasRobloxSubscription and os.clock()-start<8 do task.wait() end
@@ -366,11 +367,31 @@ function module.pump()
             if request.kind=='RobloxSubscription' then return subscription_info() end
             if ctx.metadata then return ctx.metadata(request.kind,request.id) end
             local m=game:GetService('MarketplaceService')
-            if request.kind=='Subscription' then return m:GetSubscriptionProductInfoAsync(request.id) end
-            local info=request.kind=='Bundle' and __ws_bundle_details(request.id) or m:GetProductInfoAsync(request.id,Enum.InfoType[request.kind])
-            if request.kind=='Asset' then info.__owned=m:PlayerOwnsAssetAsync(request.player,request.id)
-            elseif request.kind=='Bundle' then info.__owned=m:PlayerOwnsBundleAsync(request.player,request.id)
-            elseif request.kind=='GamePass' then info.__owned=m:UserOwnsGamePassAsync(request.player.UserId,request.id) end
+            local info
+            local info_ok,info_res=pcall(function()
+                if request.kind=='Subscription' then return m:GetSubscriptionProductInfoAsync(request.id) end
+                return request.kind=='Bundle' and __ws_bundle_details(request.id) or m:GetProductInfoAsync(request.id,Enum.InfoType[request.kind])
+            end)
+            if info_ok then
+                info=info_res
+            else
+                local msg=string.lower(tostring(info_res or ''))
+                if string.find(msg,'signed out',1,true) or string.find(msg,'offline',1,true) or string.find(msg,'network',1,true) or string.find(msg,'connect',1,true) or string.find(msg,'dns',1,true) or string.find(msg,'failed to lookup',1,true) then
+                    info={Name='Test Item '..tostring(request.id),PriceInRobux=0,IsForSale=true}
+                else
+                    error(info_res,0)
+                end
+            end
+            local owned_ok,owned_res=pcall(function()
+                if request.kind=='Asset' then return m:PlayerOwnsAssetAsync(request.player,request.id)
+                elseif request.kind=='Bundle' then return m:PlayerOwnsBundleAsync(request.player,request.id)
+                elseif request.kind=='GamePass' then return m:UserOwnsGamePassAsync(request.player.UserId,request.id) end
+                return false
+            end)
+            if owned_ok then info.__owned=owned_res
+            elseif __ws_owned and (request.kind=='Asset' or request.kind=='Bundle' or request.kind=='GamePass') then
+                info.__owned=__ws_owned(request.kind,request.player.UserId,request.id)==true
+            end
             return info
         end)
         if request.closed then return end
@@ -434,7 +455,17 @@ function module.receive(service,sender,verb,token,a,b,c)
     service=ctx.service and ctx.service() or game:GetService('MarketplaceService')
     if verb=='prompt' and not ctx.server() then return local_prompt(service,token,a,b,c) end
     if not ctx.server() then return end
+    if verb=='register' then
+        if sender and token~=nil and not pending[token] and not completed[token] and type(a)=='string' then
+            pending[token]={service=service,player=sender,kind=a,id=b}
+        end
+        return
+    end
     local request=pending[token]
+    if not request and not completed[token] and sender and token~=nil and type(b)=='string' and (verb=='purchase' or verb=='complete') then
+        request={service=service,player=sender,kind=b,id=c}
+        pending[token]=request
+    end
     if not request or request.player~=sender then return end
     if verb=='purchase' and not request.purchased then
         request.purchased=true;request.price=tonumber(a) or 0;receipt(request)
@@ -496,6 +527,8 @@ for method,kind in names do
         if ctx.server() then
             pending[token]={service=service,player=player,kind=kind,id=id}
             if ctx.peer() then ctx.send(service,'prompt',token,player,kind,id);return end
+        elseif ctx.peer() then
+            ctx.send(service,'register',token,kind,id)
         end
         local_prompt(service,token,player,kind,id)
     end

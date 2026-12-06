@@ -34,6 +34,7 @@ import java.util.Locale;
  * Exposed roots:
  *   - "internal": Context.getFilesDir() (config, state, resources, crashes)
  *   - "external": Context.getExternalFilesDir(null) (places, content, Pictures)
+ *   - "content":  Context.getExternalFilesDir(null)/content (local rbxasset:// overlay)
  *   - "cache":    Context.getCacheDir() (asset caches)
  */
 public class RustudioDocumentsProvider extends DocumentsProvider {
@@ -42,6 +43,7 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
 
     private static final String ROOT_ID_INTERNAL = "internal";
     private static final String ROOT_ID_EXTERNAL = "external";
+    private static final String ROOT_ID_CONTENT = "content";
     private static final String ROOT_ID_CACHE = "cache";
 
     private static final String[] DEFAULT_ROOT_PROJECTION = new String[] {
@@ -93,6 +95,11 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
             ensureDirExists(externalDir);
             if (externalDir.isDirectory()) {
                 addRootRow(result, ROOT_ID_EXTERNAL, "Rustudio", "External Data (Places, Assets)", externalDir, iconRes);
+                final File contentDir = new File(externalDir, "content");
+                ensureDirExists(contentDir);
+                if (contentDir.isDirectory()) {
+                    addRootRow(result, ROOT_ID_CONTENT, "Rustudio Content", "Local Content (rbxasset://)", contentDir, iconRes);
+                }
             }
         }
 
@@ -451,6 +458,8 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
         if (isRoot) {
             if ((ROOT_ID_EXTERNAL + ":").equals(docId)) {
                 displayName = "Rustudio External Data";
+            } else if ((ROOT_ID_CONTENT + ":").equals(docId)) {
+                displayName = "Rustudio Content";
             } else if ((ROOT_ID_CACHE + ":").equals(docId)) {
                 displayName = "Rustudio Cache";
             } else {
@@ -480,6 +489,9 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
             dir = context.getFilesDir();
         } else if (ROOT_ID_EXTERNAL.equals(rootId)) {
             dir = context.getExternalFilesDir(null);
+        } else if (ROOT_ID_CONTENT.equals(rootId)) {
+            final File externalDir = context.getExternalFilesDir(null);
+            dir = externalDir != null ? new File(externalDir, "content") : null;
         } else if (ROOT_ID_CACHE.equals(rootId)) {
             dir = context.getCacheDir();
         } else {
@@ -589,6 +601,7 @@ public class RustudioDocumentsProvider extends DocumentsProvider {
         }
         return (ROOT_ID_INTERNAL + ":").equals(docId)
                 || (ROOT_ID_EXTERNAL + ":").equals(docId)
+                || (ROOT_ID_CONTENT + ":").equals(docId)
                 || (ROOT_ID_CACHE + ":").equals(docId);
     }
 

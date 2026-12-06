@@ -307,7 +307,7 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
             continue;
         }
         let Some(class) = d.class_of(sp.r) else { continue };
-        let Some(xf) = rustudio_render::scene::xform_of(d, sp.r) else { continue };
+        let xf = sp.xf;
         let size = sp.size;
         let mesh_class = class == "MeshPart" || rustudio_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {

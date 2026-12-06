@@ -15,7 +15,7 @@ pub struct Stub {
     pub default: &'static str,
 }
 
-pub static STUBS: [Stub; 4618] = [
+pub static STUBS: [Stub; 4620] = [
     Stub { class: "Object", member: "ClassName", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "className", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "GetPropertyChangedSignal", kind: Kind::Function, read_only: false, default: "@signal" },
@@ -2159,7 +2159,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "Highlight", member: "OutlineColor", kind: Kind::Property, read_only: false, default: "Color3.new()" },
     Stub { class: "Highlight", member: "OutlineTransparency", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "HttpRbxApiService", member: "RequestLimitedAsync", kind: Kind::Function, read_only: false, default: "\"\"" },
-    Stub { class: "HttpService", member: "HttpEnabled", kind: Kind::Property, read_only: true, default: "false" },
+    Stub { class: "HttpService", member: "HttpEnabled", kind: Kind::Property, read_only: false, default: "false" },
     Stub { class: "HttpService", member: "CreateWebStreamClient", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "HttpService", member: "GenerateGUID", kind: Kind::Function, read_only: false, default: "\"\"" },
     Stub { class: "HttpService", member: "GetSecret", kind: Kind::Function, read_only: false, default: "nil" },
@@ -3126,6 +3126,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "Workspace", member: "AirDensity", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "Workspace", member: "AirTurbulenceIntensity", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "Workspace", member: "AllowThirdPartySales", kind: Kind::Property, read_only: false, default: "false" },
+    Stub { class: "Workspace", member: "AuthorityMode", kind: Kind::Property, read_only: false, default: "Enum.AuthorityMode.Automatic" },
     Stub { class: "Workspace", member: "ClientAnimatorThrottling", kind: Kind::Property, read_only: false, default: "Enum.ClientAnimatorThrottlingMode.Default" },
     Stub { class: "Workspace", member: "CurrentCamera", kind: Kind::Property, read_only: false, default: "nil" },
     Stub { class: "Workspace", member: "DistributedGameTime", kind: Kind::Property, read_only: false, default: "0" },
@@ -3618,6 +3619,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "RunService", member: "IsStudio", kind: Kind::Function, read_only: false, default: "false" },
     Stub { class: "RunService", member: "SetPredictionMode", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "RunService", member: "UnbindFromRenderStep", kind: Kind::Function, read_only: false, default: "nil" },
+    Stub { class: "RunService", member: "UnbindFromSimulation", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "RunService", member: "Heartbeat", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "RunService", member: "Misprediction", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "RunService", member: "PostSimulation", kind: Kind::Event, read_only: false, default: "" },
@@ -4243,7 +4245,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "UIFlexItem", member: "GrowRatio", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "UIFlexItem", member: "ItemLineAlignment", kind: Kind::Property, read_only: false, default: "Enum.ItemLineAlignment.Automatic" },
     Stub { class: "UIFlexItem", member: "ShrinkRatio", kind: Kind::Property, read_only: false, default: "0" },
-    Stub { class: "UIGradient", member: "Color", kind: Kind::Property, read_only: false, default: "ColorSequence.new(Color3.new())" },
+    Stub { class: "UIGradient", member: "Color", kind: Kind::Property, read_only: false, default: "ColorSequence.new(Color3.new(1, 1, 1))" },
     Stub { class: "UIGradient", member: "Enabled", kind: Kind::Property, read_only: false, default: "true" },
     Stub { class: "UIGradient", member: "Offset", kind: Kind::Property, read_only: false, default: "Vector2.new()" },
     Stub { class: "UIGradient", member: "Rotation", kind: Kind::Property, read_only: false, default: "0" },

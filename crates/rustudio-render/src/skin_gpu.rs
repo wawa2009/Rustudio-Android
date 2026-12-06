@@ -85,10 +85,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Computes a fast deterministic signature for a `skin::Base`'s bone/weight
+/// layout so regenerating auto-skin weights (or sharing one MeshId across two
+/// parts with different SmartBone rigs) never reuses a stale GPU source buffer.
+fn base_source_hash(base: &crate::skin::Base) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, base.positions.len() as u64);
+    mix(&mut h, base.skin.bones.len() as u64);
+    for b in &base.skin.bones {
+        for &byte in b.name.as_bytes() {
+            mix(&mut h, byte as u64);
+        }
+        mix(&mut h, b.pos.x.to_bits() as u64);
+        mix(&mut h, b.pos.y.to_bits() as u64);
+        mix(&mut h, b.pos.z.to_bits() as u64);
+    }
+    let n = base.skin.corner_weights.len();
+    if n > 0 {
+        let step = (n / 16).max(1);
+        let mut i = 0;
+        while i < n {
+            let ws = base.skin.corner_weights[i];
+            let ids = base.skin.corner_bones[i];
+            for k in 0..4 {
+                mix(&mut h, ws[k].to_bits() as u64);
+                mix(&mut h, ids[k] as u64);
+            }
+            i += step;
+        }
+    }
+    h
+}
+
 /// A skinned mesh's corners for the GPU.
 struct Source {
     buf: wgpu::Buffer,
     corners: u32,
+    source_hash: u64,
 }
 
 /// One skinned part's GPU state.
@@ -102,6 +139,8 @@ struct Job {
     slot: u32,
     /// Monotonic vertex buffer ID the bind group writes into (to notice a reslot).
     vbuf_id: u64,
+    /// Signature of the `Source` buffer bound at binding 1.
+    source_hash: u64,
     /// Last uploaded uniform params (bit-exact) to skip redundant uniform writes.
     last_params: Option<[[u32; 4]; 5]>,
 }
@@ -110,7 +149,7 @@ pub struct SkinGpu {
     /// None without compute shaders (OpenGL < 4.3): skinned parts then draw
     /// their mesh at rest.
     pipeline: Option<wgpu::ComputePipeline>,
-    sources: HashMap<String, Arc<Source>>,
+    sources: HashMap<(String, u64), Arc<Source>>,
     jobs: HashMap<u32, Job>,
     due: Vec<u32>,
     /// Reusable staging buffer for packed 3x4 palette rows (zero per-frame alloc).
@@ -155,7 +194,9 @@ impl SkinGpu {
     }
 
     fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
-        if let Some(s) = self.sources.get(key) {
+        let source_hash = base_source_hash(base);
+        let cache_key = (key.to_string(), source_hash);
+        if let Some(s) = self.sources.get(&cache_key) {
             return s.clone();
         }
         let n = base.positions.len();
@@ -177,8 +218,11 @@ impl SkinGpu {
         });
         self.bytes += (data.len() * 16) as u64;
         rustudio_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
-        let s = Arc::new(Source { buf, corners: n as u32 });
-        self.sources.insert(key.to_string(), s.clone());
+        let s = Arc::new(Source { buf, corners: n as u32, source_hash });
+        if self.sources.len() > 512 {
+            self.sources.clear();
+        }
+        self.sources.insert(cache_key, s.clone());
         s
     }
 
@@ -202,7 +246,13 @@ impl SkinGpu {
         let stale = self
             .jobs
             .get(&slot)
-            .is_none_or(|j| j.bones != bones || j.corners != src.corners || j.vbuf_id != vbuf_id || j.slot != slot);
+            .is_none_or(|j| {
+                j.bones != bones
+                    || j.corners != src.corners
+                    || j.vbuf_id != vbuf_id
+                    || j.slot != slot
+                    || j.source_hash != src.source_hash
+            });
         if stale {
             let palette = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skin palette"),
@@ -226,7 +276,7 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, last_params: None });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, source_hash: src.source_hash, last_params: None });
         }
         self.scratch_rows.clear();
         self.scratch_rows.reserve(req.palette.len() * 3);

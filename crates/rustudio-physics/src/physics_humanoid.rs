@@ -365,6 +365,14 @@ pub struct Hums {
     /// document (the owner's DataModel drives the connector, T13 / movement-nova), and
     /// the client part → server part map `studio_desc` resolves their attachments with.
     pub(super) owned_descs: HashMap<Ref, crate::solver::joints::instance::Desc>,
+    /// Joint constraints (HingeConstraint, CylindricalConstraint, etc.) on a client-owned
+    /// mechanism that a LocalScript (e.g. A-Chassis) has edited on the client document.
+    pub(super) client_driven_joints: HashSet<Ref>,
+    /// Last seen client-document values of `JOINT_CLIENT_PROPS` per server joint Ref,
+    /// so server-side `apply_vehicle_seats` writes are never misclassified as client edits.
+    pub(super) last_client_joint_props: HashMap<Ref, Vec<Option<rbx_dom_weak::types::Variant>>>,
+    /// Rapier joint data built from the client document for `client_driven_joints`.
+    pub(super) owned_rapier_joints: HashMap<Ref, (rp::GenericJoint, rp::RigidBodyHandle, rp::RigidBodyHandle, Vec<f32>)>,
     pub(super) desc_remap: HashMap<Ref, Ref>,
     /// The ownership boundary (`set_ownership_split`): each collider's side,
     /// and the stand-ins by the body they copy.
@@ -405,6 +413,9 @@ impl Hums {
         self.history.clear();
         self.repl.clear();
         self.fluid_parts.clear();
+        self.client_driven_joints.clear();
+        self.last_client_joint_props.clear();
+        self.owned_rapier_joints.clear();
     }
 }
 
@@ -1956,19 +1967,65 @@ impl Physics {
     /// has, as in Studio, where the owner's own DataModel drives them (probe
     /// T13: the LocalScript sets the vehicle's VectorForce.Force; the server
     /// never sees it, and the vehicle accelerates at F / m all the same).
-    pub fn set_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
+    pub fn set_owned_movers(
+        &mut self,
+        server: &Document,
+        cd: &Document,
+        s2c: &rustudio_core::RefMap,
+        c2s: &rustudio_core::RefMap,
+        owned: &[Ref],
+    ) {
         self.hums.owned_movers.clear();
         self.hums.owned_descs.clear();
+        self.hums.owned_rapier_joints.clear();
         self.hums.foreign.clear();
         self.hums.foreign_descs.clear();
         self.hums.foreign_att.clear();
         if owned.is_empty() {
+            self.hums.client_driven_joints.clear();
+            self.hums.last_client_joint_props.clear();
             return;
         }
         let Some(cws) = cd.workspace() else { return };
-        let asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
+        let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
         if asms.is_empty() {
+            self.hums.client_driven_joints.clear();
+            self.hums.last_client_joint_props.clear();
             return;
+        }
+        // Expand ownership across connected joint constraints (wheels, steering
+        // knuckles, suspension arms) so the whole vehicle mechanism is included.
+        if !self.joint_cons.is_empty() {
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            for &r in &self.joint_cons {
+                let (Some(a0), Some(a1)) = (ref_prop(server, r, "Attachment0"), ref_prop(server, r, "Attachment1")) else {
+                    continue;
+                };
+                let (Some(p0), Some(p1)) = (attachment_part(server, a0), attachment_part(server, a1)) else {
+                    continue;
+                };
+                if let (Some(m0), Some(m1)) = (
+                    self.parts.get(&p0).and_then(|p| p.asm),
+                    self.parts.get(&p1).and_then(|p| p.asm),
+                ) {
+                    if m0 != m1 {
+                        edges.push((m0, m1));
+                    }
+                }
+            }
+            for _ in 0..4 {
+                let mut grew = false;
+                for &(m0, m1) in &edges {
+                    if asms.contains(&m0) && asms.insert(m1) {
+                        grew = true;
+                    } else if asms.contains(&m1) && asms.insert(m0) {
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
         }
         let list: Vec<Ref> = self
             .movers
@@ -2081,6 +2138,86 @@ impl Physics {
                 }
             }
         }
+        // Joint constraints (HingeConstraint, CylindricalConstraint, etc.) on
+        // client-owned mechanisms whose motor/servo/spring properties a LocalScript
+        // (e.g. A-Chassis or mobile car scripts) edited on the client document.
+        const JOINT_CLIENT_PROPS: [&str; 18] = [
+            "Enabled",
+            "ActuatorType",
+            "AngularActuatorType",
+            "AngularVelocity",
+            "MotorMaxTorque",
+            "MotorMaxAcceleration",
+            "MotorMaxAngularAcceleration",
+            "TargetAngle",
+            "ServoMaxTorque",
+            "AngularResponsiveness",
+            "Velocity",
+            "MotorMaxForce",
+            "TargetPosition",
+            "ServoMaxForce",
+            "LinearResponsiveness",
+            "Stiffness",
+            "Damping",
+            "FreeLength",
+        ];
+        let mut owned_joint_refs: HashSet<Ref> = HashSet::default();
+        let joint_list: Vec<Ref> = self.joint_cons.iter().copied().collect();
+        for r in joint_list {
+            let (Some(a0), Some(a1)) = (ref_prop(server, r, "Attachment0"), ref_prop(server, r, "Attachment1")) else {
+                continue;
+            };
+            let (Some(p0), Some(p1)) = (attachment_part(server, a0), attachment_part(server, a1)) else {
+                continue;
+            };
+            let in_owned = self.parts.get(&p0).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))
+                || self.parts.get(&p1).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a));
+            if !in_owned {
+                continue;
+            }
+            owned_joint_refs.insert(r);
+            let Some(&cr) = s2c.get(&r) else { continue };
+            let cur_client: Vec<Option<rbx_dom_weak::types::Variant>> =
+                JOINT_CLIENT_PROPS.iter().map(|&k| cd.prop(cr, k)).collect();
+            let client_edited = match self.hums.last_client_joint_props.get(&r) {
+                Some(prev) => *prev != cur_client,
+                None => false,
+            };
+            self.hums.last_client_joint_props.insert(r, cur_client);
+            if client_edited {
+                self.hums.client_driven_joints.insert(r);
+            }
+            if !self.hums.client_driven_joints.contains(&r) {
+                continue;
+            }
+            self.hums.owned_movers.insert(r);
+            self.hums.desc_remap.clear();
+            for n in ["Attachment0", "Attachment1"] {
+                if let Some(rbx_dom_weak::types::Variant::Ref(a)) = cd.prop(cr, n) {
+                    if !a.is_none() {
+                        if let Some(ap) = cd.dom.get_by_ref(a).map(|i| i.parent()) {
+                            if let Some(&sap) = c2s.get(&ap) {
+                                self.hums.desc_remap.insert(ap, sap);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.studio.is_some() {
+                if let Some(d) = self.studio_desc(cd, cws, cr) {
+                    self.hums.owned_descs.insert(r, d);
+                }
+            } else if bool_prop(cd, cr, "Enabled", true) {
+                if let Some(class) = cd.class_of(cr) {
+                    if let Some(jd) = self.joint_data(cd, cr, &class) {
+                        self.hums.owned_rapier_joints.insert(r, jd);
+                    }
+                }
+            }
+            self.hums.desc_remap.clear();
+        }
+        self.hums.client_driven_joints.retain(|r| owned_joint_refs.contains(r));
+        self.hums.last_client_joint_props.retain(|r, _| owned_joint_refs.contains(r));
     }
 
     /// An Anchored HumanoidRootPart holds the character where its root is

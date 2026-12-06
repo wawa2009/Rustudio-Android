@@ -571,6 +571,8 @@ pub(super) struct LocalHit {
     /// lets the finger through, as Roblox's thumbstick frame relies on.
     pub active: bool,
     pub scrolling: bool,
+    /// Nearest enclosing scrolling-enabled ScrollingFrame ancestor (if any).
+    pub scroll_ancestor: Option<Ref>,
     pub page_layout: Option<Ref>,
     /// Draggable, or holds an enabled UIDragDetector.
     pub drag: bool,
@@ -590,7 +592,7 @@ pub(super) struct LocalHit {
 /// (gui_input.rs `memo_up` drops it and every ancestor's, like Studio's
 /// LayoutDirty / ViewportDirty bits going up the LayoutNode tree).
 pub(super) struct Memo {
-    key: [u32; 29],
+    key: ([u32; 29], Option<Ref>),
     pub(super) segs: Vec<Seg>,
 }
 
@@ -652,6 +654,8 @@ pub(super) struct Down {
     pub turn: f32,
     /// Inherited GuiObject.Interactable (false disables descendant input).
     pub interactable: bool,
+    /// Nearest enclosing scrolling-enabled ScrollingFrame ancestor.
+    pub scroll_ancestor: Option<Ref>,
 }
 
 impl Walk<'_, '_> {
@@ -1921,18 +1925,21 @@ impl<M: AutoText> Sizer<'_, M> {
 impl Walk<'_, '_> {
     /// What a memo depends on besides the document: where and how the walk
     /// reaches the object.
-    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down) -> [u32; 29] {
+    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down) -> ([u32; 29], Option<Ref>) {
         let l = laid.unwrap_or(Rect::NOTHING);
-        [
-            parent.min.x, parent.min.y, parent.max.x, parent.max.y,
-            laid.is_some() as u32 as f32, l.min.x, l.min.y, l.max.x, l.max.y,
-            dn.aff.m[0], dn.aff.m[1], dn.aff.m[2], dn.aff.m[3], dn.aff.t[0], dn.aff.t[1],
-            dn.clip.min.x, dn.clip.min.y, dn.clip.max.x, dn.clip.max.y,
-            dn.alpha, dn.tint[0], dn.tint[1], dn.tint[2], dn.scale, dn.z as f32,
-            self.global_z as u32 as f32, self.abs_offset[0], self.abs_offset[1],
-            dn.interactable as u32 as f32,
-        ]
-        .map(f32::to_bits)
+        (
+            [
+                parent.min.x, parent.min.y, parent.max.x, parent.max.y,
+                laid.is_some() as u32 as f32, l.min.x, l.min.y, l.max.x, l.max.y,
+                dn.aff.m[0], dn.aff.m[1], dn.aff.m[2], dn.aff.m[3], dn.aff.t[0], dn.aff.t[1],
+                dn.clip.min.x, dn.clip.min.y, dn.clip.max.x, dn.clip.max.y,
+                dn.alpha, dn.tint[0], dn.tint[1], dn.tint[2], dn.scale, dn.z as f32,
+                self.global_z as u32 as f32, self.abs_offset[0], self.abs_offset[1],
+                dn.interactable as u32 as f32,
+            ]
+            .map(f32::to_bits),
+            dn.scroll_ancestor,
+        )
     }
 
     fn lens(&self) -> [usize; 5] {
@@ -2176,7 +2183,7 @@ impl Walk<'_, '_> {
         self.gui.walk_kids.push(r);
         for c in children(d, r) {
             self.gui.walk_reads.push((c, r));
-            if !d.class_of(c).is_some_and(|k| doc::is_a(&k, "GuiObject")) {
+            if !d.class_of(c).is_some_and(|k| k == "Folder" || k == "Path2D" || doc::is_a(&k, "GuiObject")) {
                 for x in d.subtree(c) {
                     self.gui.walk_reads.push((x, r));
                     self.gui.walk_kids.push(x);
@@ -2583,6 +2590,7 @@ impl Walk<'_, '_> {
                 sink: interactable && (is_button || textbox || active),
                 active: interactable && boolp(d, r, "Active", is_button),
                 scrolling: scrolling_enabled,
+                scroll_ancestor: dn.scroll_ancestor,
                 page_layout,
                 drag: interactable
                     && (boolp(d, r, "Draggable", false)
@@ -2607,8 +2615,22 @@ impl Walk<'_, '_> {
         if chat_style {
             content = content.shrink(17.0 * me.scale);
         }
-        if (boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup") && me.aff.is_id() {
-            me.clip = me.clip.intersect(rect);
+        if boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup" {
+            let clip_rect = if me.aff.is_id() {
+                rect
+            } else {
+                let mut bb = Rect::NOTHING;
+                for c in [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ] {
+                    bb.extend_with(me.aff.apply(c));
+                }
+                bb
+            };
+            me.clip = me.clip.intersect(clip_rect);
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
@@ -2641,8 +2663,9 @@ impl Walk<'_, '_> {
             let sd = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
             let can_x = sd != 2;
             let can_y = sd != 1;
-            let show_v = can_y && raw.y > rect.height() + 0.5;
-            let show_h = can_x && raw.x > rect.width() + 0.5;
+            let scroll_on = boolp(d, r, "ScrollingEnabled", true);
+            let show_v = scroll_on && th > 0.0 && can_y && raw.y > rect.height() + 1.0;
+            let show_h = scroll_on && th > 0.0 && can_x && raw.x > rect.width() + 1.0;
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
             let vi = enum_u32(d.prop(r, "VerticalScrollBarInset")).unwrap_or(0);
             let hi = enum_u32(d.prop(r, "HorizontalScrollBarInset")).unwrap_or(0);
@@ -2712,15 +2735,19 @@ impl Walk<'_, '_> {
             if chat_style {
                 inner_canvas = inner_canvas.shrink(17.0 * me.scale);
             }
-            self.children(r, inner_canvas, me);
+            let mut child_dn = me;
+            if scrolling_enabled {
+                child_dn.scroll_ancestor = Some(r);
+            }
+            self.children(r, inner_canvas, child_dn);
             let st = num(d, r, "ScrollBarImageTransparency", 0.0);
-            if th > 0.0 && st < 1.0 {
-                if show_v {
+            if scroll_on && th > 0.0 && st < 1.0 {
+                if show_v && canvas.y > rect.height() + 1.0 && canvas.y > window.y + 1.0 {
                     let bar_x = if vpos == 1 { rect.left() } else { rect.right() - th };
                     let track = Rect::from_min_size(Pos2::new(bar_x, rect.top()), egui::vec2(th, window.y));
                     self.scroll_bar(r, track, canvas.y, cp[1], th, st, &me, true, scrolling_enabled);
                 }
-                if show_h {
+                if show_h && canvas.x > rect.width() + 1.0 && canvas.x > window.x + 1.0 {
                     let bar_x = rect.left() + if vpos == 1 && show_v { gutter } else { 0.0 };
                     let track = Rect::from_min_size(Pos2::new(bar_x, rect.bottom() - th), egui::vec2(window.x, th));
                     self.scroll_bar(r, track, canvas.x, cp[0], th, st, &me, false, scrolling_enabled);
@@ -2834,7 +2861,7 @@ impl Walk<'_, '_> {
     fn scroll_bar(&mut self, r: Ref, track: Rect, canvas_len: f32, cp: f32, th: f32, st: f32, me: &Down, vertical: bool, scrolling_enabled: bool) {
         let d = self.input.doc;
         let view = if vertical { track.height() } else { track.width() };
-        if view <= 0.0 || canvas_len <= view {
+        if th <= 0.0 || view <= 0.0 || canvas_len <= view + 1.0 {
             return;
         }
         let len = (view * view / canvas_len).max(2.0 * th).min(view);
@@ -2911,6 +2938,7 @@ impl Walk<'_, '_> {
                     sink: true,
                     active: true,
                     scrolling: true,
+                    scroll_ancestor: None,
                     page_layout: None,
                     drag: false,
                     painted: true,
@@ -3607,10 +3635,12 @@ impl Walk<'_, '_> {
             } else {
                 self.gui.tb_scroll.remove(&r);
             }
-            // Clip overflowing TextBox text/selection/caret to the TextBox bounds.
-            if me.aff.is_id() && (focused || scroll_x > 0.0 || boolp(d, r, "ClipsDescendants", false)) {
-                text_down.clip = me.clip.intersect(rect);
-            }
+        }
+        if is_textbox
+            && me.aff.is_id()
+            && (focused || scroll_x > 0.0 || boolp(d, r, "ClipsDescendants", false))
+        {
+            text_down.clip = me.clip.intersect(rect);
         }
         let pos = Pos2::new(x - scroll_x, y);
         if is_textbox {
@@ -3968,7 +3998,9 @@ impl Walk<'_, '_> {
         // Blinking caret in the focused TextBox (1 physical pixel wide, TextColor3,
         // solid for 0.53s after any input so it stays visible while moving/typing).
         if focused {
-            self.gui.no_cache = Some("focused textbox");
+            if self.gui.focused_textbox_wants_soft_keyboard(d, Some(self.input.rect)) {
+                self.gui.no_cache = Some("focused textbox");
+            }
             let now_s = ui_time(self.ctx);
             let elapsed = (now_s - self.gui.tb_blink).max(0.0);
             let blink_on = ((elapsed / 0.53) as u64) % 2 == 0;
@@ -4434,7 +4466,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let reply_box = &walk.boxes.iter().find(|(r, _)| *r == reply).unwrap().1;
             assert!((reply_box.size[0] - rect.width()).abs() < 0.01);
             assert!((reply_box.pos[0] - rect.left()).abs() < 0.01);
@@ -4493,7 +4525,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None };
             walk.children(wrap, rect, dn);
             walk.children(spread, rect, dn);
             walk.children(page, rect, dn);
@@ -4546,7 +4578,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None };
             walk.children(container, rect, dn);
             walk.children(listed, rect, dn);
             let b_ = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.clone();
@@ -4584,7 +4616,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
             let shadow = walk.items.iter().find(|it| bounds(it).min.x < 46.0).expect("a shadow item");
             let b = bounds(shadow);
@@ -4627,7 +4659,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             assert!(walk.boxes.iter().any(|(r, _)| *r == control), "nested Folder control was skipped");
             let boxes: Vec<_> = tabs.iter().map(|r| &walk.boxes.iter().find(|(k, _)| k == r).unwrap().1).collect();
             assert!((boxes[0].size[0] - 490.0).abs() < 0.01);
@@ -4670,7 +4702,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None };
             walk.children(parent, rect, dn);
             walk.children(holder, rect, dn);
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.clone();
@@ -4714,7 +4746,7 @@ mod layout_tests {
                     gui.text_fit.spent = [Duration::from_secs(1); 2];
                 }
                 let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-                walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+                walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
                 assert_eq!(texts(&walk.items), 1, "frame {frame}: the label's text is drawn");
                 if frame == 1 {
                     assert_eq!(walk.gui.no_cache, Some("text deferred"));
@@ -4747,7 +4779,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
             let a = size(yy);
             assert!((a[0] - 18.0).abs() < 0.01 && (a[1] - 30.0).abs() < 0.01, "RelativeYY {a:?}");
@@ -4788,7 +4820,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = walk.boxes.iter().find(|(k, _)| *k == sf).unwrap().1;
             let laid = b.canvas.unwrap();
             assert_eq!(b.canvas_for([0.0, 0.0, 0.0, 400.0]), Some(laid), "same CanvasSize");
@@ -4837,7 +4869,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None };
             walk.children(t_row, rect, dn);
             walk.children(t_col, rect, dn);
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
@@ -4880,7 +4912,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Cell 80x112 aspect-fit 2:1 -> 80x40; 2x2 grid; BottomRight puts i1 at (85,45), i2 at (0,45), i3 at (85,0).
             assert_eq!(b(lay).window, Some([80.0, 40.0]));
@@ -4937,7 +4969,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             assert_eq!(b(min_gt_max).size, [100.0, 100.0]);
             assert!((b(scale_ar).size[0] - 100.0).abs() < 0.01 && (b(scale_ar).size[1] - 200.0).abs() < 0.01);
@@ -4989,7 +5021,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let down = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true };
+            let down = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None };
             walk.children(flex_box, rect, down);
             walk.children(stretch_box, rect, down);
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
@@ -5027,7 +5059,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // gutter = 16 + 1 = 17 -> acs = (163, 300), aws = (163, 100), child shifted right by 17.
             assert_eq!(b(sf).canvas, Some([163.0, 300.0]));
@@ -5073,7 +5105,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             let (auto_sf, auto_kids) = &frames[0];
             assert_eq!(b(*auto_sf).canvas, Some([100.0, 150.0]), "automatic Y holds three 50 px children");
@@ -5117,7 +5149,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Default Horizontal, stride = 210, acs = (4*200 + 3*10, 120) = (830, 120).
             // Circular initial (dir=0): slots [0, +1, -2, -1].
@@ -5156,11 +5188,266 @@ mod layout_tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
             let bx = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Overflow = 60: `a` hits MinSize 80 (shrinks 20), `b` absorbs remaining 40 -> 60.
             assert!((bx(a).size[0] - 80.0).abs() < 0.01);
             assert!((bx(b_ref).size[0] - 60.0).abs() < 0.01);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn scrolling_frame_hides_scrollbar_when_not_scrollable_and_sets_scroll_ancestor() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+
+        // 1. Canvas fits inside viewport (exact fit): no scrollbar drawn.
+        let sf_fit = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("ScrollBarThickness", 12i32)
+            .with_property("ScrollingEnabled", true));
+
+        // 2. Canvas exceeds viewport by <= 1.0 px: no scrollbar drawn.
+        let sf_eps = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 121), UDim::new(0.0, 101)))
+            .with_property("ScrollBarThickness", 12i32)
+            .with_property("ScrollingEnabled", true));
+
+        // 3. Canvas exceeds viewport, but ScrollingEnabled = false: no scrollbar drawn.
+        let sf_disabled = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 300)))
+            .with_property("ScrollBarThickness", 12i32)
+            .with_property("ScrollingEnabled", false));
+
+        // 4. ScrollingDirection = X (1): only horizontal scrollbar, no vertical scrollbar.
+        let sf_x = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 300)))
+            .with_property("ScrollBarThickness", 12i32)
+            .with_property("ScrollingDirection", Enum::from_u32(1))
+            .with_property("ScrollingEnabled", true));
+
+        // 5. ScrollingDirection = Y (2) with child button: vertical scrollbar drawn, child tracks scroll_ancestor.
+        let sf_y = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 300)))
+            .with_property("ScrollBarThickness", 12i32)
+            .with_property("ScrollingDirection", Enum::from_u32(2))
+            .with_property("ScrollingEnabled", true));
+        let child_btn = doc.dom.insert(sf_y, InstanceBuilder::new("TextButton")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 40))));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 300.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
+
+            let sb_hits = |r: Ref| -> Vec<ScrollBarHit> {
+                walk.hits.iter().filter(|h| h.r == r).filter_map(|h| h.scrollbar).collect()
+            };
+            assert!(sb_hits(sf_fit).is_empty(), "fit canvas must not draw scrollbar");
+            assert!(sb_hits(sf_eps).is_empty(), "canvas within 1px must not draw scrollbar");
+            assert!(sb_hits(sf_disabled).is_empty(), "ScrollingEnabled=false must not draw scrollbar");
+
+            let x_sbs = sb_hits(sf_x);
+            assert_eq!(x_sbs.len(), 1, "ScrollingDirection=X must draw only horizontal scrollbar");
+            assert!(!x_sbs[0].vertical);
+
+            let y_sbs = sb_hits(sf_y);
+            assert_eq!(y_sbs.len(), 1, "ScrollingDirection=Y must draw only vertical scrollbar");
+            assert!(y_sbs[0].vertical);
+
+            let btn_hit = walk.hits.iter().find(|h| h.r == child_btn).expect("child button hit");
+            assert_eq!(btn_hit.scroll_ancestor, Some(sf_y), "child button must record enclosing ScrollingFrame");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn focused_textbox_selection_clipped_when_wrapped_and_scaled() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let tb_wrapped = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("TextBox")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 24)))
+                .with_property("Text", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string())
+                .with_property("TextSize", 16.0f32)
+                .with_property("TextWrapped", true)
+                .with_property("TextScaled", false),
+        );
+        let tb_scaled = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("TextBox")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 50)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 24)))
+                .with_property("Text", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string())
+                .with_property("TextWrapped", false)
+                .with_property("TextScaled", true),
+        );
+        let cases = [
+            (tb_wrapped, Rect::from_min_size(Pos2::new(10.0, 10.0), egui::vec2(60.0, 24.0))),
+            (tb_scaled, Rect::from_min_size(Pos2::new(10.0, 50.0), egui::vec2(60.0, 24.0))),
+        ];
+        let sel_col = Color32::from_rgba_unmultiplied(107, 161, 249, 255);
+        for (tb, expected) in cases {
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            gui.focus = Some(tb);
+            gui.tb_sel = 1;
+            gui.tb_cursor = 25;
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 200.0));
+            let mut input = DrawIn {
+                render_state: None,
+                doc: &doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: false,
+                fixed_step: true,
+                roots: Default::default(),
+            };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let mut walk = Walk {
+                    gui: &mut gui,
+                    ctx,
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    table_cells: HashMap::new(),
+                };
+                walk.children(
+                    parent,
+                    rect,
+                    Down {
+                        aff: Aff::ID,
+                        clip: rect,
+                        alpha: 1.0,
+                        tint: [1.0; 3],
+                        scale: 1.0,
+                        z: 0,
+                        turn: 0.0,
+                        interactable: true,
+                        scroll_ancestor: None,
+                    },
+                );
+                let sel_items: Vec<&Item> = walk
+                    .items
+                    .iter()
+                    .filter(|it| matches!(&it.shape, Shape::Rect(rs) if rs.fill == sel_col))
+                    .collect();
+                assert!(!sel_items.is_empty());
+                for it in sel_items {
+                    assert!(it.clip.min.x >= expected.min.x - 0.01);
+                    assert!(it.clip.min.y >= expected.min.y - 0.01);
+                    assert!(it.clip.max.x <= expected.max.x + 0.01);
+                    assert!(it.clip.max.y <= expected.max.y + 0.01);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn rotated_clips_descendants_clips_to_transformed_aabb() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let rot_frame = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40)))
+                .with_property("Rotation", 90.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 0.0f32),
+        );
+        let _inner = doc.dom.insert(
+            rot_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+                .with_property("BackgroundTransparency", 0.0f32),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx,
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(
+                parent,
+                rect,
+                Down {
+                    aff: Aff::ID,
+                    clip: rect,
+                    alpha: 1.0,
+                    tint: [1.0; 3],
+                    scale: 1.0,
+                    z: 0,
+                    turn: 0.0,
+                    interactable: true,
+                    scroll_ancestor: None,
+                },
+            );
+            assert!(walk.items.len() >= 2);
+            let child_clip = walk.items.last().unwrap().clip;
+            assert!((child_clip.min.x - 120.0).abs() < 0.5);
+            assert!((child_clip.max.x - 160.0).abs() < 0.5);
+            assert!((child_clip.min.y - 80.0).abs() < 0.5);
+            assert!((child_clip.max.y - 160.0).abs() < 0.5);
         });
         out.textures_delta.clear();
     }

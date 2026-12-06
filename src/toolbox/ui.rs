@@ -77,6 +77,15 @@ pub struct UiState {
     /// buttons (label, rect): where the harness's `ptr:` actions point.
     pub card_rects: Vec<(u64, Rect)>,
     pub ask_buttons: Vec<(String, Rect)>,
+    /// Catalog tab search input buffer (synced from `Persist::catalog_query`).
+    pub catalog_draft: String,
+    pub catalog_draft_synced: bool,
+    pub catalog_search_focused: bool,
+    /// Active detail view asset id inside the Catalog tab.
+    pub catalog_detail: Option<u64>,
+    pub inv_draft: String,
+    pub inv_draft_synced: bool,
+    pub inv_debounce_at: Option<std::time::Instant>,
 }
 
 /// Column counts the store drew (per kind of row), and the panel width.
@@ -294,11 +303,12 @@ impl Editor {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         self.toolbox_tabs(ui);
         ui.add_space(2.0);
-        if !self.toolbox.signed_in {
+        if !self.toolbox.signed_in && self.toolbox.st.tab != Tab::Catalog {
             signed_out(ui, &mut cmds);
         } else {
             match self.toolbox.st.tab {
                 Tab::Store => self.toolbox_store(ui, &mut cmds),
+                Tab::Catalog => self.toolbox_catalog(ui, &mut cmds),
                 t => self.toolbox_list_tab(ui, t, &mut cmds),
             }
         }
@@ -324,12 +334,18 @@ impl Editor {
             Cmd::EnablePlugin(id) => self.toolbox_enable_plugin(id),
             Cmd::ReloadPlugin(id) => self.toolbox_reload_plugin(id),
             Cmd::Open(id) => {
-                tb.want_details(vec![id]);
-                tb.want_favorites(id);
-                tb.want_owned(id);
                 tb.ui.more_menu = false;
                 tb.ui.show_tree = false;
-                tb.push(Nav::Asset(id));
+                if tb.st.tab == Tab::Catalog {
+                    tb.want_favorites(id);
+                    tb.ui.catalog_detail = Some(id);
+                    tb.ui.scroll_to_top = true;
+                } else {
+                    tb.want_details(vec![id]);
+                    tb.want_favorites(id);
+                    tb.want_owned(id);
+                    tb.push(Nav::Asset(id));
+                }
             }
             Cmd::Nav(n) => {
                 if let Nav::Results { query, .. } = &n {
@@ -338,7 +354,13 @@ impl Editor {
                 tb.st.filters.facets.clear();
                 tb.push(n)
             }
-            Cmd::Back => tb.back(),
+            Cmd::Back => {
+                if tb.st.tab == Tab::Catalog && tb.ui.catalog_detail.is_some() {
+                    tb.ui.catalog_detail = None;
+                } else {
+                    tb.back();
+                }
+            }
             Cmd::Home => tb.home(),
             Cmd::Search(q) => tb.search(&q),
             Cmd::Choose(s) => tb.choose_suggestion(&s),
@@ -361,7 +383,7 @@ impl Editor {
         let h = 32.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         let n = Tab::ALL.len() as f32;
-        let icons = ["shopping-bag", "layout-grid", "clock", "bulb"];
+        let icons = ["shopping-bag", "layout-grid", "clock", "bulb", "hanger"];
         for (i, t) in Tab::ALL.iter().enumerate() {
             let r = Rect::from_min_size(Pos2::new(rect.min.x + w * i as f32 / n, rect.min.y), Vec2::new(w / n, h));
             let resp = ui.interact(r, ui.id().with(("tbtab", i)), Sense::click()).on_hover_text(t.label());
@@ -402,7 +424,7 @@ impl Editor {
         let search_rect = ui
             .horizontal(|ui| {
                 ui.add_space(4.0);
-                let w = (ui.available_width() - 70.0).max(60.0);
+                let w = (ui.available_width() - 104.0).max(60.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
                 let pal = current_pal();
                 ui.painter().rect(r, 6.0, pal.input_bg, Stroke::new(1.0, if self.toolbox.ui.search_focused { pal.accent } else { pal.border }), StrokeKind::Inside);
@@ -417,9 +439,6 @@ impl Editor {
                     let (cat, q) = (self.toolbox.current_cat(), self.toolbox.st.query.clone());
                     self.toolbox.want_suggestions(cat.as_deref(), &q);
                 }
-                if sr_click.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    submit = Some(self.toolbox.st.query.clone());
-                }
                 if !self.toolbox.st.query.is_empty() {
                     let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
                     let x = ui.interact(xr, ui.id().with("tbclear"), Sense::click());
@@ -431,6 +450,10 @@ impl Editor {
                             cmds.push(Cmd::Back);
                         }
                     }
+                }
+                let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.st.query.trim().is_empty(), "Search");
+                if sr_click.clicked() || submit_btn.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    submit = Some(self.toolbox.st.query.clone());
                 }
                 if icon_button(ui, "bookmark", 28.0, false, "Saved: your saved Creator Store items").clicked() {
                     cmds.push(Cmd::Url("https://create.roblox.com/store/saved".into()));
@@ -521,7 +544,11 @@ impl Editor {
                         icon(ui.painter(), Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(12.0)), if open { "chevron-down" } else { "chevron-right" }, current_pal().text_muted);
                     }
                     if resp.clicked() {
-                        if kids.is_empty() {
+                        if t.key == "catalog" {
+                            self.toolbox.st.tab = Tab::Catalog;
+                            self.toolbox.ui.catalog_detail = None;
+                            self.toolbox.ui.hamburger = false;
+                        } else if kids.is_empty() {
                             cmds.push(Cmd::Home);
                             cmds.push(Cmd::Nav(Nav::Category(t.key.into())));
                             self.toolbox.ui.hamburger = false;
@@ -566,6 +593,10 @@ impl Editor {
     fn view_key(&self) -> String {
         match self.toolbox.st.tab {
             Tab::Store => format!("store:{:?}", self.toolbox.nav()),
+            Tab::Catalog => match self.toolbox.ui.catalog_detail {
+                Some(id) => format!("catalog:asset:{id}"),
+                None => format!("catalog:{}:{}", self.toolbox.st.catalog_subcat, self.toolbox.st.catalog_query),
+            },
             t => format!("{t:?}:{:?}", self.toolbox.tab_req(t)),
         }
     }
@@ -609,7 +640,12 @@ impl Editor {
                         icon(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.min.y + 15.0), Vec2::splat(15.0)), cat_icon(c.icon), pal.text);
                         ui.painter().text(Pos2::new(r.center().x, r.max.y - 12.0), Align2::CENTER_CENTER, c.label, FontId::proportional(13.0), pal.text);
                         if resp.clicked() {
-                            cmds.push(Cmd::Nav(Nav::Category(c.key.into())));
+                            if c.key == "catalog" {
+                                ed.toolbox.st.tab = Tab::Catalog;
+                                ed.toolbox.ui.catalog_detail = None;
+                            } else {
+                                cmds.push(Cmd::Nav(Nav::Category(c.key.into())));
+                            }
                         }
                     }
                 });
@@ -660,6 +696,11 @@ impl Editor {
     }
 
     fn store_category(&mut self, ui: &mut egui::Ui, key: &str, cmds: &mut Vec<Cmd>) {
+        if key == "catalog" {
+            self.toolbox.st.tab = Tab::Catalog;
+            self.toolbox.ui.catalog_detail = None;
+            return;
+        }
         let Some(c) = categories::find(key) else {
             cmds.push(Cmd::Home);
             return;
@@ -736,7 +777,8 @@ impl Editor {
 
     fn results_req(&self, cat: &str, query: &str, tile: Option<&str>) -> ListReq {
         match cat.strip_prefix("home:") {
-            Some(section) => super::Toolbox::home_req(section),
+            Some(section) if query.trim().is_empty() => super::Toolbox::home_req(section),
+            Some(_) => self.toolbox.store_req("models", query, tile),
             None => self.toolbox.store_req(cat, query, tile),
         }
     }
@@ -773,7 +815,7 @@ impl Editor {
                     ui.add(egui::Label::new(egui::RichText::new(b).size(12.5).color(current_pal().text_muted)).wrap());
                 }
             }
-            if !cat.starts_with("home:") {
+            if !cat.starts_with("home:") || !query.trim().is_empty() {
                 ed.filter_pills(ui, kind);
             }
             let l = ed.toolbox.list(&req).cloned().unwrap_or_default();
@@ -1169,7 +1211,7 @@ impl Editor {
     fn store_asset(&mut self, ui: &mut egui::Ui, id: u64, cmds: &mut Vec<Cmd>) {
         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
         let kind = Kind::from_asset_type(a.type_id).unwrap_or(Kind::Model);
-        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0 && a.type_id != 4;
+        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package | Kind::Accessory) && a.type_id != 0 && a.type_id != 4;
         if three_d && self.toolbox.preview.wants(id) {
             self.toolbox.preview.start(id);
             self.toolbox.pool.run(move |h| {
@@ -1319,7 +1361,7 @@ impl Editor {
                     }
                 }
             }
-            if a.creator.id != 0 {
+            if a.creator.id != 0 && kind != Kind::Accessory {
                 let more = ListReq { source: Source::Creator { id: a.creator.id, group: a.creator.kind == 2 }, ..ListReq::store(kind, "") };
                 let see_all = Nav::Creator { cat: kind_cat(kind).into(), id: a.creator.id, group: a.creator.kind == 2, name: a.creator.name.clone() };
                 ed.swimlane(ui, &format!("More From {}", a.creator.name), &more, see_all, cmds);
@@ -1519,6 +1561,124 @@ impl Editor {
         }
     }
 
+    // --------------------------------------------------------- catalog (accessories)
+
+    fn toolbox_catalog(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
+        if let Some(id) = self.toolbox.ui.catalog_detail {
+            self.store_asset(ui, id, cmds);
+            return;
+        }
+        if !self.toolbox.ui.catalog_draft_synced {
+            self.toolbox.ui.catalog_draft = self.toolbox.st.catalog_query.clone();
+            self.toolbox.ui.catalog_draft_synced = true;
+        }
+        if self.toolbox.st.catalog_subcat >= categories::CATALOG_SUBCATS.len() {
+            self.toolbox.st.catalog_subcat = 0;
+        }
+        // Header: Catalog (Accessories)
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Catalog").font(bold(14.0)).color(current_pal().text));
+            ui.label(egui::RichText::new("Accessories").size(12.0).color(current_pal().text_muted));
+        });
+        // Search bar (supports keywords OR pasting a numeric Roblox Catalog Asset ID)
+        let mut submit_text: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let w = (ui.available_width() - 42.0).max(80.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+            let pal = current_pal();
+            ui.painter().rect(
+                r,
+                6.0,
+                pal.input_bg,
+                Stroke::new(1.0, if self.toolbox.ui.catalog_search_focused { pal.accent } else { pal.border }),
+                StrokeKind::Inside,
+            );
+            let sr_icon = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(22.0));
+            let sr_click = ui.interact(sr_icon, ui.id().with("tbcatalog_go"), Sense::click());
+            icon(ui.painter(), sr_icon.shrink(3.5), "search", if sr_click.hovered() { pal.text } else { pal.text_muted });
+            let text_r = Rect::from_min_max(Pos2::new(r.min.x + 26.0, r.min.y + 2.0), Pos2::new(r.max.x - 26.0, r.max.y - 2.0));
+            let te = egui::TextEdit::singleline(&mut self.toolbox.ui.catalog_draft)
+                .hint_text("Search accessories or paste Asset ID…")
+                .frame(egui::Frame::NONE)
+                .desired_width(text_r.width())
+                .vertical_align(egui::Align::Center);
+            let resp = ui.put(text_r, te);
+            self.toolbox.ui.catalog_search_focused = resp.has_focus();
+            if !self.toolbox.ui.catalog_draft.is_empty() {
+                let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
+                let x = ui.interact(xr, ui.id().with("tbcatalog_clear"), Sense::click());
+                icon(ui.painter(), xr.shrink(2.0), "x", if x.hovered() { pal.text } else { pal.text_muted });
+                if x.clicked() {
+                    self.toolbox.ui.catalog_draft.clear();
+                    self.toolbox.st.catalog_query.clear();
+                    self.toolbox.ui.scroll_to_top = true;
+                }
+            }
+            let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.ui.catalog_draft.trim().is_empty(), "Search");
+            if sr_click.clicked() || submit_btn.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                submit_text = Some(self.toolbox.ui.catalog_draft.clone());
+            }
+        });
+        // Direct numeric Asset ID quick-insert bar
+        let direct_id = super::api::parse_catalog_asset_id(&self.toolbox.ui.catalog_draft);
+        if let Some(q) = submit_text {
+            if let Some(id) = super::api::parse_catalog_asset_id(&q) {
+                cmds.push(Cmd::Insert(id));
+            } else {
+                self.toolbox.st.catalog_query = q.trim().to_string();
+                self.toolbox.ui.scroll_to_top = true;
+            }
+        }
+        if let Some(id) = direct_id {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let pal = current_pal();
+                let btn = egui::Button::new(egui::RichText::new(format!("Insert Accessory #{id}")).font(bold(12.5)).color(pal.text_on_accent)).fill(pal.accent);
+                if ui.add(btn).clicked() {
+                    cmds.push(Cmd::Insert(id));
+                }
+                if ui.button("Details").clicked() {
+                    cmds.push(Cmd::Open(id));
+                }
+            });
+        }
+        // Quick sub-filter pills: All, Hair, Back / Capes, Hat, Face, Neck, Shoulder, Front, Waist
+        egui::ScrollArea::horizontal().id_salt("tbcatalog_subcats").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                for (idx, sub) in categories::CATALOG_SUBCATS.iter().enumerate() {
+                    let active = self.toolbox.st.catalog_subcat == idx;
+                    if pill(ui, sub.label, active, false).clicked() && !active {
+                        self.toolbox.st.catalog_subcat = idx;
+                        self.toolbox.ui.scroll_to_top = true;
+                    }
+                }
+            });
+        });
+        // Show when a Humanoid rig is selected so the user knows accessories attach straight to it
+        let sel_first = self.game.doc.selection.first().copied().filter(|r| self.game.doc.exists(*r));
+        if let Some(rig_ref) = super::insert::selected_humanoid_model(&self.game.doc.dom, sel_first) {
+            if let Some(rig) = self.game.doc.dom.get_by_ref(rig_ref) {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!("Target rig: {}", rig.name)).size(11.5).color(current_pal().accent));
+                });
+            }
+        }
+        ui.separator();
+        let req = self.toolbox.catalog_req();
+        self.toolbox.ensure(&req);
+        let l = self.toolbox.list(&req).cloned().unwrap_or_default();
+        let near_end = self.scroll_view(ui, |ed, ui, vp| {
+            ed.results_grid(ui, &req, &l, Kind::Accessory, vp, cmds);
+        });
+        if near_end && l.can_load_more() && l.pages > 0 {
+            cmds.push(Cmd::LoadMore(req));
+        }
+    }
+
     // ------------------------------------------------- inventory / recent / creations
 
     fn toolbox_list_tab(&mut self, ui: &mut egui::Ui, tab: Tab, cmds: &mut Vec<Cmd>) {
@@ -1541,8 +1701,24 @@ impl Editor {
                 }
             });
             if tab == Tab::Inventory {
-                let te = egui::TextEdit::singleline(&mut self.toolbox.st.inv_query).hint_text("Search").desired_width(ui.available_width() - 8.0);
-                ui.add(te);
+                if !self.toolbox.ui.inv_draft_synced {
+                    self.toolbox.ui.inv_draft = self.toolbox.st.inv_query.clone();
+                    self.toolbox.ui.inv_draft_synced = true;
+                }
+                let te_w = (ui.available_width() - 42.0).max(60.0);
+                let te = egui::TextEdit::singleline(&mut self.toolbox.ui.inv_draft).hint_text("Search").desired_width(te_w);
+                let resp = ui.add(te);
+                let now = std::time::Instant::now();
+                if resp.changed() {
+                    self.toolbox.ui.inv_debounce_at = Some(now);
+                }
+                let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.ui.inv_draft.trim().is_empty(), "Search");
+                let enter_pressed = (resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !self.toolbox.sync_inv_query(now, submit_btn.clicked() || enter_pressed)
+                    && self.toolbox.ui.inv_debounce_at.is_some()
+                {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
             }
         });
         match tab {
@@ -1961,6 +2137,7 @@ fn kind_cat(k: Kind) -> &'static str {
         Kind::Video => "2d__videos",
         Kind::Animation => "animations",
         Kind::Package => "gameplay__packages",
+        Kind::Accessory => "catalog",
     }
 }
 
@@ -1972,6 +2149,7 @@ fn cat_icon(name: &str) -> &'static str {
         "gameplay" => "puzzle",
         "plugin" => "plug",
         "audio" => "volume",
+        "catalog" => "hanger",
         _ => "box",
     }
 }

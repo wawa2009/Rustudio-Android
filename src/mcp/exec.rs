@@ -302,7 +302,7 @@ impl Editor {
                     if hits.len() < limit {
                         let mut t = l.trim().to_string();
                         if t.len() > 200 {
-                            t.truncate(200);
+                            t.truncate(t.floor_char_boundary(200));
                             t.push('…');
                         }
                         hits.push(format!("{p}:{}: {t}", n + 1));

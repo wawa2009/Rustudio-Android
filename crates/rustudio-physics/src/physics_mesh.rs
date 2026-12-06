@@ -476,14 +476,27 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
 /// triangles (a union's thin skins are stored that way: a test place's graveyard island
 /// ground has some). With `touch_only`, one hull around every piece (a
 /// moving CanCollide=false part only reports touches). Cached.
-type ColliderShapeKey = (u32, [u32; 3], bool, bool);
-static SHAPES: OnceLock<Mutex<HashMap<ColliderShapeKey, Option<rapier3d::prelude::SharedShape>>>> = OnceLock::new();
+#[cfg(target_os = "android")]
+const MAX_SHAPES_CACHE: usize = 256;
+#[cfg(not(target_os = "android"))]
+const MAX_SHAPES_CACHE: usize = 1024;
 
-/// Clears cached Rapier collider shapes and sweep shapes (e.g. on place switch).
+type ColliderShapeKey = (u32, [u32; 3], bool, bool);
+
+#[derive(Default)]
+struct ShapeCache {
+    entries: HashMap<ColliderShapeKey, (u64, Option<rapier3d::prelude::SharedShape>)>,
+    tick: u64,
+}
+
+static SHAPES: OnceLock<Mutex<ShapeCache>> = OnceLock::new();
+
 pub fn clear_shape_cache() {
     if let Some(cache) = SHAPES.get() {
         if let Ok(mut c) = cache.lock() {
-            c.clear();
+            c.entries.clear();
+            c.entries.shrink_to_fit();
+            c.tick = 0;
         }
     }
     if let Ok(mut reg) = registry().lock() {
@@ -496,8 +509,18 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
     let scale = crate::collision::sanitize_size(scale);
     let key = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
     let cache = SHAPES.get_or_init(Default::default);
-    if let Some(s) = cache.lock().ok()?.get(&key) {
-        return s.clone();
+    if let Ok(mut c) = cache.lock() {
+        let next_tick = c.tick.wrapping_add(1);
+        let hit = if let Some((used, s)) = c.entries.get_mut(&key) {
+            *used = next_tick;
+            Some(s.clone())
+        } else {
+            None
+        };
+        if let Some(out) = hit {
+            c.tick = next_tick;
+            return out;
+        }
     }
     let p = pieces(id)?;
     let v = |q: &Vec3| Vector::new(q.x * scale.x, q.y * scale.y, q.z * scale.z);
@@ -530,10 +553,21 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         }
     };
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 4096 {
-            c.clear();
+        if c.entries.len() >= MAX_SHAPES_CACHE {
+            let evict_count = MAX_SHAPES_CACHE / 2;
+            let mut order: Vec<(ColliderShapeKey, u64)> = c
+                .entries
+                .iter()
+                .map(|(k, (used, _))| (*k, *used))
+                .collect();
+            order.sort_by_key(|(_, used)| *used);
+            for (k, _) in order.into_iter().take(evict_count) {
+                c.entries.remove(&k);
+            }
         }
-        c.insert(key, shape.clone());
+        c.tick = c.tick.wrapping_add(1);
+        let tick = c.tick;
+        c.entries.insert(key, (tick, shape.clone()));
     }
     shape
 }

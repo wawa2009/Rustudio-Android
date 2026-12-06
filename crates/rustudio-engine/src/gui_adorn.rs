@@ -48,19 +48,29 @@ fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
         return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
     }
     if class == "Model" {
-        // Its parts' box, axis-aligned to the world.
+        let rot = match d.prop(ad, "PrimaryPart") {
+            Some(Variant::Ref(pp)) if pp.is_some() && d.exists(pp) => {
+                xform_of(d, pp).map(|x| x.rot).unwrap_or(Mat3::IDENTITY)
+            }
+            _ => Mat3::IDENTITY,
+        };
+        let inv_rot = rot.transpose();
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for r in d.subtree(ad) {
             if d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart")) {
                 if let (Some(x), Some(s)) = (xform_of(d, r), vec3_of(d.prop(r, "Size"))) {
-                    let e = x.rot.x_axis.abs() * s.x * 0.5 + x.rot.y_axis.abs() * s.y * 0.5 + x.rot.z_axis.abs() * s.z * 0.5;
-                    lo = lo.min(x.pos - e);
-                    hi = hi.max(x.pos + e);
+                    let p = inv_rot * x.pos;
+                    let rel = inv_rot * x.rot;
+                    let e = rel.x_axis.abs() * (s.x * 0.5)
+                        + rel.y_axis.abs() * (s.y * 0.5)
+                        + rel.z_axis.abs() * (s.z * 0.5);
+                    lo = lo.min(p - e);
+                    hi = hi.max(p + e);
                 }
             }
         }
         if lo.x <= hi.x {
-            return Some((Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY }, hi - lo));
+            return Some((Xform { pos: rot * ((lo + hi) * 0.5), rot }, hi - lo));
         }
     }
     None

@@ -80,9 +80,9 @@ impl RunType {
             RunType::ServerClients => "Server & Clients",
         }
     }
-    /// Server & Clients needs several client processes: not in rustudio yet.
+    /// All run types (including Server & Clients multi-client playtest) are available.
     pub fn available(self) -> bool {
-        self != RunType::ServerClients
+        true
     }
 }
 
@@ -101,6 +101,8 @@ pub struct UiState {
     /// Screen rects occupied by the floating collapsed viewport toolbar this frame.
     pub collapsed_toolbar_rects: Vec<egui::Rect>,
     pub run_type: RunType,
+    /// Number of simulated clients to launch in `RunType::ServerClients` (1..=4).
+    pub server_client_count: u8,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
     /// Panels open in the dock last frame (their menu checkmarks).
@@ -152,6 +154,7 @@ impl Default for UiState {
             ribbon_collapsed: false,
             collapsed_toolbar_rects: Vec::new(),
             run_type: RunType::Test,
+            server_client_count: 2,
             panel_requests: Vec::new(),
             panels_open: HashSet::new(),
             dock_moves: Vec::new(),
@@ -627,5 +630,12 @@ mod tests {
                 tab.icon()
             );
         }
+    }
+
+    #[test]
+    fn server_clients_available_and_default_count() {
+        assert!(RunType::ServerClients.available());
+        let ui = UiState::default();
+        assert_eq!(ui.server_client_count, 2);
     }
 }

@@ -217,7 +217,7 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
     let scale = post_fx_scale(size);
     let weight = (blur_size * 0.125 * (2.0 / 3.0)).clamp(0.0, 1.0);
     let sigma_base = (blur_size * 0.125).clamp(1.0, 7.0);
-    let max_r = if post_fx_tier < 2 { 3.0 } else { 7.0 };
+    let max_r = if post_fx_tier < 2 || cfg!(target_os = "android") { 3.0 } else { 7.0 };
     let sigma = sigma_base * scale;
     let target = sigma_base.min(max_r) * scale;
     let k_pairs = [1u32, 3, 5, 7]
@@ -230,10 +230,13 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
 /// Studio's SunRays tap counts: `(ray_m, radial_n)`.
 pub fn studio_sun_rays_taps(size: [u32; 2]) -> (u32, u32) {
     let target = post_fx_scale(size) * 12.0;
-    let radial_n = [3u32, 6, 9, 12]
+    let mut radial_n = [3u32, 6, 9, 12]
         .into_iter()
         .find(|&n| (n as f32) >= target)
         .unwrap_or(12);
+    if cfg!(target_os = "android") {
+        radial_n = radial_n.min(6);
+    }
     let ray_m = radial_n.max(6);
     (ray_m, radial_n)
 }
@@ -375,6 +378,8 @@ pub struct PostFx {
     ubo_capacity_slots: usize,
     ubo: wgpu::Buffer,
     ubo_scratch: Vec<u8>,
+    /// Last uploaded UBO bytes to skip redundant per-frame `write_buffer` calls on static frames.
+    last_ubo: Vec<u8>,
     uniform_layout: wgpu::BindGroupLayout,
     samp_lin: wgpu::Sampler,
     samp_near: wgpu::Sampler,
@@ -616,7 +621,12 @@ impl PostFx {
         );
         let noise_view = noise_tex.create_view(&Default::default());
 
-        let src = crate::gpu_caps::shader_for(device, include_str!("postfx.wgsl"));
+        let postfx_src = format!(
+            "const POSTFX_MOBILE: bool = {};\n{}",
+            cfg!(target_os = "android"),
+            include_str!("postfx.wgsl")
+        );
+        let src = crate::gpu_caps::shader_for(device, &postfx_src);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postfx"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -681,6 +691,7 @@ impl PostFx {
             ubo_capacity_slots: INITIAL_UBO_SLOTS,
             ubo,
             ubo_scratch: Vec::with_capacity((ubo_stride as usize) * INITIAL_UBO_SLOTS),
+            last_ubo: Vec::new(),
             uniform_layout,
             samp_lin,
             samp_near,
@@ -753,6 +764,7 @@ impl PostFx {
             return;
         }
         self.ubo_capacity_slots = needed_slots.next_power_of_two();
+        self.last_ubo.clear();
         self.ubo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("postfx ubo"),
             size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
@@ -846,7 +858,12 @@ impl PostFx {
         if self.depth_pipes[slot].is_some() {
             return;
         }
-        let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"));
+        let combined = format!(
+            "const POSTFX_MOBILE: bool = {};\n{}\n{}",
+            cfg!(target_os = "android"),
+            include_str!("postfx.wgsl"),
+            include_str!("postfx_depth.wgsl")
+        );
         let combined = if samples == 1 {
             combined.replace("texture_depth_multisampled_2d", "texture_depth_2d")
         } else {
@@ -1394,6 +1411,7 @@ impl PostFx {
         let bloom_on = allow_expensive_fx
             && !bypass
             && params.bloom_allowed
+            && (!cfg!(target_os = "android") || params.bloom_effect_enabled)
             && params.bloom_intensity > 0.0001;
         let sr_on = allow_expensive_fx
             && !bypass
@@ -2184,7 +2202,11 @@ impl PostFx {
         if needed_slots > self.ubo_capacity_slots {
             self.ensure_ubo_capacity(device, needed_slots);
         }
-        queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+        if self.last_ubo != self.ubo_scratch {
+            queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+            self.last_ubo.clear();
+            self.last_ubo.extend_from_slice(&self.ubo_scratch);
+        }
     }
 }
 

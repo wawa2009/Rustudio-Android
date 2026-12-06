@@ -79,9 +79,7 @@ const GLOBALS: &[&str] = &[
 
 // ------------------------------------------------------------------ autocomplete catalog
 
-use crate::luau_intellisense::{AcContext, AcItem};
-#[cfg(test)]
-use crate::luau_intellisense::AcKind;
+use crate::luau_intellisense::{AcContext, AcItem, AcKind};
 
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
@@ -199,6 +197,23 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
                 }
             }
             continue;
+        }
+        // Anonymous `function(a, b)` callbacks (e.g. `:Connect(function(player, id)`)
+        if let Some(fn_pos) = line.find("function(").or_else(|| line.find("function (")) {
+            let after_fn = &line[fn_pos..];
+            if let Some(open) = after_fn.find('(') {
+                if let Some(close) = after_fn[open + 1..].find(')') {
+                    let params = &after_fn[open + 1..open + 1 + close];
+                    for p in params.split(',') {
+                        let p = p.split(':').next().unwrap_or("").trim();
+                        if p.chars().next().is_some_and(is_ident_start)
+                            && p.chars().all(is_ident_char)
+                        {
+                            push(p);
+                        }
+                    }
+                }
+            }
         }
         // `for i, v in ...` or `for i = 1, 10 do`
         if let Some(rest) = line.strip_prefix("for ") {
@@ -387,9 +402,144 @@ fn is_closing_pair_char(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '"' | '\'')
 }
 
+/// Checks if `raw_line` continues an existing block and should indent the next
+/// line without inserting a new closing keyword (`else`, `elseif ... then`).
+fn line_opens_indent(raw_line: &str) -> bool {
+    let trimmed = strip_line_comment(raw_line).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if ends_with_keyword(trimmed, "else") {
+        return true;
+    }
+    if trimmed.starts_with("elseif")
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        && ends_with_keyword(trimmed, "then")
+    {
+        return true;
+    }
+    false
+}
+
+/// Applies smart newline auto-indentation and Luau block/bracket auto-closing
+/// when a manual newline (`\n`) was just inserted ending at `new_cursor`.
+///
+/// Works for both single-char desktop `Key::Enter` and Android IME commits
+/// (e.g. composing word + `\n` or replacing a selection with `\n` in one frame)
+/// while rejecting multi-line pastes and backspaces.
+fn apply_newline_auto_indent(
+    prev_text: &str,
+    new_text: &str,
+    new_cursor: usize,
+) -> Option<(String, usize)> {
+    let prev_chars: Vec<char> = prev_text.chars().collect();
+    let mut new_chars: Vec<char> = new_text.chars().collect();
+
+    if new_cursor == 0 || new_cursor > new_chars.len() || new_chars[new_cursor - 1] != '\n' {
+        return None;
+    }
+
+    // Verify that the suffix after `new_cursor` is unchanged and that the edit
+    // inserted a short single-newline chunk ending right at `new_cursor`.
+    let tail_len = new_chars.len() - new_cursor;
+    if prev_chars.len() < tail_len
+        || prev_chars[prev_chars.len() - tail_len..] != new_chars[new_cursor..]
+    {
+        return None;
+    }
+    let max_prefix = new_cursor.min(prev_chars.len() - tail_len);
+    let prefix = prev_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take(max_prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix >= new_cursor {
+        // Nothing new was inserted before `new_cursor` (e.g. Backspace landed after `\n`).
+        return None;
+    }
+    let inserted = &new_chars[prefix..new_cursor];
+    // Reject multi-line pastes or large single-line pastes ending in `\n`.
+    if inserted.len() > 32 || inserted[..inserted.len() - 1].contains(&'\n') {
+        return None;
+    }
+
+    let line_end = new_cursor - 1;
+    let mut line_start = line_end;
+    while line_start > 0 && new_chars[line_start - 1] != '\n' {
+        line_start -= 1;
+    }
+    let prev_line: String = new_chars[line_start..line_end].iter().collect();
+    let parent_indent: String = prev_line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let indent_unit = if parent_indent.contains('\t') { "\t" } else { "    " };
+    let middle_indent = format!("{parent_indent}{indent_unit}");
+    let next_ch = new_chars.get(new_cursor).copied();
+
+    // 1. Opening bracket (`{`, `(`, `[`): split pair if closing bracket is right after cursor,
+    //    otherwise indent the new line one level deeper.
+    let last_code_char = strip_line_comment(&prev_line).trim_end().chars().last();
+    if let Some(open @ ('{' | '(' | '[')) = last_code_char {
+        if next_ch == matching_closer(open) {
+            let insert_str = format!("{middle_indent}\n{parent_indent}");
+            let cursor_offset = middle_indent.chars().count();
+            let insert_chars: Vec<char> = insert_str.chars().collect();
+            new_chars.splice(new_cursor..new_cursor, insert_chars);
+            return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+        }
+        let cursor_offset = middle_indent.chars().count();
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 2. Luau block opener (`then`, `do`, `function(...)`, `repeat`):
+    //    insert closer + indent when unbalanced, or indent one level deeper when already balanced.
+    if let Some(closer) = line_block_closer(&prev_line) {
+        let (end_bal, repeat_bal) = block_balance(new_text);
+        let unbalanced = match closer {
+            "until " => repeat_bal > 0,
+            _ => end_bal > 0,
+        };
+        let cursor_offset = middle_indent.chars().count();
+        if unbalanced {
+            let insert_str = format!("{middle_indent}\n{parent_indent}{closer}");
+            let insert_chars: Vec<char> = insert_str.chars().collect();
+            new_chars.splice(new_cursor..new_cursor, insert_chars);
+            return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+        }
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 3. Block continuation opener (`else`, `elseif ... then`): indent one level deeper.
+    if line_opens_indent(&prev_line) {
+        let cursor_offset = middle_indent.chars().count();
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 4. Preserve parent indentation on normal Enter if indented.
+    if !parent_indent.is_empty() {
+        let indent_chars: Vec<char> = parent_indent.chars().collect();
+        let len = indent_chars.len();
+        new_chars.splice(new_cursor..new_cursor, indent_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + len));
+    }
+
+    None
+}
+
 /// Applies auto-closing brackets/quotes, smart skip-over, smart backspace on
-/// empty pairs, and smart Luau block auto-close on Enter by diffing the text
-/// before and after a single `TextEdit` frame.
+/// empty pairs, and smart Luau block auto-close / auto-indent on Enter by
+/// diffing the text before and after a single `TextEdit` frame.
 ///
 /// Returns `Some((updated_text, new_cursor_char_index))` if a transform applied.
 fn apply_auto_edit(
@@ -433,43 +583,9 @@ fn apply_auto_edit(
             }
         }
 
-        // 1c. Smart Luau block auto-close on Enter (`\n`).
+        // 1c. Smart Luau block auto-close & auto-indent on Enter (`\n`).
         if ch == '\n' {
-            let line_end = new_cursor - 1;
-            let mut line_start = line_end;
-            while line_start > 0 && new_chars[line_start - 1] != '\n' {
-                line_start -= 1;
-            }
-            let prev_line: String = new_chars[line_start..line_end].iter().collect();
-            let parent_indent: String = prev_line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect();
-            let indent_unit = if parent_indent.contains('\t') { "\t" } else { "    " };
-
-            if let Some(closer) = line_block_closer(&prev_line) {
-                let (end_bal, repeat_bal) = block_balance(new_text);
-                let unbalanced = match closer {
-                    "until " => repeat_bal > 0,
-                    _ => end_bal > 0,
-                };
-                if unbalanced {
-                    let middle_indent = format!("{parent_indent}{indent_unit}");
-                    let insert_str = format!("{middle_indent}\n{parent_indent}{closer}");
-                    let cursor_offset = middle_indent.chars().count();
-                    let insert_chars: Vec<char> = insert_str.chars().collect();
-                    new_chars.splice(new_cursor..new_cursor, insert_chars);
-                    return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
-                }
-            }
-
-            // Preserve parent indentation on normal Enter if indented.
-            if !parent_indent.is_empty() {
-                let indent_chars: Vec<char> = parent_indent.chars().collect();
-                let len = indent_chars.len();
-                new_chars.splice(new_cursor..new_cursor, indent_chars);
-                return Some((new_chars.into_iter().collect(), new_cursor + len));
-            }
+            return apply_newline_auto_indent(prev_text, new_text, new_cursor);
         }
     }
 
@@ -485,6 +601,11 @@ fn apply_auto_edit(
                 return Some((new_chars.into_iter().collect(), new_cursor));
             }
         }
+    }
+
+    // Case 3: Multi-character / Android IME commit ending with a single newline (`\n`).
+    if new_cursor >= 1 && new_chars.get(new_cursor - 1) == Some(&'\n') {
+        return apply_newline_auto_indent(prev_text, new_text, new_cursor);
     }
 
     None
@@ -959,12 +1080,155 @@ struct AutocompleteState {
     open: bool,
     items: Vec<AcItem>,
     selected: usize,
+    /// True once the user explicitly navigates suggestions via arrow keys.
+    user_navigated: bool,
+    /// True when the typed token already exactly matches a locally defined identifier.
+    exact_local_match: bool,
     replace_start: usize,
     /// Cursor index at which the popup was opened/updated.
     cursor: usize,
     /// Screen position for the popup anchor (bottom-left and top-left of caret).
     caret_bottom: Option<egui::Pos2>,
     caret_top: Option<egui::Pos2>,
+    /// Consecutive Backspace presses/deletions.
+    consecutive_backspaces: u8,
+    /// Suppresses on-type autocomplete after 2 consecutive backspaces until
+    /// the user types a non-whitespace identifier char or moves to a new word/line.
+    suppressed_by_backspace: bool,
+    suppressed_line: Option<usize>,
+    suppressed_word_start: Option<usize>,
+}
+
+impl AutocompleteState {
+    fn cursor_line_and_word_start(text: &str, cursor: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let cur = cursor.min(chars.len());
+        let mut line = 0usize;
+        for &c in &chars[..cur] {
+            if c == '\n' {
+                line += 1;
+            }
+        }
+        let mut ws = cur;
+        while ws > 0 && is_ident_char(chars[ws - 1]) {
+            ws -= 1;
+        }
+        (line, ws)
+    }
+
+    fn is_backspace_edit(
+        prev_text: &str,
+        prev_cursor: Option<usize>,
+        new_text: &str,
+        new_cursor: Option<usize>,
+        backspace_key_pressed: bool,
+    ) -> bool {
+        let prev_chars: Vec<char> = prev_text.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        if backspace_key_pressed && new_chars.len() <= prev_chars.len() {
+            return true;
+        }
+        if let (Some(pc), Some(nc)) = (prev_cursor, new_cursor) {
+            if nc < pc
+                && new_chars.len() < prev_chars.len()
+                && pc <= prev_chars.len()
+                && nc <= new_chars.len()
+                && prev_chars[..nc] == new_chars[..nc]
+            {
+                let suffix_normal = prev_chars[pc..] == new_chars[nc..];
+                let suffix_smart_pair = pc + 1 <= prev_chars.len() && prev_chars[pc + 1..] == new_chars[nc..];
+                if suffix_normal || suffix_smart_pair {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_edit(
+        &mut self,
+        prev_text: &str,
+        prev_cursor: Option<usize>,
+        new_text: &str,
+        new_cursor: Option<usize>,
+        backspace_key_pressed: bool,
+    ) {
+        if Self::is_backspace_edit(prev_text, prev_cursor, new_text, new_cursor, backspace_key_pressed) {
+            self.consecutive_backspaces = self.consecutive_backspaces.saturating_add(1);
+            if self.consecutive_backspaces >= 2 {
+                self.suppressed_by_backspace = true;
+                self.open = false;
+                self.items.clear();
+                self.user_navigated = false;
+                self.exact_local_match = false;
+                if let Some(cur) = new_cursor {
+                    let (line, ws) = Self::cursor_line_and_word_start(new_text, cur);
+                    self.suppressed_line = Some(line);
+                    self.suppressed_word_start = Some(ws);
+                }
+            }
+            return;
+        }
+        self.consecutive_backspaces = 0;
+        if self.suppressed_by_backspace {
+            let chars: Vec<char> = new_text.chars().collect();
+            let typed_ident = new_cursor.is_some_and(|cur| {
+                let c = cur.min(chars.len());
+                c > 0 && is_ident_char(chars[c - 1])
+            });
+            let moved_word_or_line = new_cursor.is_some_and(|cur| {
+                let (line, ws) = Self::cursor_line_and_word_start(new_text, cur);
+                self.suppressed_line != Some(line) || self.suppressed_word_start != Some(ws)
+            });
+            if typed_ident || moved_word_or_line {
+                self.suppressed_by_backspace = false;
+                self.suppressed_line = None;
+                self.suppressed_word_start = None;
+            }
+        }
+    }
+
+    fn record_cursor_move(&mut self, text: &str, cursor: usize) {
+        if cursor != self.cursor {
+            self.consecutive_backspaces = 0;
+        }
+        if self.suppressed_by_backspace {
+            let (line, ws) = Self::cursor_line_and_word_start(text, cursor);
+            if self.suppressed_line != Some(line) || self.suppressed_word_start != Some(ws) {
+                self.suppressed_by_backspace = false;
+                self.suppressed_line = None;
+                self.suppressed_word_start = None;
+            }
+        }
+    }
+
+    fn can_accept_on_enter_or_tab(&self) -> bool {
+        self.open && !self.items.is_empty() && (!self.exact_local_match || self.user_navigated)
+    }
+
+    fn update_from_completions(
+        &mut self,
+        text: &str,
+        cur: usize,
+        ac_ctx: &AcContext,
+        items: Vec<AcItem>,
+        dynamic_locals: &[String],
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        let end = cur.min(chars.len());
+        let start = ac_ctx.replace_start.min(end);
+        let typed: String = chars[start..end].iter().collect();
+        let exact_local = !typed.is_empty()
+            && (dynamic_locals.iter().any(|ident| ident == &typed)
+                || items.iter().any(|it| it.kind == AcKind::Local && it.insert == typed));
+        self.open = true;
+        self.replace_start = ac_ctx.replace_start;
+        self.cursor = cur;
+        self.items = items;
+        self.selected = 0;
+        self.user_navigated = false;
+        self.exact_local_match = exact_local;
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1035,6 +1299,8 @@ pub struct ScriptTabs {
     pub portrait_bar_keep_kb: bool,
     /// Multi-frame hold counter keeping Gboard & editor focus alive across tap-release frames.
     pub portrait_bar_keep_kb_frames: u8,
+    /// Brief status toast shown in the Script Editor toolbar: `(message, is_warning, created_at)`.
+    pub save_toast: Option<(String, bool, Instant)>,
 }
 
 impl ScriptTabs {
@@ -1222,7 +1488,85 @@ impl Editor {
         }
     }
 
+    /// Saves the current buffer/source of script `r` from Playtest mode back
+    /// into the Edit DataModel (`play_saved_doc`), matching by `Ref` or
+    /// hierarchical path (including StarterPlayerScripts / StarterGui /
+    /// StarterPack / StarterCharacterScripts runtime clones).
+    pub fn save_playtest_script_to_edit(&mut self, r: Ref) -> bool {
+        if self.game.play.is_none() {
+            return false;
+        }
+        let text = self
+            .scripts
+            .bufs
+            .get(&r)
+            .map(|b| b.text.clone())
+            .or_else(|| match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            })
+            .or_else(|| {
+                self.game.play_saved_doc().and_then(|d| match d.prop(r, "Source") {
+                    Some(Variant::String(s)) => Some(s),
+                    _ => None,
+                })
+            });
+        let Some(text) = text else {
+            let msg = "Could not read script source to save to Edit mode".to_string();
+            self.scripts.save_toast = Some((msg.clone(), true, Instant::now()));
+            self.warn(msg);
+            return false;
+        };
+
+        // Keep live Playtest doc in sync with buffer if present.
+        if self.game.doc.dom.get_by_ref(r).is_some() {
+            let cur_live = match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            };
+            if cur_live.as_deref() != Some(text.as_str()) {
+                self.game.doc.set_props(
+                    "Edit script",
+                    vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(text.clone()))],
+                    Some(format!("source:{r:?}")),
+                );
+                if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                    b.last_doc_source = text.clone();
+                }
+            }
+        }
+
+        let lookup = ScriptLookupInfo::from_doc(&self.game.doc, r);
+        let res = match self.game.play_saved_doc_mut() {
+            Some(edit_doc) => save_script_source_with_lookup(edit_doc, &lookup, &text),
+            None => Err("Edit DataModel is unavailable".to_string()),
+        };
+        match res {
+            Ok((_edit_ref, script_name)) => {
+                let msg = format!("Saved {script_name} to Edit mode");
+                self.scripts.save_toast = Some((msg.clone(), false, Instant::now()));
+                self.info(msg);
+                true
+            }
+            Err(err_msg) => {
+                self.scripts.save_toast = Some((err_msg.clone(), true, Instant::now()));
+                self.warn(err_msg);
+                false
+            }
+        }
+    }
+
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
+        // If a script tab was opened in Edit mode before starting Playtest,
+        // seamlessly resolve it to its live Playtest counterpart by path.
+        let r = if self.game.doc.dom.get_by_ref(r).is_none() {
+            self.game
+                .play_saved_doc()
+                .and_then(|edit_doc| find_matching_script_in_edit_doc(edit_doc, &self.game.doc, r))
+                .unwrap_or(r)
+        } else {
+            r
+        };
         self.live_draft_toolbar(ui, r);
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             ui.add_space(12.0);
@@ -1305,10 +1649,23 @@ impl Editor {
             }
         }
 
+        let is_playing = self.game.play.is_some();
         let is_maximized = self.scripts.maximized == Some(r);
         let is_portrait = self.scripts.script_portrait;
         let mut toggle_maximize = false;
         let mut toggle_portrait = false;
+        let mut save_to_edit = false;
+        let active_toast = self
+            .scripts
+            .save_toast
+            .as_ref()
+            .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(4))
+            .map(|(m, is_warn, _)| (m.clone(), *is_warn));
+        if active_toast.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else if self.scripts.save_toast.is_some() {
+            self.scripts.save_toast = None;
+        }
 
         let pal = crate::studio_ui::theme::current();
         let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
@@ -1335,6 +1692,11 @@ impl Editor {
                     ui.label(rustudio_engine::ti::text("check", 12.0).color(color));
                     ui.label(RichText::new("no syntax errors").small().color(color));
                 }
+            }
+            if let Some((ref toast_msg, is_warn)) = active_toast {
+                let col = if is_warn { pal.warning } else { pal.success };
+                ui.separator();
+                ui.label(RichText::new(toast_msg).small().strong().color(col));
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1404,6 +1766,52 @@ impl Editor {
                     }
                 }
 
+                let ac_enabled = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+                let ac_btn = if ac_enabled {
+                    egui::Button::new(RichText::new("AC").size(13.0).strong().color(pal.text_on_accent))
+                        .fill(pal.accent)
+                        .min_size(egui::vec2(40.0, btn_h))
+                } else {
+                    egui::Button::new(RichText::new("AC").size(13.0).color(pal.text_dim))
+                        .fill(pal.pill_bg)
+                        .min_size(egui::vec2(40.0, btn_h))
+                };
+                if ui
+                    .add(ac_btn)
+                    .on_hover_text(if ac_enabled {
+                        "Autocomplete: On (click to disable)"
+                    } else {
+                        "Autocomplete: Off (click to enable)"
+                    })
+                    .clicked()
+                {
+                    let next = !ac_enabled;
+                    crate::studio_settings::set(
+                        "Script Editor",
+                        "Autocomplete",
+                        crate::studio_settings::Val::Bool(next),
+                    );
+                    if !next {
+                        buf.ac.open = false;
+                        buf.ac.items.clear();
+                    }
+                }
+
+                if is_playing {
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save to Edit").size(13.0).strong().color(pal.text_on_accent),
+                    )
+                    .fill(pal.accent)
+                    .min_size(egui::vec2(92.0, btn_h));
+                    if ui
+                        .add(save_btn)
+                        .on_hover_text("Save script edits back to Edit mode (Ctrl+S)")
+                        .clicked()
+                    {
+                        save_to_edit = true;
+                    }
+                }
+
             });
         });
         });
@@ -1426,6 +1834,7 @@ impl Editor {
             let sc_replace = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::H);
             let sc_goto = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::G);
             let sc_comment = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Slash);
+            let sc_save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
 
             let prefill_selection = |ctx: &egui::Context, buf: &mut ScriptBuf| {
                 if let Some(st) = egui::TextEdit::load_state(ctx, editor_id) {
@@ -1468,6 +1877,8 @@ impl Editor {
                 buf.goto_bar.input.clear();
                 buf.goto_bar.focus_input = true;
                 buf.ac.open = false;
+            } else if is_playing && ui.input_mut(|i| i.consume_shortcut(&sc_save)) {
+                save_to_edit = true;
             } else if ui.input_mut(|i| i.consume_shortcut(&sc_comment)) {
                 do_toggle_comment = true;
             } else if !buf.ac.open
@@ -1817,22 +2228,33 @@ impl Editor {
                 (Vec::new(), None)
             };
 
+        let ac_enabled = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+        if !ac_enabled {
+            buf.ac.open = false;
+            buf.ac.items.clear();
+        }
+        let backspace_key_pressed = focused && ui.ctx().input(|i| i.key_pressed(egui::Key::Backspace));
+
         // Intercept keyboard navigation for the autocomplete popup BEFORE
         // TextEdit consumes Enter/Tab/Arrows/Escape.
         let mut accept_ac_idx: Option<usize> = None;
-        if focused && buf.ac.open && !buf.ac.items.is_empty() {
+        if focused && ac_enabled && buf.ac.open && !buf.ac.items.is_empty() {
             let count = buf.ac.items.len();
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
                 buf.ac.selected = (buf.ac.selected + 1) % count;
+                buf.ac.user_navigated = true;
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                 buf.ac.selected = (buf.ac.selected + count - 1) % count;
-            } else if ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            }) {
-                accept_ac_idx = Some(buf.ac.selected.min(count - 1));
+                buf.ac.user_navigated = true;
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 buf.ac.open = false;
+            } else if buf.ac.can_accept_on_enter_or_tab()
+                && ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                })
+            {
+                accept_ac_idx = Some(buf.ac.selected.min(count - 1));
             }
         }
 
@@ -2623,11 +3045,16 @@ impl Editor {
         }
 
         // Apply auto-closing brackets/quotes, smart skip-over, smart backspace,
-        // and smart Luau block auto-close on Enter.
+        // and smart Luau block auto-close / auto-indent on Enter (including Android IME commits).
         let mut cursor_override: Option<usize> = None;
         if changed && !bar_acted && doc_undo_label.is_none() {
-            if let (Some(pc), Some(nc)) = (prev_cursor, post_edit_cursor) {
-                if let Some((updated, new_cur)) = apply_auto_edit(&prev_text, pc, &buf.text, nc) {
+            if let Some(nc) = post_edit_cursor {
+                let edited = if let Some(pc) = prev_cursor {
+                    apply_auto_edit(&prev_text, pc, &buf.text, nc)
+                } else {
+                    apply_newline_auto_indent(&prev_text, &buf.text, nc)
+                };
+                if let Some((updated, new_cur)) = edited {
                     buf.text = updated;
                     post_edit_cursor = Some(new_cur);
                     cursor_override = Some(new_cur);
@@ -2670,7 +3097,8 @@ impl Editor {
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     for (idx, item) in buf.ac.items.iter().enumerate() {
-                                        let is_sel = idx == buf.ac.selected;
+                                        let is_sel = idx == buf.ac.selected
+                                            && (!buf.ac.exact_local_match || buf.ac.user_navigated);
                                         let (rect, resp) = ui.allocate_exact_size(
                                             egui::vec2(popup_w - 8.0, row_height),
                                             egui::Sense::click(),
@@ -2801,18 +3229,36 @@ impl Editor {
             st.clone().store(ui.ctx(), editor_id);
         }
 
+        // Track consecutive Backspaces (to suppress autocomplete after 2 backspaces)
+        // and cursor movement to a new word/line (which re-enables autocomplete).
+        if (changed || backspace_key_pressed) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
+            buf.ac.record_edit(&prev_text, prev_cursor, &buf.text, word_end, backspace_key_pressed);
+        } else if let Some(cur) = word_end {
+            buf.ac.record_cursor_move(&buf.text, cur);
+        }
+
         // Manual Ctrl+Space autocomplete trigger (matches Roblox Studio).
-        let manual_ac = ui.ctx().memory(|m| m.has_focus(editor_id))
+        let manual_ac = ac_enabled
+            && ui.ctx().memory(|m| m.has_focus(editor_id))
             && ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space));
+        if manual_ac {
+            buf.ac.suppressed_by_backspace = false;
+            buf.ac.consecutive_backspaces = 0;
+            buf.ac.suppressed_line = None;
+            buf.ac.suppressed_word_start = None;
+        }
         // Update built-in autocomplete candidates whenever text changes or Ctrl+Space is pressed.
-        if (changed || manual_ac) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
-            if let Some(cur) = word_end {
+        if !ac_enabled {
+            buf.ac.open = false;
+            buf.ac.items.clear();
+        } else if (changed || manual_ac) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
+            if buf.ac.suppressed_by_backspace && !manual_ac {
+                buf.ac.open = false;
+                buf.ac.items.clear();
+            } else if let Some(cur) = word_end {
+                let dynamic_locals = scrape_dynamic_identifiers(&buf.text);
                 if let Some((ac_ctx, items)) = build_completions_with_doc(&buf.text, cur, Some(&self.game.doc), Some(r), &buf.completions) {
-                    buf.ac.open = true;
-                    buf.ac.replace_start = ac_ctx.replace_start;
-                    buf.ac.cursor = cur;
-                    buf.ac.items = items;
-                    buf.ac.selected = buf.ac.selected.min(buf.ac.items.len().saturating_sub(1));
+                    buf.ac.update_from_completions(&buf.text, cur, &ac_ctx, items, &dynamic_locals);
                 } else {
                     buf.ac.open = false;
                     buf.ac.items.clear();
@@ -2914,16 +3360,13 @@ impl Editor {
             if let Some(b) = self.scripts.bufs.get_mut(&r) {
                 b.completions = items;
                 // Re-merge plugin items into the open popup if any arrived.
-                if !b.completions.is_empty() && accept_ac_idx.is_none() {
+                if ac_enabled && !b.ac.suppressed_by_backspace && !b.completions.is_empty() && accept_ac_idx.is_none() {
                     if let Some(cur) = word_end {
+                        let dynamic_locals = scrape_dynamic_identifiers(&b.text);
                         if let Some((ac_ctx, merged)) =
                             build_completions_with_doc(&b.text, cur, Some(&self.game.doc), Some(r), &b.completions)
                         {
-                            b.ac.open = true;
-                            b.ac.replace_start = ac_ctx.replace_start;
-                            b.ac.cursor = cur;
-                            b.ac.items = merged;
-                            b.ac.selected = b.ac.selected.min(b.ac.items.len().saturating_sub(1));
+                            b.ac.update_from_completions(&b.text, cur, &ac_ctx, merged, &dynamic_locals);
                         }
                     }
                 }
@@ -2964,6 +3407,9 @@ impl Editor {
         }
 
         // Apply toolbar button actions after mutable borrows of `buf` are done.
+        if save_to_edit {
+            self.save_playtest_script_to_edit(r);
+        }
         if toggle_maximize {
             if is_maximized {
                 self.scripts.maximized = None;
@@ -3033,6 +3479,155 @@ impl Editor {
         parts.reverse();
         parts.join(".")
     }
+}
+
+pub(crate) fn is_script_class(class: &str) -> bool {
+    matches!(class, "Script" | "LocalScript" | "ModuleScript")
+}
+
+/// Returns the dot-separated DataModel path of `r` (e.g. `ServerScriptService.MyScript`).
+pub(crate) fn instance_path_in_doc(doc: &rustudio_core::doc::Document, r: Ref) -> Option<String> {
+    doc.dom.get_by_ref(r)?;
+    let root = doc.dom.root_ref();
+    let mut parts = Vec::new();
+    let mut cur = r;
+    while let Some(i) = doc.dom.get_by_ref(cur) {
+        if cur == root {
+            break;
+        }
+        parts.push(i.name.clone());
+        cur = i.parent();
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+/// Maps a Playtest script path to candidate Edit DataModel paths, handling
+/// exact paths as well as runtime clones under `Players.<Name>` and `Workspace.<Name>`.
+pub(crate) fn candidate_edit_paths(play_path: &str) -> Vec<String> {
+    let mut out = vec![play_path.to_string()];
+    let parts: Vec<&str> = play_path.split('.').collect();
+    if parts.len() >= 4 && parts[0] == "Players" {
+        let rest = parts[3..].join(".");
+        match parts[2] {
+            "PlayerScripts" => out.push(format!("StarterPlayer.StarterPlayerScripts.{rest}")),
+            "PlayerGui" => out.push(format!("StarterGui.{rest}")),
+            "Backpack" => out.push(format!("StarterPack.{rest}")),
+            _ => {}
+        }
+    } else if parts.len() >= 3 && parts[0] == "Workspace" {
+        let rest = parts[2..].join(".");
+        out.push(format!("StarterPlayer.StarterCharacterScripts.{rest}"));
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct ScriptLookupInfo {
+    r: Ref,
+    path: Option<String>,
+    class: Option<String>,
+    name: Option<String>,
+}
+
+impl ScriptLookupInfo {
+    fn from_doc(doc: &rustudio_core::doc::Document, r: Ref) -> Self {
+        let inst = doc.dom.get_by_ref(r);
+        Self {
+            r,
+            path: instance_path_in_doc(doc, r),
+            class: inst.map(|i| i.class.to_string()),
+            name: inst.map(|i| i.name.clone()),
+        }
+    }
+}
+
+fn find_matching_script_by_lookup(
+    edit_doc: &rustudio_core::doc::Document,
+    lookup: &ScriptLookupInfo,
+) -> Option<Ref> {
+    // 1. Direct Ref match (preserved Refs or Edit-mode tab Refs).
+    if let Some(inst) = edit_doc.dom.get_by_ref(lookup.r) {
+        if is_script_class(inst.class.as_str()) {
+            let class_ok = lookup.class.as_deref().is_none_or(|c| c == inst.class.as_str());
+            let name_ok = lookup.name.as_deref().is_none_or(|n| n == inst.name.as_str());
+            if class_ok && name_ok {
+                return Some(lookup.r);
+            }
+        }
+    }
+    // 2. Hierarchical path match (including Starter* runtime clone remappings).
+    let play_path = lookup.path.as_deref()?;
+    for cand in candidate_edit_paths(play_path) {
+        let mut fallback: Option<Ref> = None;
+        for inst in edit_doc.dom.descendants() {
+            if !is_script_class(inst.class.as_str()) {
+                continue;
+            }
+            let cand_ref = inst.referent();
+            if instance_path_in_doc(edit_doc, cand_ref).as_deref() == Some(cand.as_str()) {
+                if lookup.class.as_deref() == Some(inst.class.as_str()) {
+                    return Some(cand_ref);
+                }
+                if fallback.is_none() {
+                    fallback = Some(cand_ref);
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+    None
+}
+
+/// Finds the script in `edit_doc` corresponding to `play_ref` in `play_doc`.
+pub(crate) fn find_matching_script_in_edit_doc(
+    play_doc: &rustudio_core::doc::Document,
+    edit_doc: &rustudio_core::doc::Document,
+    play_ref: Ref,
+) -> Option<Ref> {
+    let lookup = ScriptLookupInfo::from_doc(play_doc, play_ref);
+    find_matching_script_by_lookup(edit_doc, &lookup)
+}
+
+fn save_script_source_with_lookup(
+    edit_doc: &mut rustudio_core::doc::Document,
+    lookup: &ScriptLookupInfo,
+    source: &str,
+) -> Result<(Ref, String), String> {
+    let Some(edit_ref) = find_matching_script_by_lookup(edit_doc, lookup) else {
+        let label = lookup
+            .name
+            .clone()
+            .or_else(|| lookup.path.clone())
+            .unwrap_or_else(|| "Script".to_string());
+        return Err(format!("Could not find {label} in Edit mode"));
+    };
+    let script_name = edit_doc
+        .dom
+        .get_by_ref(edit_ref)
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "Script".to_string());
+    edit_doc.set_props(
+        "Save script from Playtest",
+        vec![(edit_ref, rbx_dom_weak::ustr("Source"), Variant::String(source.to_string()))],
+        None,
+    );
+    Ok((edit_ref, script_name))
+}
+
+/// Saves `source` from a Playtest script `play_ref` back into `edit_doc`,
+/// returning `(edit_ref, script_name)` on success.
+#[cfg(test)]
+pub(crate) fn save_script_source_to_edit_doc(
+    play_doc: &rustudio_core::doc::Document,
+    edit_doc: &mut rustudio_core::doc::Document,
+    play_ref: Ref,
+    source: &str,
+) -> Result<(Ref, String), String> {
+    let lookup = ScriptLookupInfo::from_doc(play_doc, play_ref);
+    save_script_source_with_lookup(edit_doc, &lookup, source)
 }
 
 fn buf_needs_repaint(b: Option<&ScriptBuf>) -> bool {
@@ -3131,10 +3726,11 @@ mod tests {
         assert_eq!(t, "repeat\n    \nuntil ");
         assert_eq!(c, 11);
 
-        // Already balanced `if ... then ... end` should NOT insert another `end`
-        let balanced = "if x then\nend";
-        let res = apply_auto_edit("if x then\nend", 9, "if x then\n\nend", 10);
-        assert!(res.is_none(), "expected no duplicate end for balanced block: {balanced}");
+        // Already balanced `if ... then ... end` should indent without inserting another `end`
+        let (t, c) = apply_auto_edit("if x then\nend", 9, "if x then\n\nend", 10).unwrap();
+        assert_eq!(t, "if x then\n    \nend");
+        assert_eq!(c, 14);
+        assert_eq!(t.matches("end").count(), 1);
     }
 
     #[test]
@@ -3255,5 +3851,220 @@ end");
 if ok then
 end";
         assert_eq!(block_balance(expr_src), (0, 0));
+    }
+
+    #[test]
+    fn manual_newline_auto_indent_desktop_and_android_ime() {
+        // Android IME commits "then\n" in a single frame (multi-char insert)
+        let (t, c) = apply_auto_edit("if x ", 5, "if x then\n", 10).unwrap();
+        assert_eq!(t, "if x then\n    \nend");
+        assert_eq!(c, 14);
+
+        // Android IME with composing selection (`prev_cursor == None`)
+        let (t, c) = apply_newline_auto_indent("for i = 1, 10 ", "for i = 1, 10 do\n", 17).unwrap();
+        assert_eq!(t, "for i = 1, 10 do\n    \nend");
+        assert_eq!(c, 21);
+
+        // `else` and `elseif ... then` indent one level deeper without adding `end`
+        let (t, c) = apply_auto_edit("  else", 6, "  else\n", 7).unwrap();
+        assert_eq!(t, "  else\n      ");
+        assert_eq!(c, 13);
+
+        let (t, c) = apply_auto_edit("  elseif y then", 15, "  elseif y then\n", 16).unwrap();
+        assert_eq!(t, "  elseif y then\n      ");
+        assert_eq!(c, 22);
+
+        // Bracket pair `{|}` split on Enter
+        let (t, c) = apply_auto_edit("local t = {}", 11, "local t = {\n}", 12).unwrap();
+        assert_eq!(t, "local t = {\n    \n}");
+        assert_eq!(c, 16);
+
+        // Unclosed `{` or `(` indents one level deeper
+        let (t, c) = apply_auto_edit("local t = {", 11, "local t = {\n", 12).unwrap();
+        assert_eq!(t, "local t = {\n    ");
+        assert_eq!(c, 16);
+
+        let (t, c) = apply_auto_edit("call(", 5, "call(\n", 6).unwrap();
+        assert_eq!(t, "call(\n    ");
+        assert_eq!(c, 10);
+
+        // Multi-line paste must NOT trigger auto-indent
+        assert!(apply_newline_auto_indent("", "if x then\nprint(1)\n", 20).is_none());
+
+        // Backspace landing right after an existing newline must NOT trigger auto-indent
+        assert!(apply_newline_auto_indent("if x then\nx", "if x then\n", 10).is_none());
+    }
+
+    #[test]
+    fn playtest_script_save_matches_by_path_and_marks_edit_doc_dirty() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let service_or_insert = |doc: &mut Document, name: &str| -> Ref {
+            let root = doc.dom.root_ref();
+            doc.dom
+                .get_by_ref(root)
+                .unwrap()
+                .children()
+                .iter()
+                .copied()
+                .find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.name == name))
+                .unwrap_or_else(|| doc.insert(root, InstanceBuilder::new(name).with_name(name)))
+        };
+
+        let mut edit_doc = Document::new_place();
+        let edit_sss = service_or_insert(&mut edit_doc, "ServerScriptService");
+        let edit_script = edit_doc.insert(
+            edit_sss,
+            InstanceBuilder::new("Script")
+                .with_name("MainLoop")
+                .with_property("Source", Variant::String("print('old')".into())),
+        );
+        let edit_sp = service_or_insert(&mut edit_doc, "StarterPlayer");
+        let edit_sps = edit_doc.insert(edit_sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts"));
+        let edit_local = edit_doc.insert(
+            edit_sps,
+            InstanceBuilder::new("LocalScript")
+                .with_name("ClientHud")
+                .with_property("Source", Variant::String("print('hud old')".into())),
+        );
+        edit_doc.mark_saved_at(edit_doc.revision);
+        assert!(!edit_doc.dirty());
+
+        // Separate Playtest DataModel with distinct Refs (simulating cloned server/client DOM).
+        let mut play_doc = Document::new_place();
+        let play_sss = service_or_insert(&mut play_doc, "ServerScriptService");
+        let play_script = play_doc.insert(
+            play_sss,
+            InstanceBuilder::new("Script")
+                .with_name("MainLoop")
+                .with_property("Source", Variant::String("print('new from playtest')".into())),
+        );
+        assert_ne!(play_script, edit_script);
+
+        // Save by exact hierarchical path: ServerScriptService.MainLoop
+        let (saved_ref, saved_name) = save_script_source_to_edit_doc(
+            &play_doc,
+            &mut edit_doc,
+            play_script,
+            "print('new from playtest')",
+        )
+        .expect("should match ServerScriptService.MainLoop");
+        assert_eq!(saved_ref, edit_script);
+        assert_eq!(saved_name, "MainLoop");
+        assert_eq!(
+            edit_doc.prop(edit_script, "Source"),
+            Some(Variant::String("print('new from playtest')".into()))
+        );
+        assert!(edit_doc.dirty(), "Edit document must be marked dirty after saving script from Playtest");
+
+        // Save by runtime-cloned path: Players.Player1.PlayerScripts.ClientHud -> StarterPlayer.StarterPlayerScripts.ClientHud
+        let play_players = service_or_insert(&mut play_doc, "Players");
+        let player1 = play_doc.insert(play_players, InstanceBuilder::new("Player").with_name("Player1"));
+        let ps = play_doc.insert(player1, InstanceBuilder::new("PlayerScripts").with_name("PlayerScripts"));
+        let play_local = play_doc.insert(
+            ps,
+            InstanceBuilder::new("LocalScript")
+                .with_name("ClientHud")
+                .with_property("Source", Variant::String("print('hud updated')".into())),
+        );
+        let (saved_local_ref, saved_local_name) = save_script_source_to_edit_doc(
+            &play_doc,
+            &mut edit_doc,
+            play_local,
+            "print('hud updated')",
+        )
+        .expect("should remap Players.Player1.PlayerScripts.ClientHud to StarterPlayerScripts");
+        assert_eq!(saved_local_ref, edit_local);
+        assert_eq!(saved_local_name, "ClientHud");
+        assert_eq!(
+            edit_doc.prop(edit_local, "Source"),
+            Some(Variant::String("print('hud updated')".into()))
+        );
+
+        // Dynamically created script absent from Edit mode returns an error cleanly.
+        let runtime_only = play_doc.insert(
+            play_sss,
+            InstanceBuilder::new("Script").with_name("RuntimeOnly"),
+        );
+        assert!(save_script_source_to_edit_doc(&play_doc, &mut edit_doc, runtime_only, "-- test").is_err());
+    }
+
+    #[test]
+    fn autocomplete_two_consecutive_backspaces_suppress_until_new_ident_or_word() {
+        let mut ac = AutocompleteState::default();
+        ac.open = true;
+
+        // 1st backspace: not suppressed yet.
+        ac.record_edit("local iden", Some(10), "local ide", Some(9), true);
+        assert_eq!(ac.consecutive_backspaces, 1);
+        assert!(!ac.suppressed_by_backspace);
+
+        // 2nd consecutive backspace: suppresses and closes popup.
+        ac.record_edit("local ide", Some(9), "local id", Some(8), true);
+        assert_eq!(ac.consecutive_backspaces, 2);
+        assert!(ac.suppressed_by_backspace);
+        assert!(!ac.open);
+
+        // 3rd consecutive backspace (IME-style without Key::Backspace): stays suppressed.
+        ac.record_edit("local id", Some(8), "local i", Some(7), false);
+        assert_eq!(ac.consecutive_backspaces, 3);
+        assert!(ac.suppressed_by_backspace);
+
+        // Typing a non-whitespace identifier char lifts suppression.
+        ac.record_edit("local i", Some(7), "local ix", Some(8), false);
+        assert_eq!(ac.consecutive_backspaces, 0);
+        assert!(!ac.suppressed_by_backspace);
+
+        // Re-trigger 2 backspaces, then move to a new line -> lifts suppression.
+        ac.record_edit("local ix", Some(8), "local i", Some(7), true);
+        ac.record_edit("local i", Some(7), "local ", Some(6), true);
+        assert!(ac.suppressed_by_backspace);
+        ac.record_cursor_move("local \nfoo", 10);
+        assert!(!ac.suppressed_by_backspace);
+    }
+
+    #[test]
+    fn autocomplete_exact_local_identifier_does_not_auto_accept_on_enter_or_tab() {
+        let src = "local function run(id)
+    local idList = {}
+    id";
+        let cur = src.chars().count();
+        let (ac_ctx, items) = build_completions(src, cur, &[]).expect("completions for id");
+        let dynamic = scrape_dynamic_identifiers(src);
+        assert!(dynamic.iter().any(|d| d == "id"), "id must be scraped from parameters");
+
+        let mut ac = AutocompleteState::default();
+        ac.update_from_completions(src, cur, &ac_ctx, items, &dynamic);
+        assert!(ac.open);
+        assert!(ac.exact_local_match, "typed token `id` is an exact local match");
+        assert!(
+            !ac.can_accept_on_enter_or_tab(),
+            "Enter/Tab must not overwrite exact local identifier `id` without explicit navigation"
+        );
+
+        // Explicitly navigating with arrow keys enables Enter/Tab acceptance.
+        ac.user_navigated = true;
+        assert!(ac.can_accept_on_enter_or_tab());
+    }
+
+    #[test]
+    fn autocomplete_studio_setting_alias_and_effect() {
+        let idx = crate::studio_settings::index("Script Editor", "Autocomplete")
+            .expect("Script Editor/Autocomplete alias must resolve");
+        assert!(crate::studio_settings::has_effect(&crate::studio_settings::DEFS[idx]));
+        let orig = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+        crate::studio_settings::set(
+            "Script Editor",
+            "Autocomplete",
+            crate::studio_settings::Val::Bool(false),
+        );
+        assert!(!crate::studio_settings::flag("Script Editor", "Autocomplete", true));
+        assert!(!crate::studio_settings::flag("Studio", "Enable Autocomplete", true));
+        crate::studio_settings::set(
+            "Script Editor",
+            "Autocomplete",
+            crate::studio_settings::Val::Bool(orig),
+        );
     }
 }

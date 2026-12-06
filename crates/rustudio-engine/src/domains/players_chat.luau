@@ -150,6 +150,7 @@ local function load_character(self, desc)
 	local t0 = os.clock()
 	while not done do
 		task.wait()
+		if not done and self.Parent == nil then conn:Disconnect(); return end
 		-- A Run (F8) session has no character pipeline.
 		if side() == "Run" and os.clock() - t0 > 5 then conn:Disconnect(); return end
 	end

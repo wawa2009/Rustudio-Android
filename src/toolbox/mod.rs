@@ -65,6 +65,8 @@ pub struct Persist {
     pub creations_cat: usize,
     pub group: Option<u64>,
     pub inv_query: String,
+    pub catalog_subcat: usize,
+    pub catalog_query: String,
     /// Scroll offset per view key.
     pub scroll: HashMap<String, f32>,
     pub banner_closed: bool,
@@ -86,6 +88,8 @@ impl Default for Persist {
             creations_cat: 0,
             group: None,
             inv_query: String::new(),
+            catalog_subcat: 0,
+            catalog_query: String::new(),
             scroll: HashMap::new(),
             banner_closed: false,
             recent_local: Vec::new(),
@@ -973,14 +977,25 @@ impl Toolbox {
         ListReq { source: Source::Home(section.to_string()), ..ListReq::store(Kind::Model, "") }
     }
 
+    /// The Catalog (Marketplace Accessories) tab's list.
+    pub fn catalog_req(&self) -> ListReq {
+        let sub = categories::CATALOG_SUBCATS
+            .get(self.st.catalog_subcat)
+            .and_then(|c| c.id);
+        ListReq::catalog(sub, &self.st.catalog_query)
+    }
+
     /// The Inventory / Recent / Creations tab's list.
     pub fn tab_req(&self, tab: Tab) -> Option<ListReq> {
+        if tab == Tab::Catalog {
+            return Some(self.catalog_req());
+        }
         let cats = categories::list_cats(tab);
         let i = match tab {
             Tab::Inventory => self.st.inv_cat,
             Tab::Recent => self.st.recent_cat,
             Tab::Creations => self.st.creations_cat,
-            Tab::Store => return None,
+            Tab::Store | Tab::Catalog => return None,
         };
         let c = cats.get(i).copied().unwrap_or(cats[0]);
         let group = if c.group { Some(self.st.group?) } else { None };
@@ -1023,11 +1038,14 @@ impl Toolbox {
         self.st.query.clear();
     }
 
-    /// The category the store is in (for the search box: searching keeps it).
     pub fn current_cat(&self) -> Option<String> {
         for n in self.st.nav.iter().rev() {
             match n {
-                Nav::Results { cat, .. } | Nav::Creator { cat, .. } => return Some(cat.clone()),
+                Nav::Results { cat, .. } | Nav::Creator { cat, .. } => {
+                    if !cat.starts_with("home:") {
+                        return Some(cat.clone());
+                    }
+                }
                 Nav::Category(c) => return Some(c.clone()),
                 _ => {}
             }
@@ -1035,10 +1053,37 @@ impl Toolbox {
         None
     }
 
-    /// Enter in the search box: results in the current category (Home: Models).
+    pub fn sync_inv_query(&mut self, now: Instant, force: bool) -> bool {
+        if !self.ui.inv_draft_synced {
+            self.ui.inv_draft = self.st.inv_query.clone();
+            self.ui.inv_draft_synced = true;
+            self.ui.inv_debounce_at = None;
+            return false;
+        }
+        if self.ui.inv_draft == self.st.inv_query {
+            self.ui.inv_debounce_at = None;
+            return false;
+        }
+        let ready = force
+            || self.ui.inv_debounce_at.is_some_and(|t| {
+                now.saturating_duration_since(t) >= std::time::Duration::from_millis(INV_SEARCH_DEBOUNCE_MS)
+            });
+        if ready {
+            self.st.inv_query = self.ui.inv_draft.clone();
+            self.ui.inv_debounce_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn search(&mut self, q: &str) {
         self.note_search(q);
-        let cat = self.current_cat().unwrap_or_else(|| "models".into());
+        let trimmed = q.trim();
+        let cat = match self.current_cat() {
+            Some(c) if !c.starts_with("home:") => c,
+            _ => "models".into(),
+        };
         self.st.query = q.to_string();
         self.st.filters.facets.clear();
         match self.st.nav.last() {
@@ -1055,12 +1100,26 @@ impl Toolbox {
             }
             _ => {}
         }
-        self.push(Nav::Results { cat, query: q.trim().to_string(), tile: None });
+        self.push(Nav::Results { cat: cat.clone(), query: trimmed.to_string(), tile: None });
+        if self.signed_in {
+            let req = self.store_req(&cat, trimmed, None);
+            self.ensure(&req);
+        }
     }
 
     /// `toolbox:search:<category>:<query>`.
     pub fn deep_search(&mut self, cat: &str, q: &str) -> Result<ListReq, String> {
         let c = categories::find(cat).ok_or_else(|| format!("unknown Toolbox category '{cat}'"))?;
+        if c.key == "catalog" {
+            self.st.tab = Tab::Catalog;
+            self.st.catalog_query = q.trim().to_string();
+            self.ui.catalog_draft = self.st.catalog_query.clone();
+            self.ui.catalog_draft_synced = true;
+            self.ui.catalog_detail = None;
+            let r = self.catalog_req();
+            self.ensure(&r);
+            return Ok(r);
+        }
         self.st.tab = Tab::Store;
         self.st.nav = vec![Nav::Home];
         if c.key != "models" {
@@ -1123,6 +1182,7 @@ pub const SUGGEST_OTHERS: [&str; 2] = ["3d", "plugins"];
 /// tree in 3D Assets, trees in 3D Assets, tre in Structures …" shows the
 /// typed text and then two of the category's suggestions.
 pub const SUGGEST_CURRENT: usize = 2;
+pub const INV_SEARCH_DEBOUNCE_MS: u64 = 250;
 
 /// "in <label>" for a category: Home's search (all Models) reads
 /// "3D Assets" in Studio; a category its own name.
@@ -1403,5 +1463,39 @@ mod tests {
         tb.vote(99, None);
         assert!(!tb.assets[&99].votes.has_voted);
         assert_eq!(tb.assets[&99].votes.up, 10);
+    }
+
+    #[test]
+    fn search_from_home_swimlane_preserves_query_and_switches_category() {
+        let mut tb = Toolbox::default();
+        tb.st = Persist::default();
+        let m = Arc::new(Mock::default().route("v2/assets:search", "v2_search_model_tree.json"));
+        tb.set_http(m.clone());
+        tb.push(Nav::Results { cat: "home:trending".into(), query: String::new(), tile: None });
+        assert_eq!(tb.current_cat(), None);
+        tb.search("tree");
+        assert_eq!(tb.nav(), &Nav::Results { cat: "models".into(), query: "tree".into(), tile: None });
+        assert_eq!(tb.st.query, "tree");
+        let req = tb.store_req("models", "tree", None);
+        wait(&mut tb, &req);
+        assert_eq!(tb.lists[&req].ids.len(), 30);
+    }
+
+    #[test]
+    fn inventory_search_debounce_waits_and_flushes() {
+        let mut tb = Toolbox::default();
+        tb.st = Persist::default();
+        let t0 = Instant::now();
+        assert!(!tb.sync_inv_query(t0, false));
+        tb.ui.inv_draft = "sword".into();
+        tb.ui.inv_debounce_at = Some(t0);
+        assert!(!tb.sync_inv_query(t0 + std::time::Duration::from_millis(100), false));
+        assert_eq!(tb.st.inv_query, "");
+        assert!(tb.sync_inv_query(t0 + std::time::Duration::from_millis(INV_SEARCH_DEBOUNCE_MS), false));
+        assert_eq!(tb.st.inv_query, "sword");
+        tb.ui.inv_draft = "shield".into();
+        tb.ui.inv_debounce_at = Some(t0 + std::time::Duration::from_millis(300));
+        assert!(tb.sync_inv_query(t0 + std::time::Duration::from_millis(310), true));
+        assert_eq!(tb.st.inv_query, "shield");
     }
 }

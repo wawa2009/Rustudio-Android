@@ -99,9 +99,54 @@ pub unsafe fn hook(activity: *mut std::ffi::c_void) {
         // reaches the editor's frame (src/android/memory.rs).
         *ORIGINAL_LOW_MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = (*callbacks).onLowMemory;
         (*callbacks).onLowMemory = Some(on_low_memory);
+        *ORIGINAL_WINDOW_CREATED.lock().unwrap_or_else(|e| e.into_inner()) = (*callbacks).onNativeWindowCreated;
+        (*callbacks).onNativeWindowCreated = Some(on_native_window_created);
     }
     LOOP_OWNED.store(true, Ordering::SeqCst);
     log::info!("destroy hook installed");
+}
+
+type WindowCreatedFn = unsafe extern "C" fn(*mut ndk_sys::ANativeActivity, *mut ndk_sys::ANativeWindow);
+static ORIGINAL_WINDOW_CREATED: Mutex<Option<WindowCreatedFn>> = Mutex::new(None);
+
+unsafe extern "C" fn on_native_window_created(
+    activity: *mut ndk_sys::ANativeActivity,
+    window: *mut ndk_sys::ANativeWindow,
+) {
+    if !window.is_null() {
+        apply_native_window_frame_rate(window);
+    }
+    let original = *ORIGINAL_WINDOW_CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = original {
+        unsafe { f(activity, window) };
+    }
+}
+
+fn apply_native_window_frame_rate(window: *mut ndk_sys::ANativeWindow) {
+    type SetFrameRateWithStrategyFn =
+        unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8, i8) -> i32;
+    type SetFrameRateFn = unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8) -> i32;
+    let rate = super::jni::display_refresh_rate()
+        .ok()
+        .filter(|r| r.is_finite() && *r > 60.0)
+        .unwrap_or(120.0)
+        .clamp(60.0, 240.0);
+    unsafe {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"ANativeWindow_setFrameRateWithChangeStrategy".as_ptr(),
+        );
+        if !sym.is_null() {
+            let f: SetFrameRateWithStrategyFn = std::mem::transmute(sym);
+            let _ = f(window, rate, 0, 1);
+            return;
+        }
+        let sym2 = libc::dlsym(libc::RTLD_DEFAULT, c"ANativeWindow_setFrameRate".as_ptr());
+        if !sym2.is_null() {
+            let f: SetFrameRateFn = std::mem::transmute(sym2);
+            let _ = f(window, rate, 0);
+        }
+    }
 }
 
 unsafe extern "C" fn on_low_memory(activity: *mut ndk_sys::ANativeActivity) {

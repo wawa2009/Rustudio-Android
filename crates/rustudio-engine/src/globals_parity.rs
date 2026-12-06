@@ -17,7 +17,7 @@
 //!   (`lua_setpointerencodekey`, as Roblox does) with a random key per VM.
 //! * collectgarbage/loadstring/version/require/task.cancel… as measured.
 
-use mlua::{ffi, Function, Lua, Table, Thread, Value};
+use mlua::{ffi, Function, Lua, Table, Value};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 
@@ -164,13 +164,122 @@ unsafe extern "C-unwind" fn collectgarbage(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// loadstring in game scripts (ServerScriptService.LoadStringEnabled isn't a
-/// property in this Studio build; both sides refuse, without a position).
-unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
+/// True when `loadstring()` may compile code in this VM:
+/// * Studio plugins (`PLUGIN_IDENT` / `BUILTIN_PLUGIN`), or
+/// * Server scripts when `ServerScriptService.LoadStringEnabled` is `true`.
+/// Client VMs always refuse, matching Roblox.
+fn loadstring_allowed(lua: &Lua) -> bool {
+    if matches!(
+        crate::runtime::security::current(lua),
+        crate::runtime::security::PLUGIN_IDENT | crate::runtime::security::BUILTIN_PLUGIN
+    ) {
+        return true;
+    }
+    let Ok(w) = crate::runtime::world(lua) else {
+        return false;
+    };
+    if !matches!(w.side, crate::runtime::Side::Server) {
+        return false;
+    }
+    let Some(doc) = w.doc.as_ref() else {
+        return false;
+    };
+    let sss = doc
+        .dom
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .find(|&c| doc.dom.get_by_ref(c).is_some_and(|inst| inst.class == "ServerScriptService"));
+    sss.and_then(|r| doc.prop(r, "LoadStringEnabled"))
+        .is_some_and(|v| matches!(v, rbx_types::Variant::Bool(true)))
+}
+
+/// C-API dispatcher for `loadstring` so refusal and argument errors raise
+/// plain Luau string errors via `lua_error` (matching Roblox `pcall` output
+/// without mlua's `"runtime error: ...\nstack traceback:..."` wrapper).
+unsafe extern "C-unwind" fn loadstring_dispatch(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        ffi::lua_settop(l, 0);
-        ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
-        ffi::lua_error(l)
+        let n = ffi::lua_gettop(l);
+        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+        ffi::lua_insert(l, 1);
+        ffi::lua_call(l, n, 3);
+        match ffi::lua_tointeger(l, 1) {
+            0 => {
+                ffi::lua_remove(l, 1);
+                2
+            }
+            1 => {
+                ffi::lua_pushvalue(l, 2);
+                ffi::lua_error(l)
+            }
+            _ => {
+                ffi::luaL_where(l, 1);
+                ffi::lua_pushvalue(l, 2);
+                ffi::lua_concat(l, 2);
+                ffi::lua_error(l)
+            }
+        }
+    }
+}
+
+/// Roblox `loadstring(contents: string, chunkname: string?) -> (fn?, err?)`.
+/// Respects `ServerScriptService.LoadStringEnabled` on the server and refuses
+/// on the client (or when disabled) with `"loadstring() is not available"`.
+fn make_loadstring(lua: &Lua) -> mlua::Result<Function> {
+    let inner = lua.create_function(|lua, args: mlua::MultiValue| {
+        if !loadstring_allowed(lua) {
+            return Ok((
+                1i32,
+                Value::String(lua.create_string("loadstring() is not available")?),
+                Value::Nil,
+            ));
+        }
+        let mut it = args.into_iter();
+        let src = match it.next().unwrap_or(Value::Nil) {
+            Value::String(s) => String::from_utf8_lossy(s.as_bytes().as_ref()).into_owned(),
+            Value::Integer(n) => n.to_string(),
+            Value::Number(n) => n.to_string(),
+            other => {
+                let msg = format!(
+                    "invalid argument #1 to 'loadstring' (string expected, got {})",
+                    other.type_name()
+                );
+                return Ok((2i32, Value::String(lua.create_string(msg)?), Value::Nil));
+            }
+        };
+        let name = match it.next() {
+            None | Some(Value::Nil) => src.clone(),
+            Some(Value::String(s)) => String::from_utf8_lossy(s.as_bytes().as_ref()).into_owned(),
+            Some(Value::Integer(n)) => n.to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(other) => {
+                let msg = format!(
+                    "invalid argument #2 to 'loadstring' (string expected, got {})",
+                    other.type_name()
+                );
+                return Ok((2i32, Value::String(lua.create_string(msg)?), Value::Nil));
+            }
+        };
+        let env = new_env(lua, None)?;
+        let chunk = lua
+            .load(&src)
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .set_name(name)
+            .set_environment(env);
+        match chunk.into_function() {
+            Ok(f) => Ok((0i32, Value::Function(f), Value::Nil)),
+            Err(e) => Ok((
+                0i32,
+                Value::Nil,
+                Value::String(lua.create_string(crate::runtime::describe_error(&e))?),
+            )),
+        }
+    })?;
+    unsafe {
+        lua.exec_raw::<Function>(inner, |l| {
+            ffi::lua_pushcclosurek(l, loadstring_dispatch, c"loadstring".as_ptr(), 1, None);
+        })
     }
 }
 
@@ -411,7 +520,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     }
     public.raw_set("_VERSION", "Luau")?;
     public.raw_set("collectgarbage", named_c(lua, "collectgarbage", collectgarbage)?)?;
-    public.raw_set("loadstring", named_c(lua, "loadstring", loadstring)?)?;
+    public.raw_set("loadstring", make_loadstring(lua)?)?;
     public.raw_set("version", named_c(lua, "version", version)?)?;
     public.raw_set("Version", named_c(lua, "Version", version)?)?;
     // elapsedTime: seconds since the process started (Studio's includes its
@@ -722,6 +831,97 @@ mod tests {
                 "client false require(assetId) cannot be called from a client.  assetId = 123",
                 "client false false require(assetId) cannot be called from a client.  assetId = 0",
             ],
+        );
+    }
+
+    #[test]
+    fn loadstring_respects_server_script_service_flag() {
+        let script_src = r#"
+            local ok, res, err = pcall(function()
+                local f, compile_err = loadstring("return 20 + 22", "MathChunk")
+                if not f then
+                    return nil, compile_err
+                end
+                return f(), nil
+            end)
+            print("run", ok, res, err)
+
+            local ok_syn, f_syn, err_syn = pcall(loadstring, "if then")
+            print("syntax", ok_syn, f_syn, type(err_syn))
+
+            local ok_g, val_g = pcall(function()
+                _G.ls_probe = 99
+                return assert(loadstring("return _G.ls_probe + math.floor(1.5)"))()
+            end)
+            print("globals", ok_g, val_g)
+        "#;
+
+        let run_with_flag = |side: Side, enabled: bool| -> Vec<String> {
+            super::TEST_INTERNALS.with(|t| t.set(false));
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let sss = d.find_child(root, "ServerScriptService").unwrap();
+            if enabled {
+                if let Some(inst) = d.dom.get_by_ref_mut(sss) {
+                    inst.properties.insert(
+                        rbx_dom_weak::ustr("LoadStringEnabled"),
+                        rbx_types::Variant::Bool(true),
+                    );
+                }
+            }
+            let parent = match side {
+                Side::Server => sss,
+                _ => {
+                    let sp = d.find_child(root, "StarterPlayer").unwrap();
+                    d.find_child(sp, "StarterPlayerScripts").unwrap()
+                }
+            };
+            let class = if matches!(side, Side::Server) { "Script" } else { "LocalScript" };
+            let r = d.dom.insert(
+                parent,
+                InstanceBuilder::new(class)
+                    .with_name("LS")
+                    .with_property("Source", script_src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Run);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.run_script(r);
+            for _ in 0..10 {
+                rt.step(1.0 / 60.0);
+            }
+            rt.leave()
+                .output
+                .iter()
+                .map(|(_, t)| t.split("  —").next().unwrap_or("").to_string())
+                .collect()
+        };
+
+        // Server with LoadStringEnabled = true compiles and runs Luau code.
+        let out_enabled = run_with_flag(Side::Server, true);
+        expect(
+            &out_enabled,
+            &[
+                "run true 42 nil",
+                "syntax true nil string",
+                "globals true 100",
+            ],
+        );
+
+        // Server with LoadStringEnabled = false refuses.
+        let out_disabled = run_with_flag(Side::Server, false);
+        expect(
+            &out_disabled,
+            &["syntax false loadstring() is not available nil"],
+        );
+
+        // Client always refuses even when ServerScriptService.LoadStringEnabled = true.
+        let out_client = run_with_flag(Side::Client, true);
+        expect(
+            &out_client,
+            &["syntax false loadstring() is not available nil"],
         );
     }
 }

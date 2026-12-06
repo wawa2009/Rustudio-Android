@@ -10,6 +10,7 @@ use super::categories::Kind;
 use super::model::{self, Asset, Page};
 
 pub const APIS: &str = "https://apis.roblox.com";
+pub const CATALOG_SEARCH: &str = "https://catalog.roblox.com/v1/search/items/details";
 pub const PAGE_SIZE: usize = 30;
 /// Studio asks items/details for at most 30 ids a call.
 pub const DETAILS_CHUNK: usize = 30;
@@ -242,6 +243,8 @@ pub enum Source {
     Creations { group: Option<u64> },
     /// "More From <creator>" on the detail page.
     Creator { id: u64, group: bool },
+    /// Roblox Avatar Marketplace / Catalog accessories (`catalog.roblox.com`).
+    Catalog { subcategory: Option<u32> },
 }
 
 /// Everything that decides a list's contents: its cache key.
@@ -259,6 +262,59 @@ impl ListReq {
     pub fn store(kind: Kind, query: &str) -> ListReq {
         ListReq { source: Source::Store, kind, query: query.to_string(), category_path: None, sub_type: None, filters: Filters::default() }
     }
+
+    pub fn catalog(subcategory: Option<u32>, query: &str) -> ListReq {
+        ListReq {
+            source: Source::Catalog { subcategory },
+            kind: Kind::Accessory,
+            query: query.trim().to_string(),
+            category_path: None,
+            sub_type: None,
+            filters: Filters::default(),
+        }
+    }
+}
+
+/// Builds the Roblox public Catalog search URL for accessories (`Category=11`).
+pub fn catalog_search_url(subcategory: Option<u32>, keyword: &str, cursor: Option<&str>) -> String {
+    let mut u = format!("{CATALOG_SEARCH}?Category=11&Limit={PAGE_SIZE}");
+    if let Some(sub) = subcategory {
+        u.push_str(&format!("&Subcategory={sub}"));
+    }
+    let kw = keyword.trim();
+    if !kw.is_empty() {
+        u.push_str(&format!("&Keyword={}", enc(kw)));
+    }
+    if let Some(c) = cursor.filter(|c| !c.is_empty()) {
+        u.push_str(&format!("&Cursor={}", enc(c)));
+    }
+    u
+}
+
+/// Parses a direct numeric Roblox Catalog Asset ID pasted into the search bar
+/// (plain digits, `rbxassetid://<id>`, or a `roblox.com/catalog/<id>` URL).
+pub fn parse_catalog_asset_id(input: &str) -> Option<u64> {
+    let t = input.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    if let Some(rest) = t.strip_prefix("rbxassetid://") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    for marker in ["/catalog/", "/library/", "/asset/?id=", "id="] {
+        if let Some(idx) = t.find(marker) {
+            let rest = &t[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Some(id) = digits.parse::<u64>().ok().filter(|&id| id > 0) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// The first or next page's URL. `user_id` for the account routes.
@@ -327,23 +383,7 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             }
             u
         }
-        Source::Store | Source::Creator { .. } => {
-            // Animations (and anything else the v2 search refuses): the v1 marketplace route.
-            let mut u = format!("{tb}/v1/marketplace/{}?keyword={q}&limit={PAGE_SIZE}&sortType={}&includeOnlyVerifiedCreators={}",
-                r.kind.asset_type(), if f.sort == Sort::Ratings { "Ratings" } else { "Relevance" }, !f.include_unverified);
-            match &r.source {
-                Source::Creator { id, group } => {
-                    u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
-                }
-                _ => {
-                    if f.creators == CreatorFilter::Roblox {
-                        u.push_str("&creatorTargetId=1&creatorType=1");
-                    }
-                }
-            }
-            push_cursor(&mut u, cursor);
-            u
-        }
+        Source::Store | Source::Creator { .. } => v1_marketplace_url(r, cursor),
         Source::Home(section) => {
             let mut u = format!("{tb}/v1/home/{}/section/{}/assets?limit={PAGE_SIZE}", r.kind.asset_type(), enc(section));
             push_cursor(&mut u, cursor);
@@ -383,7 +423,32 @@ pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
             push_cursor(&mut u, cursor);
             u
         }
+        Source::Catalog { subcategory } => catalog_search_url(*subcategory, &r.query, cursor),
     }
+}
+
+pub fn v1_marketplace_url(r: &ListReq, cursor: Option<&str>) -> String {
+    let tb = format!("{APIS}/toolbox-service");
+    let q = enc(r.query.trim());
+    let f = &r.filters;
+    let mut u = format!(
+        "{tb}/v1/marketplace/{}?keyword={q}&limit={PAGE_SIZE}&sortType={}&includeOnlyVerifiedCreators={}",
+        r.kind.asset_type(),
+        if f.sort == Sort::Ratings { "Ratings" } else { "Relevance" },
+        !f.include_unverified
+    );
+    match &r.source {
+        Source::Creator { id, group } => {
+            u.push_str(&format!("&creatorTargetId={id}&creatorType={}", if *group { 2 } else { 1 }));
+        }
+        _ => {
+            if f.creators == CreatorFilter::Roblox {
+                u.push_str("&creatorTargetId=1&creatorType=1");
+            }
+        }
+    }
+    push_cursor(&mut u, cursor);
+    u
 }
 
 fn push_cursor(u: &mut String, cursor: Option<&str>) {
@@ -408,19 +473,54 @@ pub fn thumbnails_url(ids: &[u64], size: u32) -> String {
 
 pub const GROUPS_URL: &str = "https://apis.roblox.com/creator-home-api/v1/groups?surface=StudioToolboxCreations";
 
+fn check_api_errors(v: Value) -> Result<Value, Failure> {
+    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
+        Err(Failure::Other(model::error_message(400, &v.to_string())))
+    } else {
+        Ok(v)
+    }
+}
+
 /// One page: the list call, then items/details for the rows that came
 /// without details (v1 routes), keeping the list's order.
 pub fn fetch_page(h: &dyn Http, r: &ListReq, cursor: Option<&str>, cancel: &dyn Fn() -> bool) -> Result<Page, Failure> {
-    if !h.signed_in() {
+    let is_catalog = matches!(r.source, Source::Catalog { .. });
+    if !h.signed_in() && !is_catalog {
         return Err(Failure::SignedOut);
     }
     let url = list_url(r, h.user_id(), cursor);
-    let v = get_json(h, &url, cancel)?;
-    let v2 = url.contains("/v2/assets:search");
-    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
-        return Err(Failure::Other(model::error_message(400, &v.to_string())));
+    let mut is_v2 = url.contains("/v2/assets:search");
+    let v = if is_catalog {
+        let b = get_bytes(h, &url, h.signed_in(), cancel)?;
+        let parsed = serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))?;
+        check_api_errors(parsed)?
+    } else {
+        match get_json(h, &url, cancel).and_then(check_api_errors) {
+            Ok(v) => v,
+            Err(err) => {
+                let can_fallback = is_v2
+                    && matches!(r.source, Source::Store | Source::Creator { .. })
+                    && !r.query.trim().is_empty()
+                    && !matches!(err, Failure::SignedOut | Failure::Cancelled | Failure::RateLimited);
+                if can_fallback {
+                    let fb_url = v1_marketplace_url(r, cursor);
+                    match get_json(h, &fb_url, cancel).and_then(check_api_errors) {
+                        Ok(fb_v) => {
+                            is_v2 = false;
+                            fb_v
+                        }
+                        Err(_) => return Err(err),
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+    if is_catalog {
+        return Ok(model::parse_catalog_search(&v));
     }
-    let mut page = if v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
+    let mut page = if is_v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
     let missing: Vec<u64> = page.ids.iter().copied().filter(|id| !page.assets.iter().any(|a| a.id == *id && a.detailed)).collect();
     if !missing.is_empty() {
         let details = fetch_details(h, &missing, cancel)?;
@@ -523,8 +623,11 @@ pub fn report_url(asset_id: u64) -> String {
 }
 
 pub fn store_url(asset_id: u64, kind: Kind) -> String {
+    if kind == Kind::Accessory {
+        return format!("https://www.roblox.com/catalog/{asset_id}");
+    }
     let seg = match kind {
-        Kind::Model | Kind::Package | Kind::Animation => "models",
+        Kind::Model | Kind::Package | Kind::Animation | Kind::Accessory => "models",
         Kind::Plugin => "plugins",
         Kind::Audio => "audio",
         Kind::Font => "fonts",
@@ -730,5 +833,115 @@ pub mod tests {
         let m = Mock::default().raw("is-owned", 200, "true");
         assert_eq!(acquire_free(&m, &a), Ok(false));
         assert!(!m.calls.lock().unwrap().iter().any(|c| c.starts_with("POST")));
+    }
+
+    #[test]
+    fn catalog_urls_and_parsing() {
+        // Base All Accessories URL (Category=11, Limit=30)
+        assert_eq!(
+            catalog_search_url(None, "", None),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30"
+        );
+        // Subcategory + Keyword encoding + Cursor pagination
+        assert_eq!(
+            catalog_search_url(Some(24), "dark cape & wings", Some("2_1_abc=")),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30&Subcategory=24&Keyword=dark%20cape%20%26%20wings&Cursor=2_1_abc%3D"
+        );
+        // Through ListReq::catalog -> list_url
+        let req = ListReq::catalog(Some(20), "anime hair");
+        assert_eq!(
+            list_url(&req, 0, Some("NEXT_CUR")),
+            "https://catalog.roblox.com/v1/search/items/details?Category=11&Limit=30&Subcategory=20&Keyword=anime%20hair&Cursor=NEXT_CUR"
+        );
+        // All required subcategory pills map cleanly
+        let sub_ids: Vec<(&str, Option<u32>)> = super::super::categories::CATALOG_SUBCATS.iter().map(|s| (s.label, s.id)).collect();
+        assert_eq!(
+            sub_ids,
+            vec![
+                ("All", None),
+                ("Hair", Some(20)),
+                ("Back / Capes", Some(24)),
+                ("Hat", Some(9)),
+                ("Face", Some(21)),
+                ("Neck", Some(22)),
+                ("Shoulder", Some(23)),
+                ("Front", Some(25)),
+                ("Waist", Some(26)),
+            ]
+        );
+        // Direct Asset ID parsing
+        assert_eq!(parse_catalog_asset_id("1234567890"), Some(1234567890));
+        assert_eq!(parse_catalog_asset_id("  987654  "), Some(987654));
+        assert_eq!(parse_catalog_asset_id("rbxassetid://445566"), Some(445566));
+        assert_eq!(parse_catalog_asset_id("https://www.roblox.com/catalog/11223344/Cool-Cape"), Some(11223344));
+        assert_eq!(parse_catalog_asset_id("black cape"), None);
+        assert_eq!(parse_catalog_asset_id("0"), None);
+
+        // Catalog JSON response parsing (data array + nextPageCursor + Robux/Free/Group creator)
+        let body = r#"{
+            "keyword": "cape",
+            "previousPageCursor": null,
+            "nextPageCursor": "2_1_page2",
+            "data": [
+                {
+                    "id": 6543210,
+                    "itemType": "Asset",
+                    "assetType": 46,
+                    "name": "Shadow Cape",
+                    "description": "Flowing back cape",
+                    "creatorTargetId": 42,
+                    "creatorName": "UGCStudio",
+                    "creatorType": "Group",
+                    "creatorHasVerifiedBadge": true,
+                    "price": 120
+                },
+                {
+                    "id": 7654321,
+                    "itemType": "Asset",
+                    "assetType": 20,
+                    "name": "Free Spiky Hair",
+                    "creatorTargetId": 1,
+                    "creatorName": "Roblox",
+                    "creatorType": "User",
+                    "price": 0,
+                    "priceStatus": "Free"
+                },
+                {
+                    "id": 9999999,
+                    "itemType": "Bundle",
+                    "name": "Skipped Bundle"
+                }
+            ]
+        }"#;
+        let m = Mock::default().raw("catalog.roblox.com/v1/search/items/details", 200, body);
+        let page = fetch_page(&m, &ListReq::catalog(Some(24), "cape"), None, &|| false).unwrap();
+        assert_eq!(page.next.as_deref(), Some("2_1_page2"));
+        assert_eq!(page.ids, vec![6543210, 7654321]);
+        assert_eq!(page.assets.len(), 2);
+        assert_eq!(page.assets[0].name, "Shadow Cape");
+        assert_eq!(page.assets[0].type_id, 46);
+        assert_eq!(page.assets[0].creator.name, "UGCStudio");
+        assert_eq!(page.assets[0].creator.kind, 2);
+        assert!(page.assets[0].creator.verified);
+        assert_eq!(page.assets[0].price, model::Price::Robux(120));
+        assert_eq!(page.assets[0].price.label(true), "R$ 120");
+        assert!(page.assets[0].detailed);
+        assert_eq!(page.assets[1].price, model::Price::Free);
+        assert_eq!(m.calls.lock().unwrap().len(), 1, "catalog search does not call items/details");
+        assert_eq!(store_url(6543210, Kind::Accessory), "https://www.roblox.com/catalog/6543210");
+    }
+
+    #[test]
+    fn v2_search_error_falls_back_to_v1_marketplace() {
+        let m = Mock::default()
+            .raw("v2/assets:search", 403, r#"{"errors":[{"code":0,"message":"Forbidden"}]}"#)
+            .raw("/v1/marketplace/10?", 200, r#"{"data":[{"id":123456}],"nextPageCursor":"NEXT1"}"#)
+            .raw("items/details", 200, r#"{"data":[{"asset":{"id":123456,"name":"Fallback Tree","typeId":10}}]}"#);
+        let page = fetch_page(&m, &ListReq::store(Kind::Model, "tree"), None, &|| false).unwrap();
+        assert_eq!(page.ids, vec![123456]);
+        assert_eq!(page.next.as_deref(), Some("NEXT1"));
+        assert_eq!(page.assets.len(), 1);
+        assert_eq!(page.assets[0].name, "Fallback Tree");
+        assert!(m.calls.lock().unwrap().iter().any(|c| c.contains("/v1/marketplace/10?keyword=tree")));
     }
 }

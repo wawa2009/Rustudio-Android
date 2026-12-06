@@ -54,6 +54,65 @@ pub struct Line {
     pub text: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BootGuard {
+    loading_id: String,
+    loading_name: String,
+}
+
+#[cfg(target_os = "android")]
+fn plugin_mime_type(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".lua") || lower.ends_with(".luau") {
+        "text/plain"
+    } else if lower.ends_with(".rbxmx") {
+        "application/xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Persists a user-survivable copy of a local plugin into
+/// `Download/Rustudio/Plugins/` on Android (in the background so the UI never
+/// stalls). On desktop this is a no-op unless explicit backup is invoked.
+pub fn backup_plugin_bytes_async(file_name: String, bytes: Vec<u8>) {
+    #[cfg(target_os = "android")]
+    {
+        let mime = plugin_mime_type(&file_name);
+        let _ = std::thread::Builder::new()
+            .name("plugin-backup".into())
+            .spawn(move || {
+                if let Err(e) = crate::android::crash_export::save_bytes_to_downloads(
+                    "Download/Rustudio/Plugins/",
+                    &file_name,
+                    mime,
+                    &bytes,
+                ) {
+                    log::warn!("plugin_store: background backup of {file_name} failed: {e}");
+                }
+            });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (file_name, bytes);
+    }
+}
+
+fn anr_flag_paths(store_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    #[allow(unused_mut)]
+    let mut paths = vec![store_root.join("crashes").join("last_anr_flag.txt")];
+    #[cfg(target_os = "android")]
+    {
+        let android_flag = crate::android::files_dir()
+            .join("crashes")
+            .join("last_anr_flag.txt");
+        if !paths.contains(&android_flag) {
+            paths.push(android_flag);
+        }
+    }
+    paths
+}
+
 pub struct PluginManager {
     pub store: Store,
     pub runtime: Box<dyn PluginRuntime>,
@@ -80,6 +139,12 @@ pub struct PluginManager {
     last_user_check: Option<std::time::Instant>,
     pub lines: Vec<Line>,
     pub ui: super::ui::ManageUi,
+    /// True when the prior session froze/ANR'd so auto-loading plugins is paused.
+    pub safe_mode: bool,
+    /// Display name of the plugin whose load was interrupted on the prior launch.
+    pub safe_mode_suspect: Option<String>,
+    boot_guard_frames: u8,
+    boot_guard_active: bool,
 }
 
 impl Default for PluginManager {
@@ -97,8 +162,45 @@ pub fn session_of(client: &SharedClient) -> Option<(Session, u64)> {
 }
 
 impl PluginManager {
-    pub fn new(store: Store, runtime: Box<dyn PluginRuntime>) -> PluginManager {
+    pub fn new(mut store: Store, runtime: Box<dyn PluginRuntime>) -> PluginManager {
         permissions::init(store.installed_dir().join("PluginPermissions.json"));
+        let mut safe_mode = false;
+        let mut safe_mode_suspect = None;
+        let mut startup_lines = Vec::new();
+
+        let guard_path = store.root.join("plugin_boot_guard.json");
+        if guard_path.exists() {
+            let parsed = std::fs::read(&guard_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<BootGuard>(&b).ok());
+            let _ = std::fs::remove_file(&guard_path);
+            if let Some(guard) = parsed {
+                // Disable ONLY the suspect plugin; NEVER delete the plugin file.
+                let _ = store.set_enabled(&guard.loading_id, false);
+                safe_mode_suspect = Some(guard.loading_name.clone());
+                startup_lines.push(Line {
+                    level: watcher::Level::Info,
+                    text: format!(
+                        "Plugin Safe Mode: disabled '{}' ({}) after interrupted load (file preserved).",
+                        guard.loading_name, guard.loading_id
+                    ),
+                });
+            }
+        }
+
+        for flag_path in anr_flag_paths(&store.root) {
+            if flag_path.exists() {
+                let _ = std::fs::remove_file(&flag_path);
+                if !safe_mode {
+                    safe_mode = true;
+                    startup_lines.push(Line {
+                        level: watcher::Level::Info,
+                        text: "Plugin Safe Mode: previous session froze/ANR'd — auto-loading plugins paused (none were deleted).".into(),
+                    });
+                }
+            }
+        }
+
         let (tx, rx) = channel();
         PluginManager {
             store,
@@ -121,9 +223,42 @@ impl PluginManager {
             publishing: false,
             signed_in: false,
             last_user_check: None,
-            lines: Vec::new(),
+            lines: startup_lines,
             ui: Default::default(),
+            safe_mode,
+            safe_mode_suspect,
+            boot_guard_frames: 0,
+            boot_guard_active: false,
         }
+    }
+
+    fn boot_guard_path(&self) -> std::path::PathBuf {
+        self.store.root.join("plugin_boot_guard.json")
+    }
+
+    fn arm_boot_guard(&mut self, p: &PluginSource) {
+        let guard = BootGuard {
+            loading_id: p.id.clone(),
+            loading_name: p.name.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&guard) {
+            let _ = super::atomic_write(&self.boot_guard_path(), &bytes);
+        }
+        self.boot_guard_active = true;
+        self.boot_guard_frames = 0;
+    }
+
+    fn clear_boot_guard(&mut self) {
+        let _ = std::fs::remove_file(self.boot_guard_path());
+        self.boot_guard_active = false;
+        self.boot_guard_frames = 0;
+    }
+
+    /// Exits Plugin Safe Mode and queues all enabled plugins for loading.
+    pub fn exit_safe_mode_and_load_all(&mut self) {
+        self.safe_mode = false;
+        self.safe_mode_suspect = None;
+        self.queue_startup();
     }
 
     fn info(&mut self, t: impl Into<String>) {
@@ -143,7 +278,7 @@ impl PluginManager {
 
     /// Queues every enabled plugin on disk for loading (start, place open).
     pub fn queue_startup(&mut self) {
-        if !self.loading_on() {
+        if !self.loading_on() || self.safe_mode {
             return;
         }
         self.startup = self.store.enabled().into_iter().collect();
@@ -152,7 +287,7 @@ impl PluginManager {
     /// Queues any enabled, present plugin that is neither loaded in the runtime
     /// nor already queued in `self.startup`.
     pub fn queue_unloaded_enabled(&mut self) {
-        if !self.loading_on() {
+        if !self.loading_on() || self.safe_mode {
             return;
         }
         let loaded: HashSet<String> = self.runtime.loaded().into_iter().collect();
@@ -232,7 +367,7 @@ impl PluginManager {
         permissions::init(self.store.installed_dir().join("PluginPermissions.json"));
         self.synced = None;
         self.check_repairs_on_tick = true;
-        if self.loading_on() {
+        if self.loading_on() && !self.safe_mode {
             for p in self.store.enabled().into_iter().filter(|p| p.kind == PluginKind::Installed) {
                 self.startup.push_back(p);
             }
@@ -261,6 +396,7 @@ impl PluginManager {
             self.watcher = Some(Watcher::new(&self.store.plugins_dir));
         }
         // One plugin a frame, from the second frame.
+        let mut armed_this_tick = false;
         if frame_no >= 2 {
             if let Some(p) = self.startup.pop_front() {
                 if !self.runtime.loaded().contains(&p.id) {
@@ -275,6 +411,8 @@ impl PluginManager {
                             }
                         }
                     } else {
+                        self.arm_boot_guard(&p);
+                        armed_this_tick = true;
                         match self.runtime.load(&p) {
                             Ok(()) => {
                                 self.errors.remove(&p.id);
@@ -286,6 +424,12 @@ impl PluginManager {
                         }
                     }
                 }
+            }
+        }
+        if self.boot_guard_active && !armed_this_tick {
+            self.boot_guard_frames = self.boot_guard_frames.saturating_add(1);
+            if self.boot_guard_frames >= 5 {
+                self.clear_boot_guard();
             }
         }
         if watcher::reload_on_change_setting() {
@@ -787,6 +931,9 @@ impl PluginManager {
     /// Local Plugin).
     pub fn save_local(&mut self, path: &std::path::Path, bytes: &[u8]) -> Result<PluginSource, String> {
         super::atomic_write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            backup_plugin_bytes_async(fname.to_string(), bytes.to_vec());
+        }
         let id = super::local_id(&self.store.plugins_dir, path);
         let p = self.store.get(&id).ok_or_else(|| format!("{} is not in the Plugins folder", path.display()))?;
         // The watcher would see it as new: tell it it's known.
@@ -833,6 +980,9 @@ impl PluginManager {
         let dest = self.store.local_save_path(&stem, target_ext);
         let updated = dest.exists();
         super::atomic_write(&dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+        if let Some(fname) = dest.file_name().and_then(|n| n.to_str()) {
+            backup_plugin_bytes_async(fname.to_string(), bytes);
+        }
         let id = super::local_id(&self.store.plugins_dir, &dest);
         if self.store.meta.local.remove(&id).is_some() {
             let _ = self.store.save();
@@ -856,6 +1006,164 @@ impl PluginManager {
         let verb = if updated { "Updated" } else { "Imported" };
         self.info(format!("{verb} local plugin {} ({})", p.name, dest.display()));
         Ok((p, updated))
+    }
+
+    /// Backs up all local plugins to `Download/Rustudio/Plugins/` on Android
+    /// (or `<root>/PluginBackups/` on desktop) and returns a status summary.
+    pub fn backup_all_local_plugins(&mut self) -> String {
+        let local_files = super::scan_local(&self.store.plugins_dir);
+        if local_files.is_empty() {
+            return "No local plugins found to back up.".into();
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        let mut last_err = String::new();
+
+        #[cfg(target_os = "android")]
+        {
+            for path in local_files {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let mime = plugin_mime_type(fname);
+                        match crate::android::crash_export::save_bytes_to_downloads(
+                            "Download/Rustudio/Plugins/",
+                            fname,
+                            mime,
+                            &bytes,
+                        ) {
+                            Ok(_) => ok_count += 1,
+                            Err(e) => {
+                                err_count += 1;
+                                last_err = e;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        err_count += 1;
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            let msg = if err_count == 0 {
+                format!("Backed up {ok_count} local plugin(s) to Download/Rustudio/Plugins/.")
+            } else {
+                format!("Backed up {ok_count} plugin(s), {err_count} failed ({last_err}).")
+            };
+            self.info(msg.clone());
+            msg
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let backup_dir = self.store.root.join("PluginBackups");
+            if let Err(e) = std::fs::create_dir_all(&backup_dir) {
+                let msg = format!("Backup failed: {e}");
+                self.error(msg.clone());
+                return msg;
+            }
+            for path in local_files {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let dst = backup_dir.join(fname);
+                match std::fs::read(&path).and_then(|bytes| super::atomic_write(&dst, &bytes)) {
+                    Ok(()) => ok_count += 1,
+                    Err(e) => {
+                        err_count += 1;
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            let msg = if err_count == 0 {
+                format!("Backed up {ok_count} local plugin(s) to {}.", backup_dir.display())
+            } else {
+                format!("Backed up {ok_count} plugin(s), {err_count} failed ({last_err}).")
+            };
+            self.info(msg.clone());
+            msg
+        }
+    }
+
+    /// Restores local plugins (`.rbxm`, `.rbxmx`, `.lua`, `.luau`) from the
+    /// user-survivable backup folder (`/storage/emulated/0/Download/Rustudio/Plugins/`
+    /// on Android, or `<root>/PluginBackups/` on desktop).
+    pub fn restore_local_plugins_from_backup(&mut self) -> Result<usize, String> {
+        #[cfg(target_os = "android")]
+        let backup_dir = std::path::PathBuf::from("/storage/emulated/0/Download/Rustudio/Plugins");
+        #[cfg(not(target_os = "android"))]
+        let backup_dir = self.store.root.join("PluginBackups");
+
+        let entries = match std::fs::read_dir(&backup_dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                #[cfg(target_os = "android")]
+                {
+                    return Err(
+                        "Cannot read Download/Rustudio/Plugins/ directly under Android Scoped Storage (or folder is empty). Use Import Plugin… > Browse File to pick your backed-up plugins from Download/Rustudio/Plugins/.".into(),
+                    );
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    return Err(format!(
+                        "Backup folder not found ({}). Click Backup first.",
+                        backup_dir.display()
+                    ));
+                }
+            }
+        };
+
+        let mut candidates: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "rbxm" | "rbxmx" | "lua" | "luau"
+                            )
+                        })
+            })
+            .collect();
+        candidates.sort();
+
+        if candidates.is_empty() {
+            #[cfg(target_os = "android")]
+            {
+                return Err(
+                    "No readable .rbxm/.rbxmx/.lua files found in Download/Rustudio/Plugins/. Under Android Scoped Storage, pick files manually via Import Plugin… > Browse File.".into(),
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                return Err(format!(
+                    "No plugin files (.rbxm/.rbxmx/.lua) found in {}.",
+                    backup_dir.display()
+                ));
+            }
+        }
+
+        let mut restored = 0usize;
+        let mut last_err: Option<String> = None;
+        for src in candidates {
+            match self.import_local_file(&src) {
+                Ok(_) => restored += 1,
+                Err(e) => {
+                    self.error(format!("Restore skipped {}: {e}", src.display()));
+                    last_err = Some(e);
+                }
+            }
+        }
+        if restored == 0 {
+            return Err(last_err.unwrap_or_else(|| "Failed to restore plugins from backup.".into()));
+        }
+        self.info(format!("Restored {restored} local plugin(s) from backup."));
+        Ok(restored)
     }
 }
 
@@ -1155,5 +1463,85 @@ mod tests {
         m.tick(None, 3);
         m.tick(None, 4);
         assert!(m.runtime.loaded().contains(&"cloud_909".to_string()));
+    }
+
+    #[test]
+    fn boot_guard_auto_disables_suspect_without_deleting_file() {
+        let root = tmp("boot-guard-suspect");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_file = dir.join("bad.lua");
+        let good_file = dir.join("good.lua");
+        std::fs::write(&bad_file, "while true do end").unwrap();
+        std::fs::write(&good_file, "print('ok')").unwrap();
+
+        let guard_path = root.join("plugin_boot_guard.json");
+        std::fs::write(
+            &guard_path,
+            r#"{"loading_id":"user_bad.lua","loading_name":"bad"}"#,
+        )
+        .unwrap();
+
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        assert_eq!(m.safe_mode_suspect.as_deref(), Some("bad"));
+        assert!(!guard_path.exists(), "boot guard marker should be consumed on startup");
+        assert!(bad_file.exists(), "suspect plugin file must NEVER be deleted");
+        assert!(
+            !m.store.get("user_bad.lua").unwrap().enabled,
+            "suspect plugin should be auto-disabled"
+        );
+        assert!(
+            m.store.get("user_good.lua").unwrap().enabled,
+            "unrelated plugin should remain enabled"
+        );
+
+        for f in 1..12 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_good.lua"]);
+        assert!(
+            !guard_path.exists(),
+            "boot guard should clear after 5 clean ticks"
+        );
+    }
+
+    #[test]
+    fn anr_flag_enables_safe_mode_skips_startup_and_exit_loads_all() {
+        let root = tmp("anr-safe-mode");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let alpha = dir.join("alpha.lua");
+        let beta = dir.join("beta.lua");
+        std::fs::write(&alpha, "print('a')").unwrap();
+        std::fs::write(&beta, "print('b')").unwrap();
+
+        let crash_dir = root.join("crashes");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        let anr_flag = crash_dir.join("last_anr_flag.txt");
+        std::fs::write(&anr_flag, "1700000000000\n6\n").unwrap();
+
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        assert!(m.safe_mode, "ANR flag must enable safe mode");
+        assert!(!anr_flag.exists(), "ANR flag should be consumed on startup");
+
+        for f in 1..6 {
+            m.tick(None, f);
+        }
+        assert!(
+            m.runtime.loaded().is_empty(),
+            "safe mode must skip auto-loading plugins on startup"
+        );
+
+        m.exit_safe_mode_and_load_all();
+        assert!(!m.safe_mode);
+        assert!(m.safe_mode_suspect.is_none());
+
+        for f in 6..15 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_alpha.lua", "user_beta.lua"]);
+        assert!(alpha.exists() && beta.exists());
     }
 }

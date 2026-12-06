@@ -252,7 +252,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     lua.globals().set(
         "__ws_owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
             state(lua)?.raw_get::<Option<bool>>(format!("owned:{kind}:{user}:{id}"))
         })?,
     )?;
@@ -489,7 +489,12 @@ for _,name in {'PlayerOwnsAsset','PlayerOwnsAssetAsync','PlayerOwnsBundle','Play
     M[name]=function(self,player,id)
         if typeof(player)~='Instance' or not player:IsA('Player') then error('Argument 1 missing or nil',2) end
         local kind=name:find('Bundle') and 'Bundle' or 'Asset'
-        local owned=__ws_owned(kind,player.UserId,id);if owned~=nil then return owned end
+        local numeric_id=tonumber(id)
+        if numeric_id and numeric_id<=0 then return false end
+        if numeric_id then
+            local owned=__ws_owned(kind,player.UserId,numeric_id);if owned~=nil then return owned end
+        end
+        if player.UserId<=0 then return false end
         return fetch(name,player.UserId,id)
     end
 end
@@ -577,8 +582,11 @@ for _,name in {'GetAlliesAsync','GetEnemiesAsync'} do
 end
 M.UserOwnsGamePassAsync=function(self,user,id)
     local numeric_user,numeric_id=tonumber(user),tonumber(id)
-    if numeric_user and numeric_id and (numeric_user<=0 or numeric_id<=0) then return false end
-    local owned=__ws_owned('GamePass',user,id);if owned~=nil then return owned end
+    if numeric_id and numeric_id<=0 then return false end
+    if numeric_user and numeric_id then
+        local owned=__ws_owned('GamePass',numeric_user,numeric_id);if owned~=nil then return owned end
+    end
+    if numeric_user and numeric_user<=0 then return false end
     local v=fetch('UserOwnsGamePassAsync',user,id)
     if v.ownerships then
         for _,entry in v.ownerships do

@@ -196,6 +196,10 @@ struct ExperienceSettingsState {
     allow_third_party_sales: bool,
     allow_third_party_teleports: bool,
     allow_mesh_texture_apis: bool,
+    /// True when a place-level Experience Setting (e.g. HttpService.HttpEnabled,
+    /// LoadStringEnabled, World/Localization/Avatar DataModel properties) was
+    /// modified in this dialog and needs a Roblox place publish on Save.
+    local_place_dirty: bool,
     // Avatar
     cloud_avatar_type: Option<u32>,
     avatar_collision_type: String,
@@ -277,6 +281,13 @@ enum Msg {
         subject_id: u64,
         result: Result<(), String>,
     },
+    TeamCreateFallbackEnableResult {
+        universe_id: u64,
+        place_id: u64,
+        attempt: u32,
+        result: Result<(), String>,
+    },
+    NetworkProbeResult(crate::live_sync::NetworkProbeOutcome),
     Done,
 }
 
@@ -593,6 +604,12 @@ pub struct CloudUi {
     pub join: Option<crate::join_ui::JoinProgress>,
     /// Project Recovery workflow state for stuck Team Create places.
     pub recovery: Option<ProjectRecovery>,
+    /// Automatic fallback state when Team Create fails to join (opens standalone
+    /// local cloud copy first, then turns Team Create on in the background).
+    pub tc_fallback: Option<crate::live_sync::TeamCreateFallback>,
+    /// Lightweight background network/Wi-Fi quality probe with conservative
+    /// unplayable/offline warning threshold.
+    pub network_quality: crate::live_sync::NetworkQualityTracker,
     /// Document ID for which the subtle local-copy recovery banner was dismissed.
     recovery_banner_dismissed_doc: Option<u64>,
     /// Monotonic generation counter for `start_open` workers so a slow
@@ -910,6 +927,38 @@ fn project_recovery_modal_layout_fits_android_landscape_and_narrow_screens() {
     assert!(two_col);
 }
 
+#[cfg(test)]
+#[test]
+fn tc_fallback_and_network_quality_cloud_ui_lifecycle() {
+    let mut ui = CloudUi::new();
+    assert!(ui.tc_fallback.is_none());
+    assert!(!ui.network_quality.should_show_banner());
+
+    // Fallback starts downloading local copy and survives the single set_document reset.
+    ui.tc_fallback = Some(crate::live_sync::TeamCreateFallback::begin(
+        500,
+        1001,
+        "Fallback Place".into(),
+        "handshake error".into(),
+    ));
+    ui.on_document_reset_recovery();
+    assert!(ui.tc_fallback.is_some(), "must survive installing the fallback local copy");
+
+    // A second document reset clears fallback cleanly.
+    ui.on_document_reset_recovery();
+    assert!(ui.tc_fallback.is_none());
+
+    // Cancelling while downloading clears fallback.
+    ui.tc_fallback = Some(crate::live_sync::TeamCreateFallback::begin(
+        500,
+        1001,
+        "Fallback Place".into(),
+        "timeout".into(),
+    ));
+    ui.cancel_open();
+    assert!(ui.tc_fallback.is_none());
+}
+
 /// Computes `(modal_width, modal_max_height, use_two_column_grid)` for the
 /// Project Recovery modal so it fits comfortably on Android landscape phones.
 fn project_recovery_modal_layout(screen: egui::Vec2) -> (f32, f32, bool) {
@@ -976,6 +1025,8 @@ impl CloudUi {
             live: None,
             join: None,
             recovery: None,
+            tc_fallback: None,
+            network_quality: crate::live_sync::NetworkQualityTracker::new(),
             recovery_banner_dismissed_doc: None,
             open_gen: 0,
             active_open_gen: None,
@@ -1226,6 +1277,9 @@ impl CloudUi {
     /// Opens still waiting on their worker are ignored when they answer.
     pub fn cancel_open(&mut self) {
         self.active_open_gen = None;
+        if self.tc_fallback.as_ref().is_some_and(|fb| fb.is_downloading_local_copy()) {
+            self.tc_fallback = None;
+        }
     }
 
     /// Records a pending Project Recovery session that will automatically open
@@ -1297,6 +1351,11 @@ impl CloudUi {
                 rec.preserve_next_doc_reset = false;
             } else {
                 self.recovery = None;
+            }
+        }
+        if let Some(fb) = self.tc_fallback.as_mut() {
+            if !fb.on_document_reset() {
+                self.tc_fallback = None;
             }
         }
         self.recovery_banner_dismissed_doc = None;
@@ -1419,6 +1478,7 @@ impl CloudUi {
         as_copy: bool,
     ) {
         self.open_error = None;
+        self.network_quality.force_probe_now();
         self.opening += 1;
         self.open_gen = self.open_gen.wrapping_add(1).max(1);
         let gen = self.open_gen;
@@ -1637,17 +1697,32 @@ impl CloudUi {
         self.conflict = None;
         self.save_pending = true;
         let avatar_type = doc_avatar_type(doc);
+        let doc_dir = doc.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let (mut dom, roots) = doc.save_snapshot();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
-                // Upload any local imported `rbxtemp://rustudio/import/...` meshes,
+                // Upload any local imported `rbxtemp://rustudio/...` or local-file meshes,
                 // textures, and audio to Roblox before serializing so published
-                // MeshParts never render invisible in live Roblox games.
-                let uploaded_count = materialize_local_assets_for_publish(&api, None, &mut dom);
+                // Decals, ImageLabels, MeshParts, and SurfaceAppearances render visibly.
+                let group_id = job
+                    .origin
+                    .as_ref()
+                    .filter(|o| o.creator_type == rustudio_account::CreatorKind::Group && o.creator_id > 0)
+                    .map(|o| o.creator_id);
+                let (uploaded_count, warnings) = materialize_local_assets_for_publish_with_dir(
+                    &api,
+                    group_id,
+                    &mut dom,
+                    doc_dir.as_deref(),
+                );
+                for warn in warnings {
+                    let _ = tx.send(Msg::Log(Level::Warn, warn));
+                }
                 if uploaded_count > 0 {
+                    rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
                     let _ = tx.send(Msg::Log(
                         Level::Info,
                         format!("Uploaded {uploaded_count} local imported asset(s) to Roblox before publishing"),
@@ -1978,6 +2053,9 @@ impl Editor {
                     self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
                     self.cloud.cancel_pending_recovery();
+                    if self.cloud.tc_fallback.as_ref().is_some_and(|fb| fb.is_downloading_local_copy()) {
+                        self.cloud.tc_fallback = None;
+                    }
                     if let Some(j) = self.cloud.join.as_mut() {
                         j.fail(e.clone());
                     }
@@ -2392,6 +2470,53 @@ impl Editor {
                     }
                     ctx.request_repaint();
                 }
+                Msg::TeamCreateFallbackEnableResult { universe_id, place_id, attempt, result } => {
+                    let active_for_place = self.cloud.tc_fallback.as_ref().is_some_and(|fb| {
+                        fb.place_id == place_id
+                            && matches!(
+                                fb.stage,
+                                crate::live_sync::TeamCreateFallbackStage::EnablingTeamCreate {
+                                    attempt: cur
+                                } if cur == attempt
+                            )
+                    });
+                    if active_for_place {
+                        let name = self
+                            .cloud
+                            .tc_fallback
+                            .as_ref()
+                            .map(|fb| fb.display_name())
+                            .unwrap_or_else(|| format!("Place {place_id}"));
+                        match result {
+                            Ok(()) => {
+                                self.info(format!(
+                                    "Turning Team Create on for {name} (reconnecting in the background)…"
+                                ));
+                                self.open_team_create_inner(universe_id, place_id, true);
+                            }
+                            Err(e) => {
+                                self.handle_team_create_join_failure(universe_id, place_id, name, e);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::NetworkProbeResult(outcome) => {
+                    let transitioned = self
+                        .cloud
+                        .network_quality
+                        .record(outcome, std::time::Instant::now());
+                    if transitioned {
+                        if let Some(badge) = self.cloud.network_quality.quality.badge_text() {
+                            self.warn(format!("Network quality: {badge}"));
+                        } else if let crate::live_sync::NetworkQuality::Playable { rtt_ms } =
+                            self.cloud.network_quality.quality
+                        {
+                            self.info(format!("Network connection recovered ({rtt_ms} ms)"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 Msg::Done => self.cloud.jobs = self.cloud.jobs.saturating_sub(1),
             }
         }
@@ -2409,6 +2534,8 @@ impl Editor {
         self.game.extra_highlights.clear();
         self.cloud.collaborator_labels.clear();
         self.poll_live_team_create(ctx);
+        self.poll_tc_fallback(ctx);
+        self.poll_network_quality();
         self.collect_debug_collaborators();
         if self.cloud.jobs == 0 {
             self.cloud.opening = 0;
@@ -2457,6 +2584,25 @@ impl Editor {
                 d.cloud = Some(origin.clone());
                 let n = d.dom.descendants().count();
                 self.set_document(d);
+                let fallback_opened_name = self.cloud.tc_fallback.as_mut().and_then(|fb| {
+                    if fb.place_id == origin.place_id
+                        && fb.on_local_copy_opened(
+                            self.game.doc.id,
+                            origin.universe_id,
+                            &origin.name,
+                            std::time::Instant::now(),
+                        )
+                    {
+                        Some(fb.display_name())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(name) = fallback_opened_name {
+                    self.info(format!(
+                        "Opened {name} without Team Create — turning Team Create on in the background…"
+                    ));
+                }
                 if let Some(entry) = self.open_places.iter_mut().find(|p| p.place_id == origin.place_id) {
                     if !origin.name.is_empty() {
                         entry.title = origin.name.clone();
@@ -2533,6 +2679,10 @@ impl Editor {
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
+        self.open_team_create_inner(universe, place, false);
+    }
+
+    fn open_team_create_inner(&mut self, universe: u64, place: u64, background: bool) {
         let existing_origin = self
             .cloud
             .live
@@ -2552,10 +2702,20 @@ impl Editor {
                         o
                     })
             });
+        let fallback_name = self
+            .cloud
+            .live_origin
+            .as_ref()
+            .map(|o| o.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| existing_origin.as_ref().map(|o| o.name.clone()).filter(|n| !n.is_empty()))
+            .or_else(|| self.cloud.join.as_ref().map(|j| j.name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_default();
         self.cloud.drop_live();
         self.cloud.live_collaborators_open = false;
+        self.cloud.network_quality.force_probe_now();
         rustudio_account::session::set_place_context(place);
-        if self.cloud.join.is_none() {
+        if !background && self.cloud.join.is_none() {
             let mut j = crate::join_ui::JoinProgress::new(place);
             j.found(universe, "", "");
             self.cloud.join = Some(j);
@@ -2567,7 +2727,7 @@ impl Editor {
             .map(|j| j.diag_log().clone())
             .unwrap_or_default();
         diag.log_line(format!(
-            "Launching Team Create session (place_id={place}, universe_id={universe})"
+            "Launching Team Create session (place_id={place}, universe_id={universe}, background={background})"
         ));
         match rustudio_net::live::LiveSession::connect_with_log(universe, place, diag) {
             Ok(session) => {
@@ -2578,13 +2738,195 @@ impl Editor {
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
-                self.info(format!("Joining live Team Create place {place}…"));
+                self.info(if background {
+                    format!("Reconnecting Team Create for place {place} in the background…")
+                } else {
+                    format!("Joining live Team Create place {place}…")
+                });
             }
             Err(e) => {
                 self.cloud.live_origin = None;
-                if let Some(j) = self.cloud.join.as_mut() { j.fail(e.to_string()); }
-                self.error(e.to_string()); self.cloud.open_error = Some(e.to_string());
+                self.handle_team_create_join_failure(universe, place, fallback_name, e.to_string());
             }
+        }
+    }
+
+    /// Handles a Team Create join failure before the live DataModel loads:
+    /// - If already retrying in the background from a fallback standalone copy,
+    ///   advances the fallback state machine without re-downloading or showing
+    ///   a blocking error modal.
+    /// - Otherwise automatically opens the place as a standalone non-Team-Create
+    ///   local cloud copy and schedules turning Team Create on in the background.
+    fn handle_team_create_join_failure(
+        &mut self,
+        universe: u64,
+        place: u64,
+        place_name: String,
+        error: String,
+    ) {
+        let now = std::time::Instant::now();
+        let reconnect_outcome = self.cloud.tc_fallback.as_mut().and_then(|fb| {
+            if fb.place_id == place && fb.is_enabling() {
+                fb.on_reconnect_failed(error.clone(), now);
+                let name = fb.display_name();
+                let next_attempt = match fb.stage {
+                    crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable { attempt, .. } => {
+                        Some(attempt)
+                    }
+                    _ => None,
+                };
+                Some((name, next_attempt))
+            } else {
+                None
+            }
+        });
+        if let Some((name, next_attempt)) = reconnect_outcome {
+            if let Some(attempt) = next_attempt {
+                self.warn(format!(
+                    "Team Create reconnect for {name} failed ({error}); retrying automatically (attempt {attempt})…"
+                ));
+            } else {
+                self.warn(format!(
+                    "Could not turn Team Create back on for {name} ({error}). Continuing without Team Create — tap Retry Team Create when ready."
+                ));
+            }
+            return;
+        }
+
+        let display_name = if !place_name.trim().is_empty() {
+            place_name.clone()
+        } else {
+            format!("Place {place}")
+        };
+        let already_open_local_copy = self
+            .game
+            .doc
+            .cloud
+            .as_ref()
+            .is_some_and(|o| o.place_id == place && o.local_copy);
+        if already_open_local_copy {
+            self.cloud.join = None;
+            self.cloud.open_error = None;
+            self.cloud.tc_fallback = Some(crate::live_sync::TeamCreateFallback::begin_for_open_doc(
+                universe,
+                place,
+                place_name,
+                self.game.doc.id,
+                error.clone(),
+                now,
+            ));
+            self.warn(format!(
+                "Team Create failed for {display_name} ({error}); keeping local copy open and turning Team Create on in the background…"
+            ));
+            return;
+        }
+
+        self.cloud.open_error = None;
+        self.cloud.tc_fallback = Some(crate::live_sync::TeamCreateFallback::begin(
+            universe,
+            place,
+            place_name,
+            error.clone(),
+        ));
+        self.warn(format!(
+            "Team Create failed for {display_name} ({error}); opening without Team Create first and turning Team Create on automatically…"
+        ));
+        let client = self.game.account.shared_client();
+        self.cloud.start_open(client, place, None, true);
+    }
+
+    fn start_tc_fallback_enable(&mut self, universe_id: u64, place_id: u64, attempt: u32) {
+        let client = self.game.account.shared_client();
+        let factory = self.cloud.factory(client);
+        self.cloud.spawn(factory, move |api, tx| {
+            let result = match api {
+                None => Err(CloudUi::signed_out()),
+                Some(mut a) => {
+                    a.session = a.session.with_timeout(std::time::Duration::from_secs(20));
+                    if universe_id == 0 {
+                        Ok(())
+                    } else {
+                        let st = a.team_create(universe_id);
+                        if st.enabled == Some(true) {
+                            Ok(())
+                        } else {
+                            a.set_team_create(universe_id, true)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(Msg::TeamCreateFallbackEnableResult {
+                universe_id,
+                place_id,
+                attempt,
+                result,
+            });
+        });
+    }
+
+    fn poll_tc_fallback(&mut self, ctx: &egui::Context) {
+        let Some(fb) = self.cloud.tc_fallback.as_mut() else {
+            return;
+        };
+        if let Some(doc_id) = fb.document_id {
+            let matches_active = doc_id == self.game.doc.id
+                || self.game.play_saved_doc().is_some_and(|d| d.id == doc_id);
+            if !matches_active {
+                self.cloud.tc_fallback = None;
+                return;
+            }
+        }
+        let now = std::time::Instant::now();
+        if let Some(attempt) = fb.due_auto_attempt(now) {
+            if self.cloud.network_quality.quality.is_offline() {
+                let name = fb.display_name();
+                fb.on_offline_defer(attempt);
+                self.warn(format!(
+                    "Network is offline; keeping {name} open without Team Create until you tap Retry Team Create."
+                ));
+            } else {
+                let universe_id = fb.universe_id;
+                let place_id = fb.place_id;
+                fb.mark_enabling(attempt);
+                self.start_tc_fallback_enable(universe_id, place_id, attempt);
+            }
+        }
+        if self.cloud.tc_fallback.as_ref().is_some_and(|fb| {
+            matches!(
+                fb.stage,
+                crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable { .. }
+                    | crate::live_sync::TeamCreateFallbackStage::EnablingTeamCreate { .. }
+            )
+        }) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    fn poll_network_quality(&mut self) {
+        let active_cloud = self.cloud.live.is_some()
+            || self.cloud.opening > 0
+            || self.cloud.tc_fallback.is_some()
+            || self.game.doc.cloud.is_some();
+        let now = std::time::Instant::now();
+        if !self.cloud.network_quality.should_probe(active_cloud, now) {
+            return;
+        }
+        self.cloud.network_quality.probe_inflight = true;
+        let host_port = crate::live_sync::probe_host_port_from_endpoint(&self.cloud.endpoints.apis);
+        let tx = self.cloud.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("net-quality-probe".into())
+            .spawn(move || {
+                let outcome = crate::live_sync::probe_tcp_endpoint(
+                    &host_port,
+                    crate::live_sync::NETWORK_PROBE_TIMEOUT,
+                );
+                let _ = tx.send(Msg::NetworkProbeResult(outcome));
+            });
+        if spawned.is_err() {
+            self.cloud.network_quality.probe_inflight = false;
         }
     }
 
@@ -2998,11 +3340,24 @@ impl Editor {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if live.document_id.is_none() {
-                        if let Some(j) = self.cloud.join.as_mut() {
-                            j.fail("Team Create connection ended unexpectedly before finishing the download; click Retry or Open Local Copy".into());
-                        }
+                        let place_name = live
+                            .origin
+                            .as_ref()
+                            .map(|o| o.name.clone())
+                            .unwrap_or_default();
+                        self.handle_team_create_join_failure(
+                            live.universe,
+                            live.place,
+                            place_name,
+                            "Team Create connection ended unexpectedly before finishing the download".into(),
+                        );
+                    } else {
+                        self.warn("Team Create connection ended");
+                        self.note_live_ended(&live, "the connection ended");
+                        self.report_live_loss(&live);
                     }
-                    self.warn("Team Create connection ended"); self.note_live_ended(&live, "the connection ended"); self.report_live_loss(&live); keep = false; break;
+                    keep = false;
+                    break;
                 }
             };
             match event {
@@ -3243,6 +3598,16 @@ impl Editor {
                 }
                 LiveEvent::Ready => {
                     self.cloud.join = None;
+                    if self
+                        .cloud
+                        .tc_fallback
+                        .as_ref()
+                        .is_some_and(|fb| fb.place_id == live.place)
+                    {
+                        if let Some(fb) = self.cloud.tc_fallback.take() {
+                            self.info(format!("Team Create is now on for {}!", fb.display_name()));
+                        }
+                    }
                     if live.document_id.is_none() {
                         let dom = std::mem::replace(live.model.dom_mut(), rbx_dom_weak::WeakDom::new(
                             rbx_dom_weak::InstanceBuilder::new("DataModel")));
@@ -3401,15 +3766,38 @@ impl Editor {
                 }
                 LiveEvent::Notice(message) => self.warn(format!("Team Create: {message}")),
                 LiveEvent::Error(e) => {
-                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
-                    self.error(format!("Team Create: {e}")); self.note_live_ended(&live, &e); self.cloud.open_error = Some(e); self.report_live_loss(&live); keep = false; break;
+                    if live.document_id.is_none() {
+                        let place_name = live
+                            .origin
+                            .as_ref()
+                            .map(|o| o.name.clone())
+                            .unwrap_or_default();
+                        self.handle_team_create_join_failure(live.universe, live.place, place_name, e);
+                    } else {
+                        self.error(format!("Team Create: {e}"));
+                        self.note_live_ended(&live, &e);
+                        self.cloud.open_error = Some(e);
+                        self.report_live_loss(&live);
+                    }
+                    keep = false;
+                    break;
                 }
                 LiveEvent::Disconnected(e) => {
-                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
                     let reason = disconnect_reason(&e);
-                    self.warn(format!("Team Create disconnected: {reason}"));
-                    self.note_live_ended(&live, &reason);
-                    self.report_live_loss(&live); keep = false; break;
+                    if live.document_id.is_none() {
+                        let place_name = live
+                            .origin
+                            .as_ref()
+                            .map(|o| o.name.clone())
+                            .unwrap_or_default();
+                        self.handle_team_create_join_failure(live.universe, live.place, place_name, reason);
+                    } else {
+                        self.warn(format!("Team Create disconnected: {reason}"));
+                        self.note_live_ended(&live, &reason);
+                        self.report_live_loss(&live);
+                    }
+                    keep = false;
+                    break;
                 }
             }
         }
@@ -3969,7 +4357,9 @@ impl Editor {
         self.sync_warning_modal(ctx);
         self.join_modal(ctx);
         self.project_recovery_modal(ctx);
+        self.tc_fallback_banner(ctx);
         self.local_copy_recovery_banner(ctx);
+        self.network_quality_banner(ctx);
     }
 
     fn live_collaborators_window(&mut self, ctx: &egui::Context) {
@@ -5267,6 +5657,208 @@ impl Editor {
         }
     }
 
+
+    /// Non-blocking banner shown when Team Create join failed, opened the place
+    /// as a standalone copy without Team Create, and is turning Team Create on
+    /// (or offering a 1-tap "Retry Team Create" button if automatic retry failed).
+    fn tc_fallback_banner(&mut self, ctx: &egui::Context) {
+        if self.start.visible || self.game.play.is_some() || self.cloud.has_modal_open() {
+            return;
+        }
+        let doc_id = self.game.doc.id;
+        let Some(fb) = self.cloud.tc_fallback.as_ref() else {
+            return;
+        };
+        if fb.dismissed || fb.document_id != Some(doc_id) {
+            return;
+        }
+        let place_label = fb.display_name();
+        let stage = fb.stage.clone();
+        let pal = theme::current();
+        let max_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 560.0);
+        let mut trigger_retry = false;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::new("tc_fallback_banner"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.warning))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            match &stage {
+                                crate::live_sync::TeamCreateFallbackStage::ScheduledAutoEnable {
+                                    retry_at,
+                                    ..
+                                } => {
+                                    let secs = retry_at
+                                        .saturating_duration_since(std::time::Instant::now())
+                                        .as_secs();
+                                    let status = if secs > 0 {
+                                        format!(
+                                            "Opened {place_label} without Team Create — turning Team Create on in {secs}s…"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Opened {place_label} without Team Create — turning Team Create on…"
+                                        )
+                                    };
+                                    ui.label(RichText::new(status).size(12.0).color(pal.text));
+                                    let btn = egui::Button::new(
+                                        RichText::new("Retry Now")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.text_on_accent),
+                                    )
+                                    .fill(pal.accent)
+                                    .corner_radius(4.0);
+                                    if ui.add(btn).clicked() {
+                                        trigger_retry = true;
+                                    }
+                                }
+                                crate::live_sync::TeamCreateFallbackStage::EnablingTeamCreate { .. } => {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Opened {place_label} without Team Create — turning Team Create on…"
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text),
+                                    );
+                                }
+                                crate::live_sync::TeamCreateFallbackStage::RetryAvailable {
+                                    last_error,
+                                    ..
+                                } => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Opened {place_label} without Team Create"
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text),
+                                    )
+                                    .on_hover_text(format!("Last Team Create error: {last_error}"));
+                                    let btn = egui::Button::new(
+                                        RichText::new("Retry Team Create")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.text_on_accent),
+                                    )
+                                    .fill(pal.accent)
+                                    .corner_radius(4.0);
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!("Turn Team Create on and reconnect ({last_error})"))
+                                        .clicked()
+                                    {
+                                        trigger_retry = true;
+                                    }
+                                }
+                                crate::live_sync::TeamCreateFallbackStage::DownloadingLocalCopy => {}
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(12.0).color(pal.text_muted))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Dismiss banner")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        if trigger_retry {
+            if let Some(fb) = self.cloud.tc_fallback.as_mut() {
+                let universe_id = fb.universe_id;
+                let place_id = fb.place_id;
+                let attempt = fb.request_manual_retry();
+                self.start_tc_fallback_enable(universe_id, place_id, attempt);
+            }
+        } else if dismiss {
+            if let Some(fb) = self.cloud.tc_fallback.as_mut() {
+                fb.dismissed = true;
+            }
+        }
+    }
+
+    /// Compact warning badge shown ONLY when the background network probe
+    /// detects an Offline or Unplayable (>= 2000ms RTT or 3+ consecutive
+    /// timeouts) connection. Never nags on normal mobile 4G/5G/Wi-Fi.
+    fn network_quality_banner(&mut self, ctx: &egui::Context) {
+        if self.game.play.is_some() || !self.cloud.network_quality.should_show_banner() {
+            return;
+        }
+        let Some(badge_text) = self.cloud.network_quality.quality.badge_text() else {
+            return;
+        };
+        let tooltip = self.cloud.network_quality.quality.tooltip().unwrap_or_default();
+        let is_offline = self.cloud.network_quality.quality.is_offline();
+        let pal = theme::current();
+        let border = if is_offline { pal.danger } else { pal.warning };
+        let mut recheck = false;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::new("network_quality_warning_banner"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 42.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                            ui.label(
+                                RichText::new(format!("⚠ {badge_text}"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(border),
+                            )
+                            .on_hover_text(&tooltip);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Check").size(11.0).color(pal.text),
+                                    )
+                                    .corner_radius(4.0),
+                                )
+                                .on_hover_text("Re-check network connection now")
+                                .clicked()
+                            {
+                                recheck = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(12.0).color(pal.text_muted))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Dismiss network warning")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        if recheck {
+            self.cloud.network_quality.force_probe_now();
+        } else if dismiss {
+            self.cloud.network_quality.dismiss_warning();
+        }
+    }
+
     /// Subtle persistent banner shown while editing a local copy of a Team Create
     /// place so Project Recovery stays one tap away.
     fn local_copy_recovery_banner(&mut self, ctx: &egui::Context) {
@@ -5275,6 +5867,14 @@ impl Editor {
         }
         let doc_id = self.game.doc.id;
         if self.cloud.recovery_banner_dismissed_doc == Some(doc_id) {
+            return;
+        }
+        if self
+            .cloud
+            .tc_fallback
+            .as_ref()
+            .is_some_and(|fb| fb.document_id == Some(doc_id) && !fb.dismissed)
+        {
             return;
         }
         let Some(origin) = self.game.doc.cloud.as_ref().filter(|o| o.local_copy) else {
@@ -5787,6 +6387,7 @@ impl Editor {
                 self.cloud.exp_settings.allow_third_party_sales = false;
                 self.cloud.exp_settings.allow_third_party_teleports = false;
                 self.cloud.exp_settings.cloud_avatar_type = None;
+                self.cloud.exp_settings.local_place_dirty = false;
                 self.fetch_universe_config(u, &fallback_name);
             }
         }
@@ -5892,6 +6493,7 @@ impl Editor {
         let mut save_permissions = false;
         let mut save_security_api = false;
         let mut save_monetization = false;
+        let mut publish_place_settings = false;
         let mut set_http_enabled: Option<bool> = None;
         let mut set_local_bool: Option<(&'static str, &'static str, &'static str, bool)> = None;
         let mut set_avatar: Option<u32> = None;
@@ -6311,7 +6913,11 @@ impl Editor {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new(if http_enabled {
-                                                    "HttpService.HttpEnabled is ON (saved with place, active in Play/Run)."
+                                                    if origin.is_some() || self.live_team_create_ids().is_some() {
+                                                        "HttpService.HttpEnabled is ON (click Save to publish to Roblox; active in Play/Run)."
+                                                    } else {
+                                                        "HttpService.HttpEnabled is ON (saved with place, active in Play/Run)."
+                                                    }
                                                 } else {
                                                     "HttpService.HttpEnabled is OFF (toggle above to allow HttpService:GetAsync / RequestAsync)."
                                                 })
@@ -6821,23 +7427,46 @@ impl Editor {
                                 SettingsTab::Permissions => save_permissions = true,
                                 SettingsTab::Monetization => save_monetization = true,
                                 SettingsTab::Security => {
-                                    if effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok {
+                                    let has_cloud_cfg = effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok;
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
+                                    if has_cloud_cfg {
                                         save_security_api = true;
-                                    } else {
+                                    }
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
+                                    } else if !has_cloud_cfg {
                                         close_requested = true;
                                     }
                                 }
                                 SettingsTab::Avatar => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
                                     if origin.is_some() {
                                         set_avatar = Some(cur_avatar);
+                                    }
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
+                                    } else if origin.is_none() {
+                                        close_requested = true;
+                                    }
+                                }
+                                SettingsTab::World | SettingsTab::Localization => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
                                     } else {
                                         close_requested = true;
                                     }
                                 }
-                                SettingsTab::World | SettingsTab::Places | SettingsTab::Localization => close_requested = true,
+                                SettingsTab::Places => close_requested = true,
                                 SettingsTab::Events => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
                                     if !self.cloud.exp_settings.new_event_title.trim().is_empty() {
                                         save_event_clicked = true;
+                                        if has_cloud_place {
+                                            publish_place_settings = true;
+                                        }
+                                    } else if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
                                     } else {
                                         close_requested = true;
                                     }
@@ -7025,9 +7654,16 @@ impl Editor {
                 )],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.error = None;
             self.cloud.exp_settings.status_msg = Some(if enabled {
-                "Allow HTTP Requests enabled (HttpService.HttpEnabled = true)".into()
+                if origin.is_some() || self.live_team_create_ids().is_some() {
+                    "Allow HTTP Requests enabled locally — click Save to publish to Roblox.".into()
+                } else {
+                    "Allow HTTP Requests enabled (HttpService.HttpEnabled = true)".into()
+                }
+            } else if origin.is_some() || self.live_team_create_ids().is_some() {
+                "Allow HTTP Requests disabled locally — click Save to publish to Roblox.".into()
             } else {
                 "Allow HTTP Requests disabled (HttpService.HttpEnabled = false)".into()
             });
@@ -7053,6 +7689,7 @@ impl Editor {
                 )],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.error = None;
             self.cloud.exp_settings.status_msg = Some(format!("Updated {label} = {val}"));
         }
@@ -7090,11 +7727,13 @@ impl Editor {
                 self.cloud.exp_settings.new_event_title.clear();
                 self.cloud.exp_settings.new_event_subtitle.clear();
                 self.cloud.exp_settings.new_event_desc.clear();
+                self.cloud.exp_settings.local_place_dirty = true;
                 self.cloud.exp_settings.status_msg = Some(format!("Added event \"{title}\""));
             }
         }
         if let Some(eref) = delete_event_ref {
             self.game.doc.remove(&[eref]);
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.status_msg = Some("Deleted experience event".into());
         }
         if let Some((eref, pub_flag)) = toggle_event_pub {
@@ -7108,6 +7747,7 @@ impl Editor {
                 vec![(eref, rbx_dom_weak::ustr("Attributes"), rbx_dom_weak::types::Variant::Attributes(attrs))],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.status_msg = Some(if pub_flag { "Event published".into() } else { "Event set to Draft".into() });
         }
         if let Some(v) = set_avatar {
@@ -7145,6 +7785,20 @@ impl Editor {
                 )],
                 Some(format!("exp_settings_{prop_name}")),
             );
+            self.cloud.exp_settings.local_place_dirty = true;
+        }
+        if publish_place_settings {
+            match self.save_linked_cloud(VersionType::Published, false, false) {
+                Ok(()) => {
+                    self.cloud.exp_settings.local_place_dirty = false;
+                    self.cloud.exp_settings.error = None;
+                    self.cloud.exp_settings.status_msg =
+                        Some("Publishing place settings to Roblox…".into());
+                }
+                Err(err) => {
+                    self.cloud.exp_settings.error = Some(err);
+                }
+            }
         }
         if open_recovery_from_settings {
             self.cloud.settings_open = false;
@@ -7163,6 +7817,7 @@ impl Editor {
         if !open || close_requested {
             self.cloud.settings_open = false;
             self.cloud.exp_settings.loaded_universe = None;
+            self.cloud.exp_settings.local_place_dirty = false;
         }
     }
 
@@ -8293,25 +8948,109 @@ mod saved_terrain_tests {
     }
 }
 
-/// Uploads any local `rbxtemp://rustudio/import/...` meshes, textures, and audio
-/// referenced in `dom` to Roblox and rewrites their `Content`/`ContentId` properties
-/// to real `rbxassetid://<id>` URIs so imported MeshParts render visibly in live games.
+/// Returns whether `uri` points to a local Rustudio generated asset
+/// (`rbxtemp://rustudio/...`) or local filesystem path (`file://...` or raw path)
+/// that must be uploaded to Roblox before publishing a place.
+fn is_local_uploadable_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    !trimmed.is_empty()
+        && (trimmed.starts_with("rbxtemp://rustudio/") || rustudio_core::assets::is_local_path(trimmed))
+}
+
+/// Reads local asset bytes for a `rbxtemp://rustudio/...` generated asset or a
+/// local filesystem path (optionally relative to `doc_dir`).
+fn read_local_asset_bytes(uri: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u8>> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("rbxtemp://") {
+        return rustudio_core::assets::generated(trimmed).map(|b| (*b).clone());
+    }
+    if rustudio_core::assets::is_local_path(trimmed) {
+        let resolved = rustudio_core::assets::resolve(trimmed, doc_dir)?;
+        return std::fs::read(resolved).ok();
+    }
+    None
+}
+
+/// Normalizes image bytes for Roblox upload: preserves valid PNG and JPEG
+/// payloads and converts WebP/BMP/TGA/other formats to PNG so Roblox accepts
+/// every imported texture reliably.
+fn prepare_image_upload_bytes(bytes: Vec<u8>) -> (&'static str, &'static str, Vec<u8>) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ("texture.png", "image/png", bytes);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return ("texture.jpg", "image/jpeg", bytes);
+    }
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let mut png = Vec::new();
+        if img
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_ok()
+            && !png.is_empty()
+        {
+            return ("texture.png", "image/png", png);
+        }
+    }
+    ("texture.png", "image/png", bytes)
+}
+
+fn publish_content_twin(prop: &str) -> Option<&'static str> {
+    rustudio_core::doc::content_twin(prop).or(match prop {
+        "EmissiveMask" => Some("EmissiveMaskContent"),
+        "BaseTextureId" => Some("BaseTextureContent"),
+        "OverlayTextureId" => Some("OverlayTextureContent"),
+        "FallbackImage" => Some("FallbackImageContent"),
+        _ => None,
+    })
+}
+
+fn publish_legacy_names(prop: &str) -> Vec<&'static str> {
+    let mut out = rustudio_core::doc::content_legacy_names(prop);
+    if out.is_empty() {
+        match prop {
+            "EmissiveMaskContent" => out.push("EmissiveMask"),
+            "BaseTextureContent" => out.push("BaseTextureId"),
+            "OverlayTextureContent" => out.push("OverlayTextureId"),
+            "FallbackImageContent" => out.push("FallbackImage"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Uploads any local `rbxtemp://rustudio/...` or local-file meshes, textures,
+/// and audio referenced in `dom` to Roblox and rewrites BOTH their legacy
+/// `ContentId` and modern `*Content` (`Variant::Content`) properties to real
+/// `rbxassetid://<id>` URIs so imported assets render visibly in Roblox Studio
+/// and live Roblox games.
+#[allow(dead_code)]
 pub(crate) fn materialize_local_assets_for_publish(
     api: &rustudio_account::cloud::CloudApi,
     group_id: Option<u64>,
     dom: &mut rbx_dom_weak::WeakDom,
 ) -> usize {
+    materialize_local_assets_for_publish_with_dir(api, group_id, dom, None).0
+}
+
+pub(crate) fn materialize_local_assets_for_publish_with_dir(
+    api: &rustudio_account::cloud::CloudApi,
+    group_id: Option<u64>,
+    dom: &mut rbx_dom_weak::WeakDom,
+    doc_dir: Option<&std::path::Path>,
+) -> (usize, Vec<String>) {
     use rbx_dom_weak::types::{Content, ContentId, Variant};
     use std::collections::HashMap;
 
-    const LOCAL_PREFIX: &str = "rbxtemp://rustudio/import/";
     const PROP_KINDS: &[(&str, &str)] = &[
+        // Meshes
         ("MeshId", "Mesh"),
         ("MeshContent", "Mesh"),
+        // Decals, Textures, MeshParts, SpecialMesh, FileMesh, ParticleEmitter, Beam, Trail, Tool
         ("TextureID", "Image"),
         ("TextureId", "Image"),
         ("TextureContent", "Image"),
         ("Texture", "Image"),
+        // SurfaceAppearance / MaterialVariant / Decal PBR
         ("ColorMap", "Image"),
         ("ColorMapContent", "Image"),
         ("NormalMap", "Image"),
@@ -8320,11 +9059,60 @@ pub(crate) fn materialize_local_assets_for_publish(
         ("RoughnessMapContent", "Image"),
         ("MetalnessMap", "Image"),
         ("MetalnessMapContent", "Image"),
+        ("EmissiveMask", "Image"),
         ("EmissiveMaskContent", "Image"),
+        // GUI images (ImageLabel, ImageButton, ScrollingFrame, ImageHandleAdornment, AdGui)
         ("Image", "Image"),
         ("ImageContent", "Image"),
+        ("HoverImage", "Image"),
+        ("HoverImageContent", "Image"),
+        ("PressedImage", "Image"),
+        ("PressedImageContent", "Image"),
+        ("TopImage", "Image"),
+        ("TopImageContent", "Image"),
+        ("MidImage", "Image"),
+        ("MidImageContent", "Image"),
+        ("BottomImage", "Image"),
+        ("BottomImageContent", "Image"),
+        ("FallbackImage", "Image"),
+        ("FallbackImageContent", "Image"),
+        // Sky
+        ("SkyboxBk", "Image"),
+        ("SkyboxBackContent", "Image"),
+        ("SkyboxDn", "Image"),
+        ("SkyboxDownContent", "Image"),
+        ("SkyboxFt", "Image"),
+        ("SkyboxFrontContent", "Image"),
+        ("SkyboxLf", "Image"),
+        ("SkyboxLeftContent", "Image"),
+        ("SkyboxRt", "Image"),
+        ("SkyboxRightContent", "Image"),
+        ("SkyboxUp", "Image"),
+        ("SkyboxUpContent", "Image"),
+        ("SunTextureId", "Image"),
+        ("SunTextureContent", "Image"),
+        ("MoonTextureId", "Image"),
+        ("MoonTextureContent", "Image"),
+        // Clothing & CharacterMesh
+        ("ShirtTemplate", "Image"),
+        ("ShirtTemplateContent", "Image"),
+        ("PantsTemplate", "Image"),
+        ("PantsTemplateContent", "Image"),
+        ("Graphic", "Image"),
+        ("GraphicContent", "Image"),
+        ("BaseTextureId", "Image"),
+        ("BaseTextureContent", "Image"),
+        ("OverlayTextureId", "Image"),
+        ("OverlayTextureContent", "Image"),
+        // Cursors
+        ("CursorIcon", "Image"),
+        ("CursorIconContent", "Image"),
+        ("ActivatedCursorIcon", "Image"),
+        ("ActivatedCursorIconContent", "Image"),
+        // Audio
         ("SoundId", "Audio"),
         ("AudioContent", "Audio"),
+        ("Asset", "Audio"),
     ];
 
     let mut targets: Vec<(rbx_dom_weak::types::Ref, &'static str, &'static str, String)> = Vec::new();
@@ -8340,68 +9128,80 @@ pub(crate) fn materialize_local_assets_for_publish(
                 _ => None,
             };
             if let Some(uri) = uri_opt {
-                if uri.starts_with(LOCAL_PREFIX) {
-                    targets.push((r, prop, kind, uri.to_string()));
+                if is_local_uploadable_uri(uri) {
+                    targets.push((r, prop, kind, uri.trim().to_string()));
                 }
             }
         }
         stack.extend_from_slice(inst.children());
     }
     if targets.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     let mut uploaded: HashMap<String, String> = HashMap::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut count = 0usize;
     for (_, _, kind, uri) in &targets {
-        if uploaded.contains_key(uri) {
+        if uploaded.contains_key(uri) || failed.contains(uri) {
             continue;
         }
-        let Some(bytes) = rustudio_core::assets::generated(uri) else {
+        let Some(bytes) = read_local_asset_bytes(uri, doc_dir) else {
+            let msg = format!("Pre-publish upload skipped for {kind} {uri}: local asset bytes not found");
+            log::warn!("{msg}");
+            warnings.push(msg);
+            failed.insert(uri.clone());
             continue;
         };
-        let (filename, mime) = match *kind {
-            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data"),
-            "Image" => {
-                if bytes.starts_with(b"\xFF\xD8") {
-                    ("texture.jpg", "image/jpeg")
-                } else {
-                    ("texture.png", "image/png")
-                }
-            }
+        let (filename, mime, payload) = match *kind {
+            "Mesh" => ("mesh.mesh", "application/octet-stream", bytes),
+            "Image" => prepare_image_upload_bytes(bytes),
             "Audio" => {
-                if bytes.starts_with(b"OggS") {
+                let (f, m) = if bytes.starts_with(b"OggS") {
                     ("audio.ogg", "audio/ogg")
                 } else if bytes.starts_with(b"RIFF") {
                     ("audio.wav", "audio/wav")
                 } else {
                     ("audio.mp3", "audio/mpeg")
-                }
+                };
+                (f, m, bytes)
             }
             _ => continue,
         };
         let display_name = uri
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or("ImportedAsset");
-        match api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &bytes) {
+        let upload_res = if *kind == "Image" {
+            api.upload_image(display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+        } else if *kind == "Mesh" {
+            api.upload_mesh(display_name, "Uploaded from Rustudio", group_id, &payload)
+        } else {
+            api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+        };
+        match upload_res {
             Ok(asset_id) => {
                 uploaded.insert(uri.clone(), format!("rbxassetid://{asset_id}"));
                 count += 1;
             }
             Err(err) => {
-                log::warn!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+                let msg = format!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+                log::warn!("{msg}");
+                warnings.push(msg);
+                failed.insert(uri.clone());
             }
         }
     }
 
     if uploaded.is_empty() {
-        return 0;
+        return (0, warnings);
     }
     for (r, prop, _, uri) in targets {
         let Some(new_uri) = uploaded.get(&uri) else { continue };
         let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        let class_name = inst.class.as_str().to_string();
         let key = rbx_dom_weak::ustr(prop);
         let new_val = match inst.properties.get(&key) {
             Some(Variant::ContentId(_)) => Some(Variant::ContentId(ContentId::from(new_uri.clone()))),
@@ -8412,6 +9212,307 @@ pub(crate) fn materialize_local_assets_for_publish(
         if let Some(v) = new_val {
             inst.properties.insert(key, v);
         }
+        // Keep legacy ContentId and modern *Content twins strictly in sync so
+        // Roblox Studio and live Roblox clients never read a stale/empty twin.
+        if let Some(twin) = publish_content_twin(prop) {
+            let twin_key = rbx_dom_weak::ustr(twin);
+            let twin_val = match inst.properties.get(&twin_key) {
+                Some(Variant::ContentId(_)) => Variant::ContentId(ContentId::from(new_uri.clone())),
+                _ => Variant::Content(Content::from_uri(new_uri.clone())),
+            };
+            inst.properties.insert(twin_key, twin_val);
+        }
+        for legacy in publish_legacy_names(prop) {
+            let legacy_key = rbx_dom_weak::ustr(legacy);
+            if inst.properties.contains_key(&legacy_key)
+                || rustudio_core::doc::has_prop(&class_name, legacy)
+            {
+                inst.properties
+                    .insert(legacy_key, Variant::ContentId(ContentId::from(new_uri.clone())));
+            }
+        }
     }
-    count
+    (count, warnings)
+}
+
+#[cfg(test)]
+mod publish_asset_tests {
+    use super::*;
+    use rbx_dom_weak::types::{Content, ContentId, Variant};
+    use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
+    use rustudio_account::mock::{MockReply, MockRequest, MockServer};
+    use rustudio_account::session::{Cookie, Profile, Session};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn mock_cloud_api(server: &MockServer) -> CloudApi {
+        let session = Session::unchecked(
+            Cookie::new("mock-session-not-a-real-cookie").unwrap(),
+            Profile {
+                id: 1,
+                name: "tester".into(),
+                display_name: "Tester".into(),
+            },
+        );
+        CloudApi::new(session, Endpoints::mock(&server.base), None)
+    }
+
+    #[test]
+    fn materialize_discovers_all_texture_and_image_props_and_syncs_content_twins() {
+        let next_id = Arc::new(AtomicU64::new(5000));
+        let next_srv = next_id.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            let path = req.path.as_str();
+            if req.method == "POST" && path == "/apis/assets/user-auth/v1/assets" {
+                let body_str = String::from_utf8_lossy(&req.body);
+                let json_start = body_str
+                    .find("Content-Type: application/json\r\n\r\n")
+                    .expect("multipart request json")
+                    + "Content-Type: application/json\r\n\r\n".len();
+                let json_end = body_str[json_start..]
+                    .find("\r\n--")
+                    .map(|i| json_start + i)
+                    .expect("multipart boundary");
+                let payload: serde_json::Value =
+                    serde_json::from_str(&body_str[json_start..json_end]).expect("valid json");
+                // Must NEVER send invalid assetType "Image" — Roblox requires "Decal".
+                assert_eq!(payload["assetType"], "Decal");
+                let decal_id = next_srv.fetch_add(1, Ordering::SeqCst);
+                return MockReply::json(
+                    200,
+                    &format!(r#"{{"done":true,"response":{{"assetId":"{decal_id}"}}}}"#),
+                );
+            }
+            if let Some(id_str) = path.strip_prefix("/assetdelivery/v2/assetId/") {
+                let host = req.header("host").unwrap_or("");
+                return MockReply::json(
+                    200,
+                    &format!(
+                        r#"{{"locations":[{{"location":"http://{host}/cdn/decal-{id_str}"}}]}}"#
+                    ),
+                );
+            }
+            if let Some(id_str) = path.strip_prefix("/cdn/decal-") {
+                let decal_id: u64 = id_str.parse().unwrap();
+                let image_id = decal_id + 100_000;
+                let xml = format!(
+                    r#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id={image_id}</url></Content></Properties></Item></roblox>"#
+                );
+                return MockReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/xml".into())],
+                    body: xml.into_bytes(),
+                };
+            }
+            MockReply::json(404, "{}")
+        }))
+        .unwrap();
+
+        // Build a valid 1x1 PNG in memory and a 1x1 BMP on disk (to test file:// + PNG normalization)
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+
+        let uri_decal = "rbxtemp://rustudio/import/test_mat/decal_1";
+        let uri_tex = "rbxtemp://rustudio/import/test_mat/tex_2";
+        let uri_img = "rbxtemp://rustudio/import/test_mat/img_3";
+        let uri_mesh_tex = "rbxtemp://rustudio/fbx/test_mat/4.tex";
+        let uri_pbr_color = "rbxtemp://rustudio/import/test_mat/pbr_color";
+        let uri_pbr_normal = "rbxtemp://rustudio/import/test_mat/pbr_normal";
+        let uri_sky = "rbxtemp://rustudio/import/test_mat/sky_bk";
+        let uri_shirt = "rbxtemp://rustudio/import/test_mat/shirt";
+        for u in [
+            uri_decal,
+            uri_tex,
+            uri_img,
+            uri_mesh_tex,
+            uri_pbr_color,
+            uri_pbr_normal,
+            uri_sky,
+            uri_shirt,
+        ] {
+            rustudio_core::assets::register_generated(u, png_bytes.clone());
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_publish_tex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bmp_path = tmp_dir.join("local_button.bmp");
+        std::fs::write(&bmp_path, &bmp_bytes).unwrap();
+        let file_uri = format!("file://{}", bmp_path.display());
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+
+        // 1. Decal with ONLY legacy Texture set (no TextureContent yet)
+        let decal = dom.insert(
+            ws,
+            InstanceBuilder::new("Decal")
+                .with_property("Texture", Variant::ContentId(ContentId::from(uri_decal))),
+        );
+        // 2. Texture with ONLY modern TextureContent set (no legacy Texture yet)
+        let texture = dom.insert(
+            ws,
+            InstanceBuilder::new("Texture")
+                .with_property("TextureContent", Variant::Content(Content::from_uri(uri_tex))),
+        );
+        // 3. ImageLabel with both Image & ImageContent
+        let img_label = dom.insert(
+            ws,
+            InstanceBuilder::new("ImageLabel")
+                .with_property("Image", Variant::ContentId(ContentId::from(uri_img)))
+                .with_property("ImageContent", Variant::Content(Content::from_uri(uri_img))),
+        );
+        // 4. ImageButton with file:// BMP on HoverImage
+        let img_btn = dom.insert(
+            ws,
+            InstanceBuilder::new("ImageButton")
+                .with_property("HoverImage", Variant::ContentId(ContentId::from(file_uri.clone()))),
+        );
+        // 5. MeshPart with rbxtemp://rustudio/fbx/... TextureID
+        let mesh_part = dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("TextureID", Variant::ContentId(ContentId::from(uri_mesh_tex))),
+        );
+        // 6. SurfaceAppearance with ColorMap & NormalMapContent
+        let sa = dom.insert(
+            ws,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", Variant::ContentId(ContentId::from(uri_pbr_color)))
+                .with_property(
+                    "NormalMapContent",
+                    Variant::Content(Content::from_uri(uri_pbr_normal)),
+                ),
+        );
+        // 7. Sky & Shirt
+        let sky = dom.insert(
+            ws,
+            InstanceBuilder::new("Sky")
+                .with_property("SkyboxBk", Variant::ContentId(ContentId::from(uri_sky))),
+        );
+        let shirt = dom.insert(
+            ws,
+            InstanceBuilder::new("Shirt")
+                .with_property("ShirtTemplate", Variant::ContentId(ContentId::from(uri_shirt))),
+        );
+
+        let api = mock_cloud_api(&server);
+        let (uploaded_count, warnings) =
+            materialize_local_assets_for_publish_with_dir(&api, None, &mut dom, Some(&tmp_dir));
+
+        for u in [
+            uri_decal,
+            uri_tex,
+            uri_img,
+            uri_mesh_tex,
+            uri_pbr_color,
+            uri_pbr_normal,
+            uri_sky,
+            uri_shirt,
+        ] {
+            rustudio_core::assets::unregister_generated(u);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(uploaded_count, 9);
+
+        let assert_resolved_pair = |inst_ref: rbx_dom_weak::types::Ref, legacy: &str, content: &str| {
+            let inst = dom.get_by_ref(inst_ref).unwrap();
+            let leg_uri = match inst.properties.get(&ustr(legacy)) {
+                Some(Variant::ContentId(c)) => c.as_str().to_string(),
+                other => panic!("{}.{legacy} expected ContentId, got {other:?}", inst.class),
+            };
+            let cnt_uri = match inst.properties.get(&ustr(content)) {
+                Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
+                other => panic!("{}.{content} expected Content, got {other:?}", inst.class),
+            };
+            assert!(
+                leg_uri.starts_with("rbxassetid://105"),
+                "{}.{legacy} should be resolved Image ID (>=105000), got {leg_uri}",
+                inst.class
+            );
+            assert_eq!(leg_uri, cnt_uri, "{}.{legacy} and {content} must match", inst.class);
+        };
+
+        assert_resolved_pair(decal, "Texture", "TextureContent");
+        assert_resolved_pair(texture, "Texture", "TextureContent");
+        assert_resolved_pair(img_label, "Image", "ImageContent");
+        assert_resolved_pair(img_btn, "HoverImage", "HoverImageContent");
+        assert_resolved_pair(mesh_part, "TextureID", "TextureContent");
+        assert_resolved_pair(sa, "ColorMap", "ColorMapContent");
+        assert_resolved_pair(sa, "NormalMap", "NormalMapContent");
+        assert_resolved_pair(sky, "SkyboxBk", "SkyboxBackContent");
+        assert_resolved_pair(shirt, "ShirtTemplate", "ShirtTemplateContent");
+
+        // Verify the rewritten DOM serializes cleanly to binary .rbxl
+        let roots = vec![ws];
+        rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
+        let mut rbxl = Vec::new();
+        rbx_binary::Serializer::new()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut rbxl, &dom, &roots)
+            .expect("rewritten DOM must serialize cleanly to binary .rbxl");
+        assert!(!rbxl.is_empty());
+    }
+
+    #[test]
+    fn materialize_uploads_mesh_via_legacy_upload_ashx_not_open_cloud_mesh() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(
+                req.path.starts_with("/data/Data/Upload.ashx?"),
+                "mesh upload must use Data/Upload.ashx, got {}",
+                req.path
+            );
+            assert!(req.path.contains("type=Mesh"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"888001".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let uri_mesh = "rbxtemp://rustudio/import/test_mesh/cube.mesh";
+        rustudio_core::assets::register_generated(uri_mesh, b"version 2.00\n".to_vec());
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let mesh_part = dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", Variant::ContentId(ContentId::from(uri_mesh))),
+        );
+
+        let api = mock_cloud_api(&server);
+        let (uploaded_count, warnings) =
+            materialize_local_assets_for_publish_with_dir(&api, None, &mut dom, None);
+
+        rustudio_core::assets::unregister_generated(uri_mesh);
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(uploaded_count, 1);
+        assert_eq!(server.requests().len(), 1);
+        let inst = dom.get_by_ref(mesh_part).unwrap();
+        assert_eq!(
+            inst.properties.get(&ustr("MeshId")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://888001")))
+        );
+        assert_eq!(
+            inst.properties.get(&ustr("MeshContent")),
+            Some(&Variant::Content(Content::from_uri("rbxassetid://888001")))
+        );
+    }
 }

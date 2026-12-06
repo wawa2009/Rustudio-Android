@@ -1150,14 +1150,19 @@ impl LEnumItem {
         rustudio_core::api::get()?.enums.get(enum_type)
     }
 
-    /// Whether `Enum.<name>` exists (reflection database or API dump).
+    /// Whether `Enum.<name>` exists (reflection database, API dump, or built-in fallback).
     pub fn enum_exists(name: &str) -> bool {
-        doc::db().enums.contains_key(name) || Self::dump_items(name).is_some()
+        doc::db().enums.contains_key(name)
+            || Self::dump_items(name).is_some()
+            || doc::builtin_enum_items(name).is_some()
     }
 
     /// Whether a script sees `Enum.<name>`: Studio's API dump when loaded
-    /// (the reflection database is another version).
+    /// (the reflection database is another version), plus built-in fallback enums.
     pub fn script_enum_exists(name: &str) -> bool {
+        if doc::builtin_enum_items(name).is_some() {
+            return true;
+        }
         match rustudio_core::api::get() {
             Some(api) => api.enums.contains_key(name),
             None => Self::enum_exists(name),
@@ -1168,7 +1173,13 @@ impl LEnumItem {
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
             Some(e) => e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-            None => Self::dump_items(enum_type)?.clone(),
+            None => match Self::dump_items(enum_type) {
+                Some(items) => items.clone(),
+                None => doc::builtin_enum_items(enum_type)?
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), *v))
+                    .collect(),
+            },
         };
         v.sort_by_key(|(_, v)| *v);
         Some(v)
@@ -1367,6 +1378,9 @@ pub fn enum_names() -> Vec<String> {
         Some(api) => api.enums.keys().cloned().collect(),
         None => doc::db().enums.keys().map(|k| k.to_string()).collect(),
     };
+    for (name, _) in doc::BUILTIN_ENUMS {
+        v.push((*name).to_string());
+    }
     v.sort();
     v.dedup();
     v
@@ -1694,7 +1708,10 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     c3.set(
         "fromHex",
         lua.create_function(|_, hex: String| {
-            let h = hex.trim_start_matches('#');
+            let h = hex.strip_prefix('#').unwrap_or(&hex);
+            if !(h.len() == 3 || h.len() == 6) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(rt_err("Unable to convert characters to hex value"));
+            }
             let h = if h.len() == 3 {
                 h.chars().flat_map(|c| [c, c]).collect::<String>()
             } else {
@@ -1813,11 +1830,11 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, a: mlua::Variadic<Value>| {
             if a.len() == 2 {
                 return Ok(LUDim2 {
-                    x: ud::<LUDim>(&a[0]).unwrap_or(LUDim {
+                    x: a.first().and_then(ud::<LUDim>).unwrap_or(LUDim {
                         scale: 0.0,
                         offset: 0,
                     }),
-                    y: ud::<LUDim>(&a[1]).unwrap_or(LUDim {
+                    y: a.get(1).and_then(ud::<LUDim>).unwrap_or(LUDim {
                         scale: 0.0,
                         offset: 0,
                     }),
@@ -3214,11 +3231,13 @@ fn query_fields<T: HasQuery, F: UserDataFields<T>>(f: &mut F) {
         this.q_mut().filter_type = enum_arg(Some(&v), "RaycastFilterType", "Exclude")?;
         Ok(())
     });
-    f.add_field_method_get("IgnoreWater", |_, this| Ok(this.q().ignore_water));
-    f.add_field_method_set("IgnoreWater", |_, this, v: bool| {
-        this.q_mut().ignore_water = v;
-        Ok(())
-    });
+    if !T::OVERLAP {
+        f.add_field_method_get("IgnoreWater", |_, this| Ok(this.q().ignore_water));
+        f.add_field_method_set("IgnoreWater", |_, this, v: bool| {
+            this.q_mut().ignore_water = v;
+            Ok(())
+        });
+    }
     f.add_field_method_get("CollisionGroup", |_, this| {
         Ok(this.q().collision_group.clone())
     });
@@ -3944,22 +3963,20 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     rect.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if !matches!(a.len(), 0 | 2 | 4) {
-                return Err(rt_err(format!("Invalid number of arguments: {}", a.len())));
-            }
-            match a.first().and_then(ud::<LVector2>) {
-                Some(lo) => Ok(LRect {
-                    min: lo.0,
-                    max: a
-                        .get(1)
-                        .and_then(ud::<LVector2>)
-                        .map(|v| v.0)
-                        .unwrap_or(Vec2::ZERO),
-                }),
-                None => Ok(LRect {
+            match a.len() {
+                0 => Ok(LRect { min: Vec2::ZERO, max: Vec2::ZERO }),
+                2 => {
+                    let lo = ud::<LVector2>(&a[0])
+                        .ok_or_else(|| rt_err("invalid argument #1 to 'new' (Vector2 expected)"))?;
+                    let hi = ud::<LVector2>(&a[1])
+                        .ok_or_else(|| rt_err("invalid argument #2 to 'new' (Vector2 expected)"))?;
+                    Ok(LRect { min: lo.0, max: hi.0 })
+                }
+                4 => Ok(LRect {
                     min: Vec2::new(arg_f32(&a, 0), arg_f32(&a, 1)),
                     max: Vec2::new(arg_f32(&a, 2), arg_f32(&a, 3)),
                 }),
+                n => Err(rt_err(format!("Invalid number of arguments: {n}"))),
             }
         })?,
     )?;
@@ -4418,6 +4435,35 @@ mod tests {
         assert_eq!(s, "SetIncrementAsync true");
     }
 
+    #[test]
+    fn ltypes_authority_mode_builtin_enum() {
+        let lua = lua();
+        let s: String = eval(
+            &lua,
+            r#"
+            local am = Enum.AuthorityMode
+            local items = am:GetEnumItems()
+            assert(#items == 2, "expected 2 AuthorityMode items")
+            assert(items[1] == am.Server and items[1].Name == "Server" and items[1].Value == 0)
+            assert(items[2] == am.Automatic and items[2].Name == "Automatic" and items[2].Value == 1)
+            assert(am:FromName("Server") == am.Server)
+            assert(am:FromName("Automatic") == am.Automatic)
+            assert(am:FromName("Missing") == nil)
+            assert(am:FromValue(0) == am.Server)
+            assert(am:FromValue(1) == am.Automatic)
+            assert(am:FromValue(99) == nil)
+            assert(tostring(am.Server) == "Enum.AuthorityMode.Server")
+            local found = false
+            for _, e in Enum:GetEnums() do
+                if e == am then found = true break end
+            end
+            assert(found, "AuthorityMode missing from Enum:GetEnums()")
+            return "OK"
+            "#,
+        );
+        assert_eq!(s, "OK");
+    }
+
     /// FloatCurveKey.new (round 26: Place D's second admin script haptics).
     #[test]
     fn ltypes_float_curve_key() {
@@ -4759,6 +4805,24 @@ impl LSignal {
 const SIGNAL: crate::cmeta::Spec =
     crate::cmeta::Spec { self_types: &[c"RBXScriptSignal"], key_first: true };
 
+fn is_internal_signal_caller(lua: &Lua) -> bool {
+    for level in 0..16 {
+        let Some((what, src)) = lua.inspect_stack(level, |d| {
+            let s = d.source();
+            (s.what, s.source.map(|x| x.into_owned()))
+        }) else {
+            break;
+        };
+        if what != "C" {
+            return matches!(
+                src.as_deref(),
+                Some("=rustudio.prelude" | "=rustudio.library")
+            );
+        }
+    }
+    false
+}
+
 impl UserData for LSignal {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "RBXScriptSignal");
@@ -4769,9 +4833,12 @@ impl UserData for LSignal {
             crate::cmeta::cached(lua, "rs_signal_index", |lua| {
                 let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
                     let this = this.borrow::<LSignal>()?;
-                    let v: Value = this.data.raw_get(key.as_str())?;
-                    if !v.is_nil() {
-                        return Ok(v);
+                    let internal_key = key.starts_with("__") || key == "handlers";
+                    if !internal_key || is_internal_signal_caller(lua) {
+                        let v: Value = this.data.raw_get(key.as_str())?;
+                        if !v.is_nil() {
+                            return Ok(v);
+                        }
                     }
                     if let Value::Function(f) = this.methods.raw_get::<Value>(key.as_str())? {
                         // ConnectParallel checks its Actor rule before self

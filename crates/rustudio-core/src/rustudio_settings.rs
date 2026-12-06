@@ -638,7 +638,7 @@ pub const OPTS: &[Opt] = &[
         key: "autosave_interval_secs",
         cat: "Auto-Save",
         label: "Auto-Save interval",
-        desc: "Seconds between background auto-save snapshots (3–300s, default 5s).",
+        desc: "Seconds between background auto-save snapshots (3–300s, default 10s).",
         env: "RUSTUDIO_AUTOSAVE_INTERVAL",
         kind: OptKind::IntRange { min: 3, max: 300, suffix: "s" },
     },
@@ -1605,7 +1605,7 @@ pub fn ui_scale_choice_index() -> usize {
     UI_SCALE_CHOICES.iter().position(|&c| c == key).unwrap_or(6)
 }
 
-pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 5;
+pub const AUTOSAVE_INTERVAL_DEFAULT_SECS: u64 = 10;
 pub const AUTOSAVE_INTERVAL_MIN_SECS: u64 = 3;
 pub const AUTOSAVE_INTERVAL_MAX_SECS: u64 = 300;
 

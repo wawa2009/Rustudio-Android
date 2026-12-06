@@ -165,11 +165,18 @@ impl SmartBoneConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ShakeBoneEntry {
+    pub bone: Ref,
+    pub depth: u32,
+    pub strand: u32,
+}
+
 #[derive(Default)]
 pub struct ShakePreview {
     pub active: bool,
     pub elapsed: f32,
-    pub bones: Vec<Ref>,
+    pub bones: Vec<ShakeBoneEntry>,
 }
 
 #[derive(Default)]
@@ -357,12 +364,14 @@ end
 local chains = {}
 local function collectChains()
 	table.clear(chains)
+	local strandIdx = 0
 	for _, child in ipairs(rootPart:GetChildren()) do
 		if child:IsA("Bone") and string.sub(child.Name, 1, 10) == "SmartBone_" then
-			local chain = {}
+			strandIdx += 1
+			local chain = { strand = strandIdx, nodes = {} }
 			local cur = child
 			while cur and cur:IsA("Bone") do
-				table.insert(chain, {
+				table.insert(chain.nodes, {
 					bone = cur,
 					pos = cur.WorldPosition,
 					prev = cur.WorldPosition,
@@ -376,7 +385,7 @@ local function collectChains()
 				end
 				cur = nextBone
 			end
-			if #chain >= 2 then
+			if #chain.nodes >= 2 then
 				table.insert(chains, chain)
 			end
 		end
@@ -385,10 +394,15 @@ end
 
 collectChains()
 local tClock = 0
+local prevRootPos = rootPart.Position
 
 RunService.RenderStepped:Connect(function(dt)
 	if not rootPart.Parent then return end
 	if not getAttr("SmartBone_Enabled", true) then return end
+	if #chains == 0 then
+		collectChains()
+		if #chains == 0 then return end
+	end
 	dt = math.clamp(dt, 1 / 240, 1 / 20)
 	tClock += dt
 
@@ -396,26 +410,50 @@ RunService.RenderStepped:Connect(function(dt)
 	local damping = math.clamp(getAttr("SmartBone_Damping", 0.22), 0.01, 0.99)
 	local gravity = getAttr("SmartBone_Gravity", 12.0)
 	local windAmp = getAttr("SmartBone_Wind", 1.5)
+	local inertia = math.clamp(getAttr("SmartBone_Inertia", 0.45), 0.0, 2.0)
 	local maxAngle = math.rad(math.clamp(getAttr("SmartBone_MaxAngle", 45.0), 5.0, 140.0))
 
-	local windVec = Vector3.new(
-		math.sin(tClock * 2.3) * windAmp,
-		math.cos(tClock * 1.7) * windAmp * 0.25,
-		math.cos(tClock * 2.1) * windAmp
-	)
-	local accel = Vector3.new(0, -gravity, 0) + windVec
+	local rootPos = rootPart.Position
+	local rootDelta = rootPos - prevRootPos
+	prevRootPos = rootPos
+	-- Clamp teleport spikes so respawns do not explode bone velocity.
+	if rootDelta.Magnitude > 8.0 then
+		rootDelta = Vector3.zero
+	end
 
 	for _, chain in ipairs(chains) do
-		chain[1].pos = chain[1].bone.WorldPosition
-		chain[1].prev = chain[1].pos
-		for i = 2, #chain do
-			local node = chain[i]
-			local parentNode = chain[i - 1]
-			local restLen = math.max(0.05, node.bone.CFrame.Position.Magnitude)
-			local restDir = parentNode.bone.TransformedWorldCFrame:VectorToWorldSpace(node.bone.CFrame.Position.Unit)
+		local nodes = chain.nodes
+		local strandPhase = chain.strand * 0.7
+		local windVec = Vector3.new(
+			math.sin(tClock * 2.3 + strandPhase) * windAmp,
+			math.cos(tClock * 1.7 + strandPhase * 0.5) * windAmp * 0.25,
+			math.cos(tClock * 2.1 + strandPhase) * windAmp
+		)
+		local accel = Vector3.new(0, -gravity, 0) + windVec
+
+		nodes[1].pos = (rootPart.CFrame * nodes[1].bone.CFrame).Position
+		nodes[1].prev = nodes[1].pos
+
+		for i = 2, #nodes do
+			local node = nodes[i]
+			local parentNode = nodes[i - 1]
+			local localPos = node.bone.CFrame.Position
+			local restLen = math.max(0.05, localPos.Magnitude)
+			local localRest = if localPos.Magnitude > 1e-4 then localPos.Unit else Vector3.new(0, -1, 0)
+
+			-- Untransformed world CFrame of parentNode (inherits ancestors' Transform,
+			-- but excludes parentNode.bone.Transform so there is no feedback oscillation).
+			local parentBaseCF
+			if i == 2 then
+				parentBaseCF = rootPart.CFrame * parentNode.bone.CFrame
+			else
+				parentBaseCF = nodes[i - 2].bone.TransformedWorldCFrame * parentNode.bone.CFrame
+			end
+
+			local restDir = parentBaseCF:VectorToWorldSpace(localRest).Unit
 			local restPos = parentNode.pos + restDir * restLen
 
-			local vel = (node.pos - node.prev) * (1 - damping)
+			local vel = (node.pos - node.prev) * (1 - damping) - rootDelta * (inertia * 0.35)
 			node.prev = node.pos
 			local nextPos = node.pos + vel + accel * (dt * dt)
 			nextPos = nextPos:Lerp(restPos, stiffness)
@@ -432,12 +470,16 @@ RunService.RenderStepped:Connect(function(dt)
 					end
 				end
 				node.pos = parentNode.pos + dir * restLen
-				local localRest = node.bone.CFrame.Position.Unit
-				local localCur = parentNode.bone.TransformedWorldCFrame:VectorToObjectSpace(dir).Unit
-				local rotAxis = localRest:Cross(localCur)
+
+				local localCur = parentBaseCF:VectorToObjectSpace(dir).Unit
 				local rotDot = math.clamp(localRest:Dot(localCur), -1, 1)
+				local rotAxis = localRest:Cross(localCur)
 				if rotAxis.Magnitude > 1e-4 then
 					parentNode.bone.Transform = CFrame.fromAxisAngle(rotAxis.Unit, math.acos(rotDot))
+				elseif rotDot < -0.999 then
+					local fallbackAxis = if math.abs(localRest.Y) < 0.9 then Vector3.new(0, 1, 0) else Vector3.new(1, 0, 0)
+					local perp = localRest:Cross(fallbackAxis).Unit
+					parentNode.bone.Transform = CFrame.fromAxisAngle(perp, math.pi)
 				else
 					parentNode.bone.Transform = CFrame.identity
 				end
@@ -449,6 +491,77 @@ end)
     .to_string()
 }
 
+/// Collects all `Bone` descendants under `target` annotated with their chain
+/// `depth` (0 = root bone) and `strand` index so Test Shake ripples smoothly
+/// down each strand with natural cross-strand phase offset.
+pub fn collect_bone_chain_entries(doc: &Document, target: Ref) -> Vec<ShakeBoneEntry> {
+    let mut out = Vec::new();
+    let Some(root_inst) = doc.dom.get_by_ref(target) else {
+        return out;
+    };
+    fn walk(doc: &Document, parent: Ref, depth: u32, strand: u32, out: &mut Vec<ShakeBoneEntry>) {
+        let Some(inst) = doc.dom.get_by_ref(parent) else { return };
+        for &ch in inst.children() {
+            if doc.class_of(ch).as_deref() == Some("Bone") {
+                out.push(ShakeBoneEntry { bone: ch, depth, strand });
+                walk(doc, ch, depth + 1, strand, out);
+            }
+        }
+    }
+    let mut strand = 0u32;
+    for &ch in root_inst.children() {
+        if doc.class_of(ch).as_deref() == Some("Bone") {
+            out.push(ShakeBoneEntry { bone: ch, depth: 0, strand });
+            walk(doc, ch, 1, strand, &mut out);
+            strand += 1;
+        }
+    }
+    out
+}
+
+/// Applies one frame of **Test Shake** rotations directly onto the `Document`'s
+/// `Bone.Transform` properties and marks them dirty so the renderer re-skins
+/// the target `MeshPart` live in Editor mode.
+pub fn apply_shake_step(
+    doc: &mut Document,
+    bones: &[ShakeBoneEntry],
+    cfg: &SmartBoneConfig,
+    t: f32,
+) -> f32 {
+    let max_rad = (cfg.max_angle_deg.to_radians() * 0.55).min(0.65);
+    let decay = (-t * (0.55 + cfg.damping * 1.8)).exp();
+    let freq = 4.5 + cfg.stiffness * 7.5;
+    let transform_key = ustr("Transform");
+    for entry in bones {
+        if !doc.exists(entry.bone) {
+            continue;
+        }
+        let phase = entry.depth as f32 * 0.6 + entry.strand as f32 * 0.45;
+        let depth_scale = 1.0 / (1.0 + entry.depth as f32 * 0.12);
+        let amp = max_rad * decay * depth_scale;
+        let swing_x = (t * freq - phase).sin() * amp;
+        let swing_z = (t * freq * 0.77 - phase).cos() * amp * 0.5;
+        let q = Quat::from_euler(glam::EulerRot::XYZ, swing_x, 0.0, swing_z);
+        let cf = cframe_from_pos_rot(Vec3::ZERO, q);
+        if let Some(inst) = doc.dom.get_by_ref_mut(entry.bone) {
+            inst.properties.insert(transform_key, Variant::CFrame(cf));
+        }
+        doc.mark_prop(entry.bone, transform_key);
+    }
+    decay
+}
+
+/// Restores all `Test Shake` bones to `CFrame::identity()` and marks them dirty.
+pub fn reset_shake_bones(doc: &mut Document, bones: &[ShakeBoneEntry]) {
+    let transform_key = ustr("Transform");
+    for entry in bones {
+        if let Some(inst) = doc.dom.get_by_ref_mut(entry.bone) {
+            inst.properties.insert(transform_key, Variant::CFrame(CFrame::identity()));
+        }
+        doc.mark_prop(entry.bone, transform_key);
+    }
+}
+
 impl Editor {
     /// Steps the in-Editor Smart Bones **Test Shake** live preview without polluting Undo history.
     pub fn step_smart_bones_preview(&mut self, ctx: &egui::Context, dt: f32) {
@@ -457,26 +570,12 @@ impl Editor {
         }
         self.ui.smart_bones.shake.elapsed += dt.clamp(0.0, 0.05);
         let t = self.ui.smart_bones.shake.elapsed;
-        let max_rad = self.ui.smart_bones.cfg.max_angle_deg.to_radians() * 0.65;
-        let decay = (-t * (0.6 + self.ui.smart_bones.cfg.damping * 2.0)).exp();
-        let freq = 4.0 + self.ui.smart_bones.cfg.stiffness * 8.0;
-        let transform_key = ustr("Transform");
-        let bone_count = self.ui.smart_bones.shake.bones.len();
-        for idx in 0..bone_count {
-            let b = self.ui.smart_bones.shake.bones[idx];
-            if !self.game.doc.exists(b) {
-                continue;
-            }
-            let phase = idx as f32 * 0.55;
-            let swing_x = (t * freq - phase).sin() * max_rad * decay;
-            let swing_z = (t * freq * 0.77 - phase).cos() * max_rad * 0.5 * decay;
-            let q = Quat::from_euler(glam::EulerRot::XYZ, swing_x, 0.0, swing_z);
-            let cf = cframe_from_pos_rot(Vec3::ZERO, q);
-            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(b) {
-                inst.properties.insert(transform_key, Variant::CFrame(cf));
-            }
-            self.game.doc.mark_prop(b, transform_key);
-        }
+        let decay = apply_shake_step(
+            &mut self.game.doc,
+            &self.ui.smart_bones.shake.bones,
+            &self.ui.smart_bones.cfg,
+            t,
+        );
         if t >= 3.2 || decay < 0.015 {
             self.stop_smart_bones_preview();
         } else {
@@ -488,12 +587,7 @@ impl Editor {
         self.ui.smart_bones.shake.active = false;
         self.ui.smart_bones.shake.elapsed = 0.0;
         let bones = std::mem::take(&mut self.ui.smart_bones.shake.bones);
-        for b in bones {
-            if let Some(inst) = self.game.doc.dom.get_by_ref_mut(b) {
-                inst.properties.insert(ustr("Transform"), Variant::CFrame(CFrame::identity()));
-            }
-            self.game.doc.mark_prop(b, ustr("Transform"));
-        }
+        reset_shake_bones(&mut self.game.doc, &bones);
     }
 
     /// Draws the 3D bone chain overlay for Smart Bones in the Editor viewport.
@@ -730,6 +824,7 @@ impl Editor {
                 let cfg = self.ui.smart_bones.cfg.clone();
                 match generate_smart_bones(&mut self.game.doc, t_ref, &cfg) {
                     Ok(bones) => {
+                        rustudio_render::skin::rig_changed();
                         let n = bones.len();
                         self.ui.smart_bones.last_status = Some(format!(
                             "Created {n} SmartBone(s) + SmartBone_* attributes{}.",
@@ -750,18 +845,7 @@ impl Editor {
                 if self.ui.smart_bones.shake.active {
                     self.stop_smart_bones_preview();
                 } else {
-                    let mut bones = Vec::new();
-                    let mut stack = vec![t_ref];
-                    while let Some(r) = stack.pop() {
-                        if let Some(i) = self.game.doc.dom.get_by_ref(r) {
-                            for &ch in i.children() {
-                                if self.game.doc.class_of(ch).as_deref() == Some("Bone") {
-                                    bones.push(ch);
-                                    stack.push(ch);
-                                }
-                            }
-                        }
-                    }
+                    let bones = collect_bone_chain_entries(&self.game.doc, t_ref);
                     if bones.is_empty() {
                         self.ui.smart_bones.last_status =
                             Some("No Bones on target yet — click Generate Smart Bones first.".into());
@@ -795,6 +879,7 @@ impl Editor {
                         }
                     }
                 }
+                rustudio_render::skin::rig_changed();
                 self.ui.smart_bones.last_status = Some(format!("Removed {removed} SmartBone item(s)."));
             }
         }
@@ -820,5 +905,45 @@ mod tests {
         } else {
             panic!("SmartBone_* attributes missing");
         }
+    }
+
+    #[test]
+    fn test_shake_drives_bone_transforms_and_restores_identity_on_stop() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_name("Cape"));
+        let cfg = SmartBoneConfig::preset(SmartBonePreset::Cape);
+        let created = generate_smart_bones(&mut doc, part, &cfg).expect("generate cape smart bones");
+        assert_eq!(created.len(), (cfg.chain_count * cfg.strand_count) as usize);
+
+        let entries = collect_bone_chain_entries(&doc, part);
+        assert_eq!(entries.len(), created.len());
+
+        // Step Test Shake at t = 0.25s: at least one bone must receive a non-identity Transform.
+        let decay = apply_shake_step(&mut doc, &entries, &cfg, 0.25);
+        assert!(decay > 0.1);
+        let any_rotated = entries.iter().any(|e| {
+            matches!(doc.prop(e.bone, "Transform"), Some(Variant::CFrame(cf)) if cf != CFrame::identity())
+        });
+        assert!(any_rotated, "Test Shake must write non-identity Bone.Transform values");
+
+        // Stop Shake: all bones must cleanly restore to CFrame::identity().
+        reset_shake_bones(&mut doc, &entries);
+        for e in &entries {
+            assert_eq!(
+                doc.prop(e.bone, "Transform"),
+                Some(Variant::CFrame(CFrame::identity())),
+                "Bone {:?} did not reset to identity on Stop Shake",
+                e.bone
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_script_uses_untransformed_parent_base_and_inertia() {
+        let luau = smart_bone_runtime_luau();
+        assert!(luau.contains("parentBaseCF"), "runtime must compute untransformed parentBaseCF");
+        assert!(luau.contains("SmartBone_Inertia"), "runtime must read SmartBone_Inertia");
+        assert!(luau.contains("parentNode.bone.Transform ="), "runtime must drive Bone.Transform");
     }
 }

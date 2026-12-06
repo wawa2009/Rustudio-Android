@@ -37,26 +37,35 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
     }
 }
 
+#[cfg(target_os = "android")]
+const MAX_DECODE_DIM: u32 = 2048;
+#[cfg(not(target_os = "android"))]
+const MAX_DECODE_DIM: u32 = 4096;
+
+fn cap_decoded_image(img: image::DynamicImage) -> Rgba {
+    let img = if img.width() > MAX_DECODE_DIM || img.height() > MAX_DECODE_DIM {
+        img.resize(MAX_DECODE_DIM, MAX_DECODE_DIM, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.into_rgba8();
+    Rgba {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
+    }
+}
+
 fn decode_with_image(bytes: &[u8], format: image::ImageFormat) -> Result<Rgba, String> {
     let img = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("texture: {format:?} decode failed: {e}"))?
-        .into_rgba8();
-    Ok(Rgba {
-        width: img.width(),
-        height: img.height(),
-        pixels: img.into_raw(),
-    })
+        .map_err(|e| format!("texture: {format:?} decode failed: {e}"))?;
+    Ok(cap_decoded_image(img))
 }
 
 fn decode_with_image_auto(bytes: &[u8]) -> Result<Rgba, String> {
     let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("texture: image decode failed: {e}"))?
-        .into_rgba8();
-    Ok(Rgba {
-        width: img.width(),
-        height: img.height(),
-        pixels: img.into_raw(),
-    })
+        .map_err(|e| format!("texture: image decode failed: {e}"))?;
+    Ok(cap_decoded_image(img))
 }
 
 /// Heuristic check for an 18-byte TGA header (TGA has no fixed magic bytes).
@@ -763,10 +772,15 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(rgba);
     let (mut cw, mut ch) = (w, h);
-    let mut prev = rgba.to_vec();
+    let mut prev_off: usize = 0;
+    let mut prev_len: usize = rgba.len();
     while cw > 1 || ch > 1 {
         let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        let next_off = prev_off + prev_len;
+        let next_len = (nw * nh * 4) as usize;
+        out.resize(next_off + next_len, 0);
+        let (before, next) = out.split_at_mut(next_off);
+        let prev = &before[prev_off..prev_off + prev_len];
         for y in 0..nh {
             for x in 0..nw {
                 let mut acc = [0f32; 4];
@@ -786,8 +800,8 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
                 next[o + 3] = (acc[3] * 0.25 + 0.5) as u8;
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_off = next_off;
+        prev_len = next_len;
         cw = nw;
         ch = nh;
     }

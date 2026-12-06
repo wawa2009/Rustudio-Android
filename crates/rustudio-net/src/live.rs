@@ -1968,7 +1968,7 @@ fn is_non_replicated_prop(schema: &Schema, class: &str, name: &str) -> bool {
     let Some(cls) = schema.classes.iter().find(|c| c.name == class) else {
         return false;
     };
-    let wire = crate::writer::wire_name(name);
+    let wire = crate::writer::wire_name_for(class, name);
     !cls.props.iter().any(|p| p.name == wire || p.name == name)
 }
 

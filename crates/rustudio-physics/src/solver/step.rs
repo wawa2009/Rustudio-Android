@@ -175,7 +175,8 @@ fn state_hash(s: &StudioSolver) {
 /// and external force / torque>` line: the tick's inputs, so a run-to-run split can be told
 /// from the inputs (a collider an Animator moved, a Humanoid's force) or from the step.
 fn input_hash(s: &StudioSolver, world: &rp::PhysicsWorld) {
-    if std::env::var_os("RUSTUDIO_SOLVER_HASH").is_none() {
+    static HASH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*HASH_ENABLED.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_HASH").is_some()) {
         return;
     }
     use std::hash::{Hash, Hasher};

@@ -95,6 +95,54 @@ fn browsable(chain: &[String], prop: &str) -> bool {
 
 /// The panel's categories and rows for `class` (`can_collide`: whether the
 /// selected part has CanCollide on, which hides CanQuery).
+/// Returns `true` when `prop` on `class` is inherently read-only in Roblox
+/// Studio (either by canonical name or via `rbx_reflection::PropertyTag::ReadOnly`),
+/// even when `api-dump.json` is not loaded yet.
+pub(crate) fn is_known_read_only_prop(class: &str, prop: &str) -> bool {
+    if matches!(
+        prop,
+        "ClassName"
+            | "DataCost"
+            | "UniqueId"
+            | "IsInSandbox"
+            | "AbsolutePosition"
+            | "AbsoluteSize"
+            | "AbsoluteRotation"
+            | "AbsoluteCanvasSize"
+            | "AbsoluteWindowSize"
+            | "AbsoluteContentSize"
+            | "AbsoluteCellCount"
+            | "AbsoluteCellSize"
+            | "TextBounds"
+            | "TextFits"
+            | "CurrentPhysicalProperties"
+            | "CenterOfMass"
+            | "Mass"
+            | "AssemblyCenterOfMass"
+            | "AssemblyMass"
+            | "AssemblyRootPart"
+            | "ResizeableFaces"
+            | "ResizeIncrement"
+            | "ReceiveAge"
+            | "TriangleCount"
+    ) {
+        return true;
+    }
+    let db = rustudio_core::doc::db();
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        if let Some(desc) = db.classes.get(c) {
+            if let Some(pdesc) = desc.properties.get(prop) {
+                return pdesc.tags.contains(&rbx_reflection::PropertyTag::ReadOnly);
+            }
+            cur = desc.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
     let db = rustudio_core::doc::db();
     let is = |b: &str| rustudio_core::doc::is_a(class, b);
@@ -106,12 +154,12 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
         chain.push(name);
         cur = db.classes.get(name).and_then(|c| c.superclass.as_deref());
     }
-    let mut props: Vec<String> = Vec::new();
+    let mut props: Vec<(String, bool)> = Vec::new();
     for c in &chain {
         let Some(desc) = db.classes.get(*c) else { continue };
         for (pname, pdesc) in &desc.properties {
             let pname: &str = pname.as_ref();
-            if props.iter().any(|x| x == pname) || left_out(class, pname) {
+            if props.iter().any(|(x, _)| x == pname) || left_out(class, pname) {
                 continue;
             }
             if matches!(class, "Workspace" | "Terrain")
@@ -121,15 +169,17 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
             }
             let is_deprecated = pdesc.tags.contains(&rbx_reflection::PropertyTag::Deprecated);
             let is_hidden = pdesc.tags.contains(&rbx_reflection::PropertyTag::Hidden);
+            let is_ro = pdesc.tags.contains(&rbx_reflection::PropertyTag::ReadOnly)
+                || is_known_read_only_prop(class, pname);
             let always_camera = class == "Camera" && matches!(pname, "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
             if always_camera || (!is_deprecated && !is_hidden) {
-                props.push(pname.to_string());
+                props.push((pname.to_string(), is_ro));
             }
         }
     }
     let mut cats: Vec<Category> = Vec::new();
     if has_part_pivot {
-        props.retain(|p| p != "Size");
+        props.retain(|(p, _)| p != "Size");
         cats.push(Category {
             name: "Transform".to_string(),
             rows: vec![
@@ -146,11 +196,11 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
         });
     } else if has_model_pivot {
         let mut transform_rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
-        if let Some(pos) = props.iter().position(|p| p == "Grip") {
-            props.remove(pos);
-            transform_rows.push(Row::Prop("Grip".into(), false));
+        if let Some(pos) = props.iter().position(|(p, _)| p == "Grip") {
+            let (_, ro) = props.remove(pos);
+            transform_rows.push(Row::Prop("Grip".into(), ro));
         }
-        props.retain(|p| p != "PrimaryPart" && p != "Scale");
+        props.retain(|(p, _)| p != "PrimaryPart" && p != "Scale");
         cats.push(Category {
             name: "Transform".to_string(),
             rows: transform_rows,
@@ -166,11 +216,11 @@ fn fallback_rows_from_reflection(class: &str) -> Vec<Category> {
             collapsed: false,
         });
     }
-    props.sort_by_key(|p| p.to_lowercase());
+    props.sort_by_key(|(p, _)| p.to_lowercase());
     if !props.is_empty() {
         cats.push(Category {
             name: "Data".to_string(),
-            rows: props.into_iter().map(|p| Row::Prop(p, false)).collect(),
+            rows: props.into_iter().map(|(p, ro)| Row::Prop(p, ro)).collect(),
             collapsed: false,
         });
     }
@@ -198,7 +248,11 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if m.kind != rustudio_core::api::Kind::Property || found.iter().any(|f| f.1 == *name) {
                 continue;
             }
-            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity") || name == "UniqueId" || (c == "StyleQuery" && m.category == "Conditions") || (c == "Path2D" && name == "Transparency");
+            let shown_security = matches!(m.security.as_str(), "None" | "PluginSecurity")
+                || name == "UniqueId"
+                || (c == "StyleQuery" && m.category == "Conditions")
+                || (c == "Path2D" && name == "Transparency")
+                || (c == "MaterialService" && (name == "Use2022Materials" || name.ends_with("Name")));
             let always_camera = class == "Camera" && matches!(name.as_str(), "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
             if !always_camera && (m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name)) {
                 continue;
@@ -217,7 +271,7 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if matches!(class, "Workspace" | "Terrain") && matches!(category.as_str(), "Transform" | "Pivot") {
                 continue;
             }
-            found.push((category, name.clone(), property_order(&chain, name), m.read_only));
+            found.push((category, name.clone(), property_order(&chain, name), m.read_only || is_known_read_only_prop(class, name)));
         }
     }
     let has_part_pivot = is("BasePart") && class != "Workspace" && class != "Terrain";
@@ -379,5 +433,61 @@ mod tests {
         let model_fb = fallback_rows_from_reflection("Model");
         assert!(model_fb.iter().any(|c| c.name == "Transform" && c.rows.contains(&Row::Frame("Origin", Frame::ModelOrigin))));
         assert!(model_fb.iter().any(|c| c.name == "Pivot" && c.rows.contains(&Row::Frame("WorldPivot", Frame::WorldPivot))));
+    }
+
+    #[test]
+    fn read_only_properties_marked_in_layout_and_fallback() {
+        for (class, prop) in [
+            ("Part", "ClassName"),
+            ("Part", "DataCost"),
+            ("Part", "UniqueId"),
+            ("Part", "Mass"),
+            ("Part", "CenterOfMass"),
+            ("Part", "AssemblyMass"),
+            ("Part", "AssemblyCenterOfMass"),
+            ("Part", "AssemblyRootPart"),
+            ("Part", "CurrentPhysicalProperties"),
+            ("Part", "ResizeableFaces"),
+            ("Part", "ResizeIncrement"),
+            ("ScreenGui", "AbsolutePosition"),
+            ("ScreenGui", "AbsoluteSize"),
+            ("ScreenGui", "AbsoluteRotation"),
+            ("TextLabel", "TextBounds"),
+            ("TextLabel", "TextFits"),
+            ("Script", "IsInSandbox"),
+        ] {
+            assert!(
+                is_known_read_only_prop(class, prop),
+                "{class}.{prop} must be flagged read-only"
+            );
+        }
+        for (class, prop) in [
+            ("Part", "Name"),
+            ("Part", "Anchored"),
+            ("Part", "Transparency"),
+            ("Part", "Size"),
+            ("ScreenGui", "Enabled"),
+        ] {
+            assert!(
+                !is_known_read_only_prop(class, prop),
+                "{class}.{prop} should remain editable"
+            );
+        }
+
+        // Fallback reflection layout must also mark ReadOnly properties as read-only.
+        let part_fb = fallback_rows_from_reflection("Part");
+        let find_ro = |cats: &[Category], prop: &str| -> Option<bool> {
+            cats.iter().flat_map(|c| c.rows.iter()).find_map(|r| match r {
+                Row::Prop(n, ro) if n == prop => Some(*ro),
+                _ => None,
+            })
+        };
+        if let Some(ro) = find_ro(&part_fb, "ClassName") {
+            assert!(ro, "fallback Part.ClassName must be read-only");
+        }
+        if let Some(ro) = find_ro(&part_fb, "Mass") {
+            assert!(ro, "fallback Part.Mass must be read-only");
+        }
+        assert_eq!(find_ro(&part_fb, "Name"), Some(false));
     }
 }

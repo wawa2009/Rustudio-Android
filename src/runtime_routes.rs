@@ -541,29 +541,32 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (v, quiet) = crate::bench::api_timed("index", key, || index_entry_fast(lua, r, key, atom));
-                if !quiet {
-                    signal_timing::flush_immediate(lua);
-                }
-                v
+                crate::bench::api_timed("index", key, || index_entry_fast(lua, r, key, atom))
             }));
             match r {
-                Ok(Ok(v)) => match push_fv(lua, l, slot, 10, v) {
+                Ok((res, quiet)) => {
+                    if !quiet {
+                        signal_timing::flush_immediate(lua);
+                    }
+                    match res {
+                        Ok(v) => match push_fv(lua, l, slot, 10, v) {
                     Ok(true) => 1,
                     Ok(false) => {
                         ffi::lua_pushstring(l, c"internal error (stack)".as_ptr());
                         -2
                     }
-                    Err(e) => {
-                        let m = raw_error_message(&e);
-                        ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
-                        -2
+                            Err(e) => {
+                                let m = raw_error_message(&e);
+                                ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                                -2
+                            }
+                        },
+                        Err(e) => {
+                            let m = raw_error_message(&e);
+                            ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                            -2
+                        }
                     }
-                },
-                Ok(Err(e)) => {
-                    let m = raw_error_message(&e);
-                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
-                    -2
                 }
                 // A panic: the full path runs it again under mlua's handler.
                 Err(_) => -1,
@@ -688,14 +691,22 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                     }
                 }
             }
+            let value = match stack_value(lua, l, 3, slot) {
+                Ok(v) => v,
+                Err(e) => {
+                    let m = raw_error_message(&e);
+                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                    return -2;
+                }
+            };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let value = stack_value(lua, l, 3, slot)?;
-                let v = crate::bench::api_timed("newindex", key, || newindex_entry(lua, r, key, value, atom));
-                signal_timing::flush_immediate(lua);
-                v
+                crate::bench::api_timed("newindex", key, || newindex_entry(lua, r, key, value, atom))
             }));
             match res {
-                Ok(Ok(())) => 0,
+                Ok(Ok(())) => {
+                    signal_timing::flush_immediate(lua);
+                    0
+                }
                 Ok(Err(e)) => {
                     let m = raw_error_message(&e);
                     ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
@@ -815,11 +826,19 @@ unsafe fn fast_namecall(
                     Err(_) => return -1,
                 }
             }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut args = MultiValue::with_capacity(n as usize);
-                for i in 1..=n {
-                    args.push_back(stack_value(lua, l, i, slot)?);
+            let mut args = MultiValue::with_capacity(n as usize);
+            for i in 1..=n {
+                match stack_value(lua, l, i, slot) {
+                    Ok(v) => args.push_back(v),
+                    Err(e) => {
+                        let m = describe_error(&e);
+                        ffi::lua_pushboolean(l, 0);
+                        ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                        return 0;
+                    }
                 }
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 namecall(lua, name, atom, args)
             }));
             let out = match res {

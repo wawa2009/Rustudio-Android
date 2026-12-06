@@ -241,7 +241,10 @@ fn build_api(raw: RawDump) -> Option<Api> {
                 ("MeshPart", "MeshId")
                     | ("MeshPart", "MeshContent")
                     | ("HttpService", "HttpEnabled")
-            );
+                    | ("MaterialService", "Use2022Materials")
+            ) || (c.name == "MaterialService"
+                && kind == Kind::Property
+                && mname.ends_with("Name"));
             let read_only = !studio_editable
                 && (has_tag(&m.tags, "ReadOnly")
                     || (kind == Kind::Property
@@ -408,5 +411,11 @@ mod tests {
         assert!(!mesh_content.read_only, "MeshPart.MeshContent should be Studio-editable");
         let (_, http_enabled) = api.lookup("HttpService", "HttpEnabled").unwrap();
         assert!(!http_enabled.read_only, "HttpService.HttpEnabled should be Studio-editable");
+        let (_, use_2022) = api.lookup("MaterialService", "Use2022Materials").unwrap();
+        assert!(!use_2022.read_only, "MaterialService.Use2022Materials should be Studio-editable");
+        let (_, grass_name) = api.lookup("MaterialService", "GrassName").unwrap();
+        assert!(!grass_name.read_only, "MaterialService.GrassName should be Studio-editable");
+        let (_, plastic_name) = api.lookup("MaterialService", "PlasticName").unwrap();
+        assert!(!plastic_name.read_only, "MaterialService.PlasticName should be Studio-editable");
     }
 }

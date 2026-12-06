@@ -127,12 +127,14 @@ pub fn on_remove(
     {
         return None;
     }
-    let id = match d.prop(r, "SoundId") {
-        Some(Variant::ContentId(c)) => c.as_str().to_owned(),
-        Some(Variant::Content(c)) => c.as_uri()?.to_owned(),
-        Some(Variant::String(s)) => s,
-        _ => return None,
-    };
+    let id = ["SoundId", "AudioContent"]
+        .into_iter()
+        .find_map(|k| match d.prop(r, k) {
+            Some(Variant::ContentId(c)) if !c.as_str().trim().is_empty() => Some(c.as_str().to_owned()),
+            Some(Variant::Content(c)) => c.as_uri().filter(|u| !u.trim().is_empty()).map(str::to_owned),
+            Some(Variant::String(s)) if !s.trim().is_empty() => Some(s),
+            _ => None,
+        })?;
     if id.trim().is_empty() {
         return None;
     }
@@ -221,11 +223,21 @@ pub fn settings(
                 .find_child(d.dom.root_ref(), "SoundService")
                 .unwrap_or_else(Ref::none);
             let scale = number(d, service, "RolloffScale", 1.);
+            let min_dist = if d.prop(r, "RollOffMinDistance").is_some() {
+                number(d, r, "RollOffMinDistance", 10.)
+            } else {
+                number(d, r, "EmitterSize", 10.)
+            };
+            let max_dist = if d.prop(r, "RollOffMaxDistance").is_some() {
+                number(d, r, "RollOffMaxDistance", 10000.)
+            } else {
+                number(d, r, "MaxDistance", 10000.)
+            };
             s.gain = rolloff(
                 scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
                 distance,
-                number(d, r, "RollOffMinDistance", 10.),
-                number(d, r, "RollOffMaxDistance", 10000.),
+                min_dist,
+                max_dist,
                 scale,
             );
             s.pan = Some(delta.normalize_or_zero().dot(right));
@@ -312,5 +324,26 @@ mod tests {
             )),
         );
         assert_eq!(s.gain, 1.);
+    }
+
+    #[test]
+    fn non_spatial_2d_sounds_and_audio_content_fallback() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ss = d.dom.insert(root, InstanceBuilder::new("SoundService"));
+        let lobby = d.dom.insert(
+            ss,
+            InstanceBuilder::new("Sound")
+                .with_property("AudioContent", rbx_dom_weak::types::Content::from_uri("rbxassetid://12345"))
+                .with_property("PlayOnRemove", true),
+        );
+        // 2D sound in SoundService must not attenuate even when camera is far away.
+        let (_, s) = settings(&d, lobby, Vec3::new(99999., 0., 0.), Vec3::X, None);
+        assert_eq!(s.gain, 1.0);
+        assert_eq!(s.pan, None);
+
+        // PlayOnRemove must resolve AudioContent when SoundId is absent.
+        let removed = on_remove(&d, lobby, None).expect("removed sound");
+        assert_eq!(removed.id, "rbxassetid://12345");
     }
 }

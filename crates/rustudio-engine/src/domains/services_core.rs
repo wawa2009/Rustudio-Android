@@ -440,12 +440,24 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         // No Roblox play session behind a local Play (estimate: empty).
         "GetPlaySessionId" => Ok(MultiValue::from_iter([Value::String(lua.create_string("")?)])),
-        // Studio's client answers the platform Studio runs on; rustudio
-        // answers Windows off macOS, the platform whose Studio it follows
-        // elsewhere (estimate).
+        // Platform the engine is running on.
         "GetPlatform" => {
-            let platform = if cfg!(target_os = "macos") { 1 } else { 0 };
-            Ok(MultiValue::from_iter([super::enum_val(lua, "Platform", platform)?]))
+            let name = if cfg!(target_os = "android") {
+                "Android"
+            } else if cfg!(target_os = "ios") {
+                "IOS"
+            } else if cfg!(target_os = "macos") {
+                "OSX"
+            } else if cfg!(target_os = "linux") {
+                "Linux"
+            } else {
+                "Windows"
+            };
+            let v = match LEnumItem::from_name("Platform", name) {
+                Some(e) => crate::ltypes::enum_value(lua, e)?,
+                None => super::enum_val(lua, "Platform", 0)?,
+            };
+            Ok(MultiValue::from_iter([v]))
         }
         // The app's notification types by name. Only the two Roblox's own
         // test double (Modules/TestHelpers/MockGuiService.lua) lists are known.

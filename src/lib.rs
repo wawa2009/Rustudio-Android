@@ -1495,7 +1495,8 @@ pub fn run() -> eframe::Result<()> {
     if std::env::var_os("RUSTUDIO_CONTROL").is_some() {
         viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
     }
-    let wgpu_options = offscreen::wgpu_options_with(bench_mode && !(bench_vsync && harness.run.bench.is_some()), wgpu_setup);
+    let no_vsync = bench_mode && !(bench_vsync && harness.run.bench.is_some());
+    let wgpu_options = offscreen::wgpu_options_with(no_vsync, wgpu_setup);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];

@@ -607,27 +607,44 @@ methods["UserInputService.GetUserCFrame"] = function(_, t)
     return CFrame.new()
 end
 methods["UserInputService.RecenterUserHeadCFrame"] = function() end
--- No accelerometer or gyroscope (Studio's warnings, an empty InputObject).
-methods["UserInputService.GetDeviceAcceleration"] = function()
+-- Motion sensors: return live Android sensor readings via library.luau when
+-- hardware sensors are available; otherwise warn and return an empty InputObject.
+local lib_get_acc = LM.GetDeviceAcceleration
+local lib_get_grav = LM.GetDeviceGravity
+local lib_get_rot = LM.GetDeviceRotation
+methods["UserInputService.GetDeviceAcceleration"] = function(self)
+    local uis = svc("UserInputService")
+    if uis and uis.AccelerometerEnabled and __rs_device_sensors and __rs_device_sensors() ~= nil and lib_get_acc then
+        return lib_get_acc(self)
+    end
     log("warn", "Trying to get acceleration data on a device without a accelerometer.")
     return input_object({ UserInputType = Enum.UserInputType.Accelerometer, UserInputState = Enum.UserInputState.Change })
 end
-LM.GetDeviceGravity = function()
+LM.GetDeviceGravity = function(self)
+    local uis = svc("UserInputService")
+    if uis and uis.AccelerometerEnabled and __rs_device_sensors and __rs_device_sensors() ~= nil and lib_get_grav then
+        return lib_get_grav(self)
+    end
     log("warn", "Trying to get gravity data on a device without a accelerometer.")
     return input_object({ UserInputType = Enum.UserInputType.Accelerometer, UserInputState = Enum.UserInputState.Change })
 end
-LM.GetDeviceRotation = function()
+LM.GetDeviceRotation = function(self)
+    local uis = svc("UserInputService")
+    if uis and uis.GyroscopeEnabled and __rs_device_sensors and __rs_device_sensors() ~= nil and lib_get_rot then
+        return lib_get_rot(self)
+    end
     log("warn", "Trying to get rotation data on a device without a gyroscope.")
     return input_object({ UserInputType = Enum.UserInputType.Gyro, UserInputState = Enum.UserInputState.Change }), CFrame.new()
 end
 methods["UserInputService.GetMouseButtonsPressed"] = function()
     local b1, b2, b3 = G.buttons()
     local _, _, mx, my = G.view()
+    local inset_y = G.topbar_off() and 0 or G.topbar_inset().Max.Y
     local out = {}
     for i, down in { b1, b2, b3 } do
         if down then
             table.insert(out, input_object({ UserInputType = Enum.UserInputType["MouseButton" .. i],
-                UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(mx, my - 58, 0) }))
+                UserInputState = Enum.UserInputState.Begin, Position = Vector3.new(mx, my - inset_y, 0) }))
         end
     end
     return out
@@ -3620,6 +3637,7 @@ get["BillboardGui.CurrentDistance"] = function(b)
     local a = b.Adornee or b.Parent
     local pos
     if isa(a, "BasePart") then pos = a.Position
+    elseif isa(a, "Bone") then pos = a.TransformedWorldCFrame.Position
     elseif isa(a, "Attachment") then pos = a.WorldPosition
     elseif isa(a, "Model") then
         local okp, piv = pcall(function() return a:GetPivot() end)
@@ -3704,6 +3722,7 @@ local holds = {}
 local function prompt_pos(p)
     local a = p.Parent
     if isa(a, "BasePart") then return a.Position end
+    if isa(a, "Bone") then return a.TransformedWorldCFrame.Position end
     if isa(a, "Attachment") then return a.WorldPosition end
     if isa(a, "Model") then
         local ok, piv = pcall(function() return a:GetPivot() end)

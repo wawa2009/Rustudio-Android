@@ -330,27 +330,44 @@ impl Editor {
             self.explorer.focused = panel.contains(p);
         }
         // During Play: which DataModel to inspect.
-        if let Some(showing) = self.game
+        if self
+            .game
             .play
             .as_ref()
-            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-            .map(|p| p.showing)
+            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
         {
-            use rustudio_engine::runtime::Side;
-            let mut pick = showing;
-            ui.horizontal(|ui| {
+            use rustudio_player::PlayViewTarget;
+            let current = self.game.play_view_target().unwrap_or(PlayViewTarget::Client(0));
+            let client_count = self.game.play_client_count().max(1);
+            let mut pick = current;
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("View").small().color(pal.text_muted));
                 let r = ui
-                    .selectable_value(&mut pick, Side::Server, "Server")
+                    .selectable_value(&mut pick, PlayViewTarget::Server, "Server")
                     .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
                 self.ui_rects.insert("view.server", r.rect);
-                let r = ui
-                    .selectable_value(&mut pick, Side::Client, "Client")
-                    .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
-                self.ui_rects.insert("view.client", r.rect);
+                for idx in 0..client_count {
+                    let target = PlayViewTarget::Client(idx);
+                    let label = if client_count <= 1 {
+                        "Client".to_string()
+                    } else {
+                        format!("Client {}", idx + 1)
+                    };
+                    let tip = if client_count <= 1 {
+                        "The client's DataModel: what replicated, plus LocalScript changes".to_string()
+                    } else {
+                        format!("Client {}'s DataModel: what replicated, plus LocalScript changes", idx + 1)
+                    };
+                    let r = ui
+                        .selectable_value(&mut pick, target, label)
+                        .on_hover_text(tip);
+                    if idx == 0 {
+                        self.ui_rects.insert("view.client", r.rect);
+                    }
+                }
             });
-            if pick != showing {
-                self.show_play_side(pick);
+            if pick != current {
+                self.show_play_target(pick);
             }
         }
         ui.horizontal(|ui| {

@@ -276,7 +276,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 Err(rt_err("Querying applied forces is not currently supported."))
             }
         }
-        "GetConstraints" if class == "Attachment" => {
+        "GetConstraints" if doc::is_a(class, "Attachment") => {
             let found = {
                 let w = world(lua).ok()?;
                 let d = w.d();
@@ -293,7 +293,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             };
             list(lua, found).map(Value::Table).and_then(one)
         }
-        "SetAxis" | "SetSecondaryAxis" if class == "Attachment" => (|| {
+        "SetAxis" | "SetSecondaryAxis" if doc::is_a(class, "Attachment") => (|| {
             let v = vec3_arg(args, 1)?;
             let old = xf(world(lua)?.d(), this, "CFrame").map(|x| x.rot).unwrap_or(Mat3::IDENTITY);
             let new = if name == "SetAxis" { with_axis(old, v) } else { with_secondary(old, v) };

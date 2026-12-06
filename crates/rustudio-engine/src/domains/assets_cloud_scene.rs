@@ -255,6 +255,7 @@ const CATEGORIES:&[(&str,usize)]=&[
     ("BindableFunction",5),
     ("RemoteEvent",5),
     ("RemoteFunction",5),
+    ("UnreliableRemoteEvent",5),
     ("Sound",6),
     ("SoundEffect",6),
     ("AudioPlayer",6),

@@ -88,6 +88,24 @@ impl egui::Plugin for VirtualCursorPlugin {
     }
 }
 
+fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
+    if rustudio_engine::touch_input::is_modal_open() {
+        return false;
+    }
+    if ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background) {
+        return false;
+    }
+    let Some((vp_rect, blocked)) = ctx.data(|d| {
+        d.get_temp::<(egui::Rect, Vec<egui::Rect>)>(egui::Id::new("rustudio_vm_viewport_zones"))
+    }) else {
+        return true;
+    };
+    if !vp_rect.is_positive() || !vp_rect.contains(pos) {
+        return false;
+    }
+    !blocked.iter().any(|r| r.contains(pos))
+}
+
 fn paint_virtual_cursor(ctx: &egui::Context) {
     let (active, locked, pos) = {
         let vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,6 +448,26 @@ fn push_key_tap(events: &mut Vec<Event>, key: Key) {
     });
 }
 
+fn push_commit_text(events: &mut Vec<Event>, s: String) {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized == "\n" {
+        push_key_tap(events, Key::Enter);
+    } else if let Some(prefix) = normalized.strip_suffix('\n') {
+        if !prefix.is_empty() {
+            if prefix.contains('\n') || prefix.chars().count() > 8 {
+                events.push(Event::Paste(prefix.to_string()));
+            } else {
+                events.push(Event::Text(prefix.to_string()));
+            }
+        }
+        push_key_tap(events, Key::Enter);
+    } else if normalized.contains('\n') || normalized.chars().count() > 8 {
+        events.push(Event::Paste(normalized));
+    } else {
+        events.push(Event::Text(normalized));
+    }
+}
+
 fn map_android_modifiers(meta: i32) -> Modifiers {
     const META_SHIFT_ON: i32 = 0x0000_0001;
     const META_ALT_ON: i32 = 0x0000_0002;
@@ -554,18 +592,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
     for op in ops {
         match op {
             ImeOp::CommitText(s) => {
-                // Gboard's Enter/Search key sends commitText("\n") on multi-line
-                // InputConnections: emit Key::Enter so single-line search boxes
-                // (Toolbox, Explorer, Properties) submit AND Script Editor gets
-                // normal Enter + Luau auto-indent!
-                if s == "\n" || s == "\r\n" || s == "\r" {
-                    push_key_tap(&mut raw.events, Key::Enter);
-                } else if s.contains('\n') || s.contains('\r') || s.chars().count() > 8 {
-                    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
-                    raw.events.push(Event::Paste(normalized));
-                } else {
-                    raw.events.push(Event::Text(s));
-                }
+                push_commit_text(&mut raw.events, s);
             }
             ImeOp::Delete { before, after } => {
                 for _ in 0..before.clamp(0, 64) {
@@ -823,6 +850,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
 
                 let right_held = (new_buttons & BUTTON_SECONDARY) != 0
                     && (vm.buttons & BUTTON_SECONDARY) != 0;
+                let lock_pos = right_held && vm.locked_look;
 
                 if !is_captured && abs_x >= 0.0 && abs_y >= 0.0 {
                     let mut target = Pos2::new(abs_x / ppp, abs_y / ppp);
@@ -833,14 +861,14 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
                         raw.events.push(Event::MouseMoved(raw_delta));
                     }
-                    if !right_held && !vm.cursor_hidden && (target != vm.pos || ui_delta.x != 0.0 || ui_delta.y != 0.0) {
+                    if !lock_pos && !vm.cursor_hidden && (target != vm.pos || ui_delta.x != 0.0 || ui_delta.y != 0.0) {
                         vm.pos = target;
                         vm.drag_pos = vm.pos;
                         raw.events.push(Event::PointerMoved(vm.pos));
                     }
                 } else if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
                     raw.events.push(Event::MouseMoved(raw_delta));
-                    if !right_held && !vm.cursor_hidden {
+                    if !lock_pos && !vm.cursor_hidden {
                         vm.pos += ui_delta;
                         if screen_rect.is_positive() {
                             vm.pos.x = vm.pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
@@ -849,9 +877,6 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                         vm.drag_pos = vm.pos;
                         raw.events.push(Event::PointerMoved(vm.pos));
                     }
-                    // When right_held or cursor_hidden (camera orbit / FPS LockCenter):
-                    // keep vm.pos and egui's pointer strictly locked at anchor while
-                    // Event::MouseMoved(delta) feeds raw_mouse_delta() for infinite 360 look.
                 }
 
                 let prev_buttons = vm.buttons;
@@ -880,9 +905,10 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                 continue;
                             }
                             if mask == BUTTON_SECONDARY && now {
-                                vm.right_press_pos = Some(vm.pos);
+                                let can_lock = is_over_unobstructed_viewport(ctx, vm.pos);
+                                vm.right_press_pos = can_lock.then_some(vm.pos);
                                 vm.drag_pos = vm.pos;
-                                vm.locked_look = true;
+                                vm.locked_look = can_lock;
                             }
                             let event_pos = vm.pos;
                             raw.events.push(Event::PointerMoved(event_pos));
@@ -911,4 +937,38 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         }
     }
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_text_trailing_newline_emits_text_and_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "tree\n".to_string());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Event::Text("tree".to_string()));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[2], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
+
+    #[test]
+    fn commit_text_trailing_cr_long_prefix_emits_paste_and_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "medieval castle\r".to_string());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Event::Paste("medieval castle".to_string()));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[2], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
+
+    #[test]
+    fn commit_text_only_newline_emits_only_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "\r\n".to_string());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
 }

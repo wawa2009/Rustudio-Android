@@ -44,6 +44,7 @@ pub struct RepMap {
     /// Server → client remote calls waiting for the replication sent
     /// before them (Roblox keeps remotes and replication in one order).
     held: VecDeque<(u64, RemoteMsg)>,
+    unreliable_remotes: HashSet<Ref>,
     /// Client Ref properties whose server target hasn't reached the client
     /// yet: server target -> (client instance, property).
     pending_refs: HashMap<Ref, Vec<(Ref, String)>>,
@@ -164,6 +165,7 @@ impl RepMap {
         self.revision += 1;
         if let Some(s) = self.c2s.remove(&c) {
             self.s2c.remove(&s);
+            self.unreliable_remotes.remove(&s);
             if let Some(state) = &mut self.streaming {
                 state.part_mapping_changed(s);
             }
@@ -225,11 +227,15 @@ impl RepMap {
         if self.queue.is_empty() && self.held.is_empty() {
             return msgs;
         }
+        let mut out = Vec::new();
         for m in msgs {
-            self.held.push_back((self.seq, m));
+            if self.unreliable_remotes.contains(&m.inst) {
+                out.push(m);
+            } else {
+                self.held.push_back((self.seq, m));
+            }
         }
         let first_waiting = self.queue.front().map(|p| p.seq);
-        let mut out = Vec::new();
         while let Some((seq, _)) = self.held.front() {
             if first_waiting.is_some_and(|w| w <= *seq) {
                 break;
@@ -338,6 +344,9 @@ fn copy_one(
         dst.insert(parent, builder)
     };
     map.link(r, c);
+    if i.class == "UnreliableRemoteEvent" {
+        map.unreliable_remotes.insert(r);
+    }
     created.push(c);
     Some(c)
 }
@@ -670,6 +679,9 @@ fn arrive(
             builder_of(&server.dom, r).map(|b| {
                 let c = w.dm().dom.insert(Ref::none(), b);
                 map.link(r, c);
+                if server.dom.get_by_ref(r).is_some_and(|i| i.class == "UnreliableRemoteEvent") {
+                    map.unreliable_remotes.insert(r);
+                }
                 created.push(c);
                 c
             })
@@ -1337,7 +1349,7 @@ mod tests {
         }
         c.dispatch();
         assert!(map.backlog() > 0, "2461 instances don't fit a 0.3 ms budget");
-        let msg = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let msg = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![], target: None };
         assert!(map.gate_remotes(vec![msg]).is_empty(), "a remote waits for the replication before it");
         while map.backlog() > 0 && frames < 10_000 {
             frames += 1;
@@ -1411,7 +1423,7 @@ mod tests {
             assert_eq!(read(1), Some(value(10.0)));
             assert_eq!(read(35), Some(value(0.0)));
         }
-        let remote = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let remote = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![], target: None };
         assert!(map.gate_remotes(vec![remote]).is_empty());
 
         d.dom.get_by_ref_mut(parts[35]).unwrap().properties.insert(ustr("CFrame"), value(20.0));

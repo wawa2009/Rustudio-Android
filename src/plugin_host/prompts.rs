@@ -302,13 +302,14 @@ fn asset_config_ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
                     ui.horizontal(|ui| {
                         let ok = !cfg.title.trim().is_empty();
                         if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
-                            let bytes = doc.encode(&cfg.sel, false).unwrap_or_default();
+                            let cloned = crate::studio_panels::anim_editor::build_publish_dom(doc, &cfg.sel);
+                            let doc_dir = doc.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
                             let is_anim = cfg.sel.iter().any(|&r| doc.class_of(r).as_deref() == Some("KeyframeSequence"));
                             let (title, desc) = (cfg.title.clone(), cfg.description.clone());
                             let (tx, rx) = std::sync::mpsc::channel();
                             let ctx2 = ctx.clone();
                             let _ = std::thread::Builder::new().name("save-to-roblox".into()).spawn(move || {
-                                let r = upload_model(&title, &desc, &bytes, is_anim);
+                                let r = upload_model_dom(&title, &desc, cloned, doc_dir.as_deref(), is_anim);
                                 let _ = tx.send(r);
                                 ctx2.request_repaint();
                             });
@@ -328,7 +329,22 @@ fn asset_config_ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
 
 /// The upload itself (multipart `request` + `fileContent`, then the
 /// operation is polled). Not run by any check: it publishes to the account.
-fn upload_model(title: &str, description: &str, rbxm: &[u8], is_anim: bool) -> Result<u64, String> {
+pub(crate) fn encode_save_to_roblox_rbxm(
+    doc: &rustudio_core::doc::Document,
+    refs: &[rbx_dom_weak::types::Ref],
+) -> Result<Vec<u8>, String> {
+    let (mut dom, roots) = crate::studio_panels::anim_editor::build_publish_dom(doc, refs)?;
+    crate::studio_panels::anim_editor::serialize_publish_dom(&mut dom, &roots)
+}
+
+fn upload_model_dom(
+    title: &str,
+    description: &str,
+    cloned: Result<(rbx_dom_weak::WeakDom, Vec<rbx_dom_weak::types::Ref>), String>,
+    doc_dir: Option<&std::path::Path>,
+    is_anim: bool,
+) -> Result<u64, String> {
+    let (mut dom, roots) = cloned?;
     let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
     let c = rustudio_account::Client::open(config).map_err(|e| e.describe())?;
     let api = rustudio_account::cloud::CloudApi::new(
@@ -336,8 +352,16 @@ fn upload_model(title: &str, description: &str, rbxm: &[u8], is_anim: bool) -> R
         rustudio_account::cloud::Endpoints::default(),
         None,
     );
+    if !is_anim {
+        let (_, warnings) =
+            crate::cloud_ui::materialize_local_assets_for_publish_with_dir(&api, None, &mut dom, doc_dir);
+        for warn in warnings {
+            log::warn!("{warn}");
+        }
+    }
+    let rbxm = crate::studio_panels::anim_editor::serialize_publish_dom(&mut dom, &roots)?;
     let asset_type = if is_anim { "Animation" } else { "Model" };
-    api.upload_asset(asset_type, title, description, None, "asset.rbxm", "model/x-rbxm", rbxm)
+    api.upload_asset(asset_type, title, description, None, "asset.rbxm", "model/x-rbxm", &rbxm)
         .map_err(|e| e.0)
 }
 
@@ -532,4 +556,40 @@ pub fn obj_text(doc: &rustudio_core::doc::Document, refs: &[rbx_dom_weak::types:
         }
     }
     out
+}
+
+#[cfg(test)]
+mod save_to_roblox_tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    #[test]
+    fn save_to_roblox_strips_package_link_descendants() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("ExportedModel"));
+        dom.insert(model, InstanceBuilder::new("Part").with_name("Body"));
+        dom.insert(model, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+        let folder = dom.insert(model, InstanceBuilder::new("Folder").with_name("Nested"));
+        dom.insert(folder, InstanceBuilder::new("PackageLink").with_name("NestedPackageLink"));
+        dom.insert(folder, InstanceBuilder::new("Script").with_name("MainScript"));
+
+        let doc = rustudio_core::doc::Document::from_play_dom(dom, String::new());
+        let bytes = encode_save_to_roblox_rbxm(&doc, &[model]).expect("encode model without PackageLink");
+        let decoded = rbx_binary::from_reader(bytes.as_slice()).expect("decode serialized .rbxm");
+
+        let mut classes = Vec::new();
+        let mut stack = vec![decoded.root_ref()];
+        while let Some(r) = stack.pop() {
+            if let Some(inst) = decoded.get_by_ref(r) {
+                classes.push(inst.class.as_str().to_string());
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        assert!(!classes.iter().any(|c| c == "PackageLink"));
+        assert!(classes.iter().any(|c| c == "Model"));
+        assert!(classes.iter().any(|c| c == "Part"));
+        assert!(classes.iter().any(|c| c == "Script"));
+    }
 }

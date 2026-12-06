@@ -51,7 +51,7 @@ struct ClOut {
 fn vs_clouds(@builtin(vertex_index) i: u32) -> ClOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     var o: ClOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 1e-5, 1.0);
+    o.pos = vec4<f32>(p * 2.0 - 1.0, CL_SKY_Z, 1.0);
     return o;
 }
 
@@ -94,11 +94,14 @@ fn cl_field(p: vec3<f32>, lod: f32) -> vec2<f32> {
     q.x = p.x + cu.dir_dist.w * 39.0625;
     let dens = cu.cdq.y * clamp(1.0 + 0.001 * (6000.0 - g.cam_pos.y), 0.0, 1.0);
     let m = mix(vec2<f32>(0.15, 0.07), vec2<f32>(0.075, 0.05), vec2<f32>(dens));
-    let det = vec2<f32>(cu.detail.x, 0.35 * cu.detail.x) * (vec2<f32>(
-        textureSampleLevel(cl_detail, cl_rep, q * (0.5 * cu.detail.y) + adv * m.x, lod).x,
-        textureSampleLevel(cl_detail, cl_rep, q * (2.0 * cu.detail.y) + adv * m.y, lod).x) * 2.0 - vec2<f32>(1.0));
+    let d1 = textureSampleLevel(cl_detail, cl_rep, q * (0.5 * cu.detail.y) + adv * m.x, lod).x * 2.0 - 1.0;
+    var d2 = 0.0;
+    if (lod < 1.25) {
+        d2 = textureSampleLevel(cl_detail, cl_rep, q * (2.0 * cu.detail.y) + adv * m.y, lod).x * 2.0 - 1.0;
+    }
+    let det = cu.detail.x * (d1 + 0.35 * d2);
     let d = textureSampleLevel(cl_dist, cl_dist_s, ((p + adv * 0.75) * vec3<f32>(0.03125, 1.0, 0.03125)).xzy, lod).x;
-    return vec2<f32>(d + (det.x + det.y), dens);
+    return vec2<f32>(d + det, dens);
 }
 
 /// CloudsBsmFS: the Beer shadow map, 512² over the 32 km tile. Toward the
@@ -320,7 +323,12 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
         discard;
     }
     let uv = in.pos.xy * cu.full.zw;
-    let c = cl_tent(uv, cu.full.zw);
+    var c: vec4<f32>;
+    if (CL_FAST_COMP) {
+        c = textureSampleLevel(cl_in, cl_clamp, uv, 0.0);
+    } else {
+        c = cl_tent(uv, cu.full.zw);
+    }
     if (!(c.w > 0.12)) {
         discard;
     }

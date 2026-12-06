@@ -1402,6 +1402,10 @@ pub struct Physics {
     /// the joints made for them (physics_joints.rs).
     joint_cons: HashSet<Ref>,
     live_joints: HashMap<Ref, joints::LiveJoint>,
+    /// Whether `sv.contacts.no_collide` needs rebuilding in `apply_joints`.
+    pub(super) no_collide_dirty: bool,
+    /// Last `(dyn_version, bodies.len(), colliders.len(), seat_sig)` used for `no_collide`.
+    pub(super) no_collide_sig: (u64, usize, usize, u64),
     /// The fixed body anchored constraint ends hang on.
     ground: Option<rp::RigidBodyHandle>,
     /// Bodies that carry mover forces from the last step (reset each step).
@@ -1457,6 +1461,23 @@ pub struct Physics {
     env_hurried: bool,
     /// 60 Hz frames since the environment last stepped a tick.
     env_starved: u32,
+    /// VehicleSeats currently under Workspace (O(1) skip in `apply_vehicle_seats`).
+    vehicle_seats: HashSet<Ref>,
+    /// Reusable per-frame scratch buffers to avoid hot-loop heap allocations.
+    scratch_edited: HashSet<Ref>,
+    scratch_edited_trees: HashSet<Ref>,
+    scratch_skip_bodies: HashSet<rp::RigidBodyHandle>,
+    scratch_moved: Vec<Ref>,
+    scratch_movers: HashSet<Ref>,
+    scratch_attachments: HashSet<Ref>,
+    scratch_fc_changed: Vec<Ref>,
+    scratch_fc_trees: Vec<Ref>,
+    scratch_fc_collide: Vec<Ref>,
+    scratch_fc_seen: HashSet<Ref>,
+    scratch_mover_out: Vec<(rp::RigidBodyHandle, Vec3, Vec3)>,
+    scratch_mover_states: HashMap<rp::RigidBodyHandle, BodyState>,
+    scratch_mover_totals: HashMap<rp::RigidBodyHandle, Vec3>,
+    scratch_mover_push: HashMap<rp::RigidBodyHandle, (Vec3, Vec3)>,
 }
 
 /// Environment ticks owed at most (Play's 1/15 s game-step cap); older ones are lost, as a
@@ -1621,6 +1642,8 @@ impl Physics {
             ropes: HashSet::default(),
             joint_cons: HashSet::default(),
             live_joints: HashMap::default(),
+            no_collide_dirty: true,
+            no_collide_sig: (0, 0, 0, 0),
             ground: None,
             pushed: HashSet::default(),
             pushed_last: HashMap::default(),
@@ -1646,6 +1669,21 @@ impl Physics {
             env_owed: 0,
             env_hurried: false,
             env_starved: 0,
+            vehicle_seats: HashSet::default(),
+            scratch_edited: HashSet::default(),
+            scratch_edited_trees: HashSet::default(),
+            scratch_skip_bodies: HashSet::default(),
+            scratch_moved: Vec::new(),
+            scratch_movers: HashSet::default(),
+            scratch_attachments: HashSet::default(),
+            scratch_fc_changed: Vec::new(),
+            scratch_fc_trees: Vec::new(),
+            scratch_fc_collide: Vec::new(),
+            scratch_fc_seen: HashSet::default(),
+            scratch_mover_out: Vec::new(),
+            scratch_mover_states: HashMap::default(),
+            scratch_mover_totals: HashMap::default(),
+            scratch_mover_push: HashMap::default(),
         };
         p.skip = skip;
         // Start reading the journal from here.
@@ -1698,6 +1736,8 @@ impl Physics {
         self.ropes.clear();
         self.joint_cons.clear();
         self.live_joints.clear();
+        self.no_collide_dirty = true;
+        self.vehicle_seats.clear();
         self.ground = None;
         self.pushed.clear();
         self.terrain_chunk_colliders.clear();
@@ -1726,7 +1766,12 @@ impl Physics {
                 && doc::is_a(&i.class, "BasePart")
                 && !self.skip.contains(&r)
             {
+                if i.class == "VehicleSeat" {
+                    self.vehicle_seats.insert(r);
+                }
                 seeds.insert(r);
+            } else if i.class == "VehicleSeat" {
+                self.vehicle_seats.insert(r);
             }
         }
         if let Some(sv) = self.studio.as_mut() {
@@ -1827,6 +1872,7 @@ impl Physics {
             sv.support_changed(pb.collider);
         }
         self.world.remove_collider(pb.collider);
+        self.no_collide_dirty = true;
         if let Some(id) = pb.asm {
             self.dyn_version += 1;
             if let Some(a) = self.asms.get_mut(&id) {
@@ -1966,6 +2012,7 @@ impl Physics {
                 let c = self
                     .world
                     .insert_collider(b.position(pose(xf) * offset), None);
+                self.no_collide_dirty = true;
                 self.register_collider(c, *r);
                 if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                     sv.note_collider(c, *r, co.shape());
@@ -2097,6 +2144,7 @@ impl Physics {
             let c = self
                 .world
                 .insert_collider(b.position(local * offset), Some(body));
+            self.no_collide_dirty = true;
             self.register_collider(c, *r);
             if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                 sv.note_collider(c, *r, co.shape());
@@ -2175,33 +2223,36 @@ impl Physics {
     /// compares every part instead of dropping the batch.
     pub fn follow_client(&mut self, server: &Document, client: &mut Document, c2s: &rustudio_core::RefMap) {
         let _b = rustudio_core::bench::scope("ps_follow_client");
+        let marks = client.marks_for(doc::Reader::ClientPhysics);
+        if matches!(&marks, doc::Marks::Some(m) if m.is_empty()) {
+            return;
+        }
         let cframe = ustr("CFrame");
         let size = ustr("Size");
         let can_collide = ustr("CanCollide");
-        let mut trees: Vec<Ref> = Vec::new();
-        let mut collide: Vec<Ref> = Vec::new();
+        let mut trees = std::mem::take(&mut self.scratch_fc_trees);
+        trees.clear();
+        let mut collide = std::mem::take(&mut self.scratch_fc_collide);
+        collide.clear();
+        let mut changed = std::mem::take(&mut self.scratch_fc_changed);
+        changed.clear();
         let mut all = false;
-        let changed: Vec<Ref> = match client.marks_for(doc::Reader::ClientPhysics) {
+        match marks {
             doc::Marks::All => {
                 all = true;
-                c2s.keys().copied().collect()
+                changed.extend(c2s.keys().copied());
             }
-            doc::Marks::Some(marks) => marks
-                .into_iter()
-                .filter_map(|m| match m {
-                    doc::Mark::Prop(c, name) if name == cframe || name == size => Some(c),
-                    doc::Mark::Prop(c, name) if name == can_collide => {
-                        collide.push(c);
-                        None
+            doc::Marks::Some(marks) => {
+                for m in marks {
+                    match m {
+                        doc::Mark::Prop(c, name) if name == cframe || name == size => changed.push(c),
+                        doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+                        doc::Mark::Tree(c) => trees.push(c),
+                        _ => {}
                     }
-                    doc::Mark::Tree(c) => {
-                        trees.push(c);
-                        None
-                    }
-                    _ => None,
-                })
-                .collect(),
-        };
+                }
+            }
+        }
         // RUSTUDIO_SOLVER=studio: replicated parts the client took out of its Workspace
         // (physics_client_link.rs).
         if self.studio.is_some() && !client_link::off() && (all || !trees.is_empty()) {
@@ -2214,15 +2265,16 @@ impl Physics {
             if all {
                 self.link.nocollide.clear();
             }
-            for c in collide {
+            for &c in &collide {
                 if let Some(&s) = c2s.get(&c) {
                     self.link_note_collide(server, client, c, s);
                 }
             }
         }
-        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut seen = std::mem::take(&mut self.scratch_fc_seen);
+        seen.clear();
         let mut resized: HashSet<Ref> = HashSet::default();
-        for c in changed {
+        for &c in &changed {
             let Some(&s) = c2s.get(&c) else { continue };
             let override_size = self.client_over.get(&s).map(|(_, size)| *size);
             if self.server_moved.contains(&s) && override_size.is_none() {
@@ -2296,6 +2348,14 @@ impl Physics {
                 self.build(server, ws, resized);
             }
         }
+        trees.clear();
+        collide.clear();
+        changed.clear();
+        seen.clear();
+        self.scratch_fc_trees = trees;
+        self.scratch_fc_collide = collide;
+        self.scratch_fc_changed = changed;
+        self.scratch_fc_seen = seen;
     }
 
     /// A collider placed where the client has its part stays out of the
@@ -2362,7 +2422,8 @@ impl Physics {
             return;
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
-        let mut moved: Vec<Ref> = Vec::new();
+        let mut moved = std::mem::take(&mut self.scratch_moved);
+        moved.clear();
         let cframe = ustr("CFrame");
         let structural = |n: &str| {
             matches!(
@@ -2393,8 +2454,10 @@ impl Physics {
             )
         };
         // Movers to re-read, attachments that moved between parts, terrain.
-        let mut movers: HashSet<Ref> = HashSet::default();
-        let mut attachments: HashSet<Ref> = HashSet::default();
+        let mut movers = std::mem::take(&mut self.scratch_movers);
+        movers.clear();
+        let mut attachments = std::mem::take(&mut self.scratch_attachments);
+        attachments.clear();
         let mut terrain = false;
         // Queued refs lost their property names: re-check them all ways.
         for r in &seeds {
@@ -2422,6 +2485,12 @@ impl Physics {
                         terrain = true;
                     }
                     if structural(name.as_str()) {
+                        if matches!(name.as_str(), "Enabled" | "Part0" | "Part1")
+                            && (self.joint_cons.contains(&r)
+                                || doc.class_of(r).is_some_and(|c| c == "NoCollisionConstraint"))
+                        {
+                            self.no_collide_dirty = true;
+                        }
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
@@ -2455,7 +2524,7 @@ impl Physics {
                 }
             }
         }
-        for r in movers {
+        for r in movers.drain() {
             // A mover that changed (or appeared, or went) wakes the body it
             // pushes: apply_movers no longer wakes bodies every step, so a
             // sleeping assembly would otherwise ignore e.g. a script's new
@@ -2495,7 +2564,7 @@ impl Physics {
                 rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
                 self.build(doc, ws, seeds.clone());
             }
-            for r in moved {
+            for &r in &moved {
                 self.server_moved.insert(r);
                 if seeds.contains(&r) {
                     continue;
@@ -2504,6 +2573,11 @@ impl Physics {
                 self.teleport(r, &xf);
             }
         }
+        moved.clear();
+        attachments.clear();
+        self.scratch_moved = moved;
+        self.scratch_movers = movers;
+        self.scratch_attachments = attachments;
         self.sync_fluid_forces(doc);
     }
 
@@ -2521,7 +2595,12 @@ impl Physics {
         if class.is_some_and(|c| c == "RopeConstraint" || c == "RodConstraint") {
             self.ropes.insert(r);
         } else if class.is_some_and(|c| joints::is_joint_constraint(&c)) {
+            if class.is_some_and(|c| c == "NoCollisionConstraint") {
+                self.no_collide_dirty = true;
+            }
             self.joint_cons.insert(r);
+        } else if class.is_none() && self.joint_cons.contains(&r) {
+            self.no_collide_dirty = true;
         }
         if self.movers.contains_key(&r) || class.is_some_and(|c| is_mover_class(&c)) {
             movers.insert(r);
@@ -2529,6 +2608,11 @@ impl Physics {
         // Removed instances have no class any more: they may be attachments.
         if class.is_none_or(|c| c == "Attachment" || c == "Bone") {
             attachments.insert(r);
+        }
+        if class.is_some_and(|c| c == "VehicleSeat") {
+            self.vehicle_seats.insert(r);
+        } else if class.is_none() {
+            self.vehicle_seats.remove(&r);
         }
         if Some(r) == self.terrain || class.is_some_and(|c| c == "Terrain") {
             *terrain = true;
@@ -3250,18 +3334,24 @@ impl Physics {
         for t in self.lv_track.values_mut() {
             t.live = false;
         }
-        let Some(doc) = doc.filter(|_| !self.movers.is_empty() || !self.hums.foreign.is_empty()) else {
+        // RUSTUDIO_SOLVER=studio: every mover class is the solver's (rows, a Solver::Force
+        // item, or a JOINT Open hook): studio_constraints.
+        let studio = self.studio.is_some();
+        let has_work = (!studio && !self.movers.is_empty()) || !self.hums.foreign.is_empty();
+        let Some(doc) = doc.filter(|_| has_work) else {
             self.lv_track.clear();
+            if !has_work {
+                self.pushed_last.clear();
+            }
             return;
         };
         let h = self.world.integration_parameters.dt;
         let g = gv(self.world.gravity);
-        let mut out: Vec<(rp::RigidBodyHandle, Vec3, Vec3)> = Vec::new();
-        let mut states: HashMap<rp::RigidBodyHandle, BodyState> = HashMap::default();
+        let mut out = std::mem::take(&mut self.scratch_mover_out);
+        out.clear();
+        let mut states = std::mem::take(&mut self.scratch_mover_states);
+        states.clear();
         let mut lv_axes: HashMap<rp::RigidBodyHandle, Vec<Vec3>> = HashMap::default();
-        // RUSTUDIO_SOLVER=studio: every mover class is the solver's (rows, a Solver::Force
-        // item, or a JOINT Open hook): studio_constraints.
-        let studio = self.studio.is_some();
         // (A client-owned assembly's movers too: their connectors are built from the
         // client's document, physics_joints.rs `studio_constraints`.)
         for m in self.movers.values().filter(|_| !studio).chain(self.hums.foreign.values()) {
@@ -3309,40 +3399,44 @@ impl Physics {
         }
         // Unlimited LinearVelocity: last step's friction loss made up, and
         // the velocity the push should give recorded for after the step.
-        let mut totals: HashMap<rp::RigidBodyHandle, Vec3> = HashMap::default();
-        for (body, f, _) in &out {
-            *totals.entry(*body).or_default() += *f;
-        }
-        for (body, list) in lv_axes {
-            let Some(st) = states.get(&body) else { continue };
-            let mut axes = [Vec3::ZERO; 3];
-            let mut n = 0;
-            for a in list {
-                let mut a = a;
-                for b in &axes[..n] {
-                    a -= *b * b.dot(a);
-                }
-                if n < 3 && a.length_squared() > 1e-6 {
-                    axes[n] = a.normalize();
-                    n += 1;
-                }
+        let mut totals = std::mem::take(&mut self.scratch_mover_totals);
+        totals.clear();
+        if !lv_axes.is_empty() {
+            for (body, f, _) in &out {
+                *totals.entry(*body).or_default() += *f;
             }
-            let t = self.lv_track.entry(body).or_default();
-            let make_up = if t.n == n { t.make_up } else { Vec3::ZERO };
-            let f_make_up = st.mass * make_up / h;
-            out.push((body, f_make_up, Vec3::ZERO));
-            let total = totals.get(&body).copied().unwrap_or(Vec3::ZERO) + f_make_up;
-            *t = LvTrack {
-                axes,
-                n,
-                v_pred: st.v + (total / st.mass + g) * h,
-                make_up,
-                live: true,
-            };
+            for (body, list) in lv_axes {
+                let Some(st) = states.get(&body) else { continue };
+                let mut axes = [Vec3::ZERO; 3];
+                let mut n = 0;
+                for a in list {
+                    let mut a = a;
+                    for b in &axes[..n] {
+                        a -= *b * b.dot(a);
+                    }
+                    if n < 3 && a.length_squared() > 1e-6 {
+                        axes[n] = a.normalize();
+                        n += 1;
+                    }
+                }
+                let t = self.lv_track.entry(body).or_default();
+                let make_up = if t.n == n { t.make_up } else { Vec3::ZERO };
+                let f_make_up = st.mass * make_up / h;
+                out.push((body, f_make_up, Vec3::ZERO));
+                let total = totals.get(&body).copied().unwrap_or(Vec3::ZERO) + f_make_up;
+                *t = LvTrack {
+                    axes,
+                    n,
+                    v_pred: st.v + (total / st.mass + g) * h,
+                    make_up,
+                    live: true,
+                };
+            }
         }
         self.lv_track.retain(|_, t| t.live);
         // Each body's total push this step.
-        let mut push: HashMap<rp::RigidBodyHandle, (Vec3, Vec3)> = HashMap::default();
+        let mut push = std::mem::take(&mut self.scratch_mover_push);
+        push.clear();
         for (body, f, t) in &out {
             let e = push.entry(*body).or_default();
             e.0 += *f;
@@ -3353,7 +3447,7 @@ impl Physics {
         let changed = |now: Vec3, was: Vec3, floor: f32| (now - was).length() > 0.01 * now.length().max(was.length()) + floor;
         let gravity = self.gravity;
         let last = std::mem::take(&mut self.pushed_last);
-        for (body, (f, t)) in push {
+        for (body, (f, t)) in push.drain() {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 let floor = 1e-3 * b.mass() * gravity + 1e-3;
                 // A steady push doesn't keep its assembly awake: Studio lets a
@@ -3371,6 +3465,13 @@ impl Physics {
                 self.pushed.insert(body);
             }
         }
+        out.clear();
+        states.clear();
+        totals.clear();
+        self.scratch_mover_out = out;
+        self.scratch_mover_states = states;
+        self.scratch_mover_totals = totals;
+        self.scratch_mover_push = push;
     }
 
     /// A script set a part's CFrame: move its collider, or its whole assembly.
@@ -3599,6 +3700,13 @@ impl Physics {
     /// Linear velocities of the parts on moving assemblies.
     pub fn velocities(&self) -> rustc_hash::FxHashMap<Ref, Vec3> {
         let mut out = HashMap::default();
+        self.velocities_into(&mut out);
+        out
+    }
+
+    /// Fills `out` with linear velocities of parts on moving assemblies, reusing its allocation.
+    pub fn velocities_into(&self, out: &mut rustc_hash::FxHashMap<Ref, Vec3>) {
+        out.clear();
         for a in self.asms.values() {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
@@ -3617,7 +3725,6 @@ impl Physics {
                 out.insert(p.part, v);
             }
         }
-        out
     }
 
     /// rapier's own per-stage timings of the last step (ms), plus how many
@@ -3845,7 +3952,7 @@ impl Physics {
     /// Drives `HingeConstraint` wheels connected to a `VehicleSeat`'s assembly
     /// using the seat's `ThrottleFloat`, `SteerFloat`, `MaxSpeed`, `Torque`, and `TurnSpeed`.
     fn apply_vehicle_seats(&mut self, doc: &mut Document) {
-        if self.joint_cons.is_empty() {
+        if self.joint_cons.is_empty() || self.vehicle_seats.is_empty() {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
@@ -3889,9 +3996,51 @@ impl Physics {
             None
         };
 
-        // (hinge, p0, p1, target_omega, motor_torque, set_motor)
+        // Map assemblies attached to a VehicleSeat assembly via non-motor joints
+        // (e.g. steering knuckles / suspension arms) so front-wheel motor hinges
+        // mounted on steering knuckles also find their VehicleSeat.
+        let mut knuckle_seat: HashMap<u32, Ref> = HashMap::default();
+        for &jc in &self.joint_cons {
+            if !doc.is_ancestor(ws, jc) || !bool_prop(doc, jc, "Enabled", true) {
+                continue;
+            }
+            let cls = doc.class_of(jc);
+            if cls.as_deref() == Some("HingeConstraint") && enum_u32(doc.prop(jc, "ActuatorType")) == Some(1) {
+                continue;
+            }
+            let (Some(a0), Some(a1)) = (ref_prop(doc, jc, "Attachment0"), ref_prop(doc, jc, "Attachment1")) else {
+                continue;
+            };
+            let (Some(p0), Some(p1)) = (attachment_part(doc, a0), attachment_part(doc, a1)) else {
+                continue;
+            };
+            let (Some(m0), Some(m1)) = (
+                self.parts.get(&p0).and_then(|pb| pb.asm),
+                self.parts.get(&p1).and_then(|pb| pb.asm),
+            ) else {
+                continue;
+            };
+            if m0 == m1 {
+                continue;
+            }
+            match (find_seat(p0, &mut asm_seat, doc), find_seat(p1, &mut asm_seat, doc)) {
+                (Some(s), None) => {
+                    knuckle_seat.entry(m1).or_insert(s);
+                }
+                (None, Some(s)) => {
+                    knuckle_seat.entry(m0).or_insert(s);
+                }
+                _ => {}
+            }
+        }
+
+        // (hinge, p0, p1, target_omega, motor_torque)
         let mut updates: Vec<(Ref, Ref, Ref, f32, f32)> = Vec::new();
         for &hinge in &self.joint_cons {
+            // Never override hinges that a client script (e.g. A-Chassis) is driving.
+            if self.hums.client_driven_joints.contains(&hinge) {
+                continue;
+            }
             if doc.class_of(hinge).as_deref() != Some("HingeConstraint")
                 || !doc.is_ancestor(ws, hinge)
                 || !bool_prop(doc, hinge, "Enabled", true)
@@ -3913,8 +4062,10 @@ impl Physics {
             if asm0 == asm1 {
                 continue;
             }
-            let seat0 = find_seat(p0, &mut asm_seat, doc);
-            let seat1 = find_seat(p1, &mut asm_seat, doc);
+            let seat0 = find_seat(p0, &mut asm_seat, doc)
+                .or_else(|| asm0.and_then(|m| knuckle_seat.get(&m).copied()));
+            let seat1 = find_seat(p1, &mut asm_seat, doc)
+                .or_else(|| asm1.and_then(|m| knuckle_seat.get(&m).copied()));
             let (seat, chassis_is_a0, wheel_att, wheel_part) = match (seat0, seat1) {
                 (Some(s), None) => (s, true, a1, p1),
                 (None, Some(s)) => (s, false, a0, p0),
@@ -3932,10 +4083,10 @@ impl Physics {
                 if sf.abs() > 1e-4 { sf } else { num(doc, seat, "Steer", 0.0) }
             };
             let torque = num(doc, seat, "Torque", 10.0).max(0.0);
-            if throttle.abs() <= 1e-4 && steer.abs() <= 1e-4 && torque <= 0.0 {
+            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
+            if torque <= 0.0 || max_speed <= 0.0 {
                 continue;
             }
-            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
             let turn_speed = num(doc, seat, "TurnSpeed", 1.0).max(0.0);
             let Some(seat_xf) = self.part_xform(doc, seat).or_else(|| xform_of(doc, seat)) else {
                 continue;
@@ -3999,33 +4150,36 @@ impl Physics {
             updates.push((hinge, p0, p1, target_omega, motor_torque));
         }
 
-        for (hinge, p0, p1, target_omega, motor_torque) in updates {
+        for (hinge, p0, p1, target_omega, base_torque) in updates {
             let prev_vel = num(doc, hinge, "AngularVelocity", 0.0);
             let prev_torque = num(doc, hinge, "MotorMaxTorque", 0.0);
+            let motor_torque = if prev_torque > base_torque { prev_torque } else { base_torque };
             let vel_changed = (prev_vel - target_omega).abs() > 1e-4;
             let torque_changed = (prev_torque - motor_torque).abs() > 1e-4;
-            if !vel_changed && !torque_changed {
-                continue;
-            }
-            if let Some(inst) = doc.dom.get_by_ref_mut(hinge) {
+            if vel_changed || torque_changed {
+                if let Some(inst) = doc.dom.get_by_ref_mut(hinge) {
+                    if vel_changed {
+                        inst.properties.insert(ustr("AngularVelocity"), Variant::Float32(target_omega));
+                    }
+                    if torque_changed {
+                        inst.properties.insert(ustr("MotorMaxTorque"), Variant::Float32(motor_torque));
+                    }
+                }
                 if vel_changed {
-                    inst.properties.insert(ustr("AngularVelocity"), Variant::Float32(target_omega));
+                    doc.mark_prop(hinge, ustr("AngularVelocity"));
                 }
                 if torque_changed {
-                    inst.properties.insert(ustr("MotorMaxTorque"), Variant::Float32(motor_torque));
+                    doc.mark_prop(hinge, ustr("MotorMaxTorque"));
                 }
-            }
-            if vel_changed {
-                doc.mark_prop(hinge, ustr("AngularVelocity"));
-            }
-            if torque_changed {
-                doc.mark_prop(hinge, ustr("MotorMaxTorque"));
             }
             if target_omega.abs() > 1e-4 || vel_changed {
                 for p in [p0, p1] {
                     if let Some(bh) = self.body_of(p) {
                         if let Some(b) = self.world.bodies.get_mut(bh) {
                             b.wake_up(true);
+                        }
+                        if let Some(sv) = self.studio.as_mut() {
+                            sv.property_wake(bh);
                         }
                     }
                 }
@@ -4129,51 +4283,60 @@ impl Physics {
         let cframe = ustr("CFrame");
         // UI and plugin edits can arrive while a step is running. Keep them
         // for the next sync and give them precedence over that step's poses.
-        let edits = doc.marks_since(frame.journal_pos).map(<[_]>::to_vec);
-        let Some(edits) = edits else { return out };
-        // (Sets, not a scan of every edit for every part of every assembly:
-        // A large test place has ~700 awake assemblies against a frame's edits.)
-        let mut edited: rustc_hash::FxHashSet<Ref> = Default::default();
-        let mut edited_trees: rustc_hash::FxHashSet<Ref> = Default::default();
-        for mark in &edits {
-            match *mark {
-                doc::Mark::Prop(part, _) => edited.insert(part),
-                doc::Mark::Tree(root) => edited_trees.insert(root),
-            };
-        }
-        let touched = |r: Ref| {
-            if edited.contains(&r) || edited_trees.contains(&r) {
-                return true;
+        let Some(edits_slice) = doc.marks_since(frame.journal_pos) else {
+            return out;
+        };
+        let edits_empty = edits_slice.is_empty();
+        let mut skip = std::mem::take(&mut self.scratch_skip_bodies);
+        skip.clear();
+        if !edits_empty {
+            // (Sets, not a scan of every edit for every part of every assembly:
+            // A large test place has ~700 awake assemblies against a frame's edits.)
+            let mut edited = std::mem::take(&mut self.scratch_edited);
+            let mut edited_trees = std::mem::take(&mut self.scratch_edited_trees);
+            edited.clear();
+            edited_trees.clear();
+            for mark in edits_slice {
+                match *mark {
+                    doc::Mark::Prop(part, _) => { edited.insert(part); }
+                    doc::Mark::Tree(root) => { edited_trees.insert(root); }
+                }
             }
-            if edited_trees.is_empty() {
-                return false;
-            }
-            let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-            while let Some(p) = cur.filter(|p| p.is_some()) {
-                if edited_trees.contains(&p) {
+            let touched = |r: Ref| {
+                if edited.contains(&r) || edited_trees.contains(&r) {
                     return true;
                 }
-                cur = doc.dom.get_by_ref(p).map(|i| i.parent());
-            }
-            false
-        };
-        let skip: rustc_hash::FxHashSet<rp::RigidBodyHandle> = if edits.is_empty() {
-            Default::default()
-        } else {
-            self.asms
-                .values()
-                .filter(|a| self.world.bodies.get(a.body).is_some_and(|b| !b.is_sleeping()))
-                .filter(|a| a.parts.iter().any(|r| touched(*r)))
-                .map(|a| a.body)
-                .collect()
-        };
-        drop(touched);
+                if edited_trees.is_empty() {
+                    return false;
+                }
+                let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+                while let Some(p) = cur.filter(|p| p.is_some()) {
+                    if edited_trees.contains(&p) {
+                        return true;
+                    }
+                    cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+                }
+                false
+            };
+            skip.extend(
+                self.asms
+                    .values()
+                    .filter(|a| self.world.bodies.get(a.body).is_some_and(|b| !b.is_sleeping()))
+                    .filter(|a| a.parts.iter().any(|r| touched(*r)))
+                    .map(|a| a.body),
+            );
+            edited.clear();
+            edited_trees.clear();
+            self.scratch_edited = edited;
+            self.scratch_edited_trees = edited_trees;
+        }
+        let use_eps = frame.adaptive && !rbx_dom_weak::deterministic();
         let mut same = 0u64;
         for a in self.asms.values() {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
-            if b.is_sleeping() || skip.contains(&a.body) {
+            if b.is_sleeping() || (!skip.is_empty() && skip.contains(&a.body)) {
                 continue;
             }
             let body_pose = *b.position();
@@ -4197,13 +4360,18 @@ impl Physics {
                     out.fallen.push(*r);
                 }
                 // An awake assembly between its solve ticks (or held by the
-                // throttle) publishes the CFrame its parts already have: the
-                // value and the journal stay as they are (a large test place: ~45% of
-                // ~700 parts a frame, each a mark every reader went through).
+                // throttle, or jittering below epsilon in realtime Play) keeps
+                // its existing CFrame so the journal, replication, and renderer
+                // are not dirtied unnecessarily.
                 let changed = match doc.dom.get_by_ref_mut(*r) {
                     Some(inst) => {
                         let cf = xf.to_cframe();
-                        if matches!(inst.properties.get(&cframe), Some(Variant::CFrame(old)) if same_bits(old, &cf)) {
+                        let unchanged = matches!(
+                            inst.properties.get(&cframe),
+                            Some(Variant::CFrame(old))
+                                if same_bits(old, &cf) || (use_eps && near_cframe(old, &cf, 1e-4, 1e-4))
+                        );
+                        if unchanged {
                             false
                         } else {
                             inst.properties.insert(cframe, Variant::CFrame(cf));
@@ -4214,23 +4382,20 @@ impl Physics {
                 };
                 if changed {
                     doc.mark_prop(*r, cframe);
+                    out.moved.push((*r, xf));
                 } else {
                     same += 1;
                 }
-                out.moved.push((*r, xf));
             }
         }
+        skip.clear();
+        self.scratch_skip_bodies = skip;
         rustudio_core::bench::add("ph_publish_unchanged", 0.0, same);
         // Our own CFrame writes aren't news to us.
-        if edits.is_empty() && !out.moved.is_empty() {
+        if edits_empty && !out.moved.is_empty() {
             if let doc::Marks::Some(rest) = doc.marks_for(doc::Reader::Physics) {
-                let others: Vec<doc::Mark> = rest
-                    .into_iter()
-                    .filter(|m| !matches!(m, doc::Mark::Prop(_, n) if *n == cframe))
-                    .collect();
-                if !others.is_empty() {
-                    // Keep anything else for the next sync.
-                    for m in others {
+                for m in rest {
+                    if !matches!(m, doc::Mark::Prop(_, n) if n == cframe) {
                         match m {
                             doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => {
                                 self.queued.insert(r);
@@ -4821,38 +4986,49 @@ impl Physics {
 
     /// What scripts read off the simulation (live::Stats) for this document.
     fn publish_live(&self, doc_id: u64) {
-        let mut st = live::Stats { throttle_pct: Some(self.throttle.percent()), ..Default::default() };
-        for a in self.asms.values() {
-            let Some(b) = self.world.bodies.get(a.body) else { continue };
-            if !b.is_dynamic() {
-                continue;
-            }
-            if !b.is_sleeping() {
+        live::publish_in_place(doc_id, |st| {
+            st.awake_assemblies = 0;
+            st.awake_parts = 0;
+            st.throttle_pct = Some(self.throttle.percent());
+            st.spin.clear();
+            for a in self.asms.values() {
+                let Some(b) = self.world.bodies.get(a.body) else { continue };
+                if !b.is_dynamic() || b.is_sleeping() {
+                    continue;
+                }
                 st.awake_assemblies += 1;
                 st.awake_parts += a.parts.len();
+                let w = gv(b.angvel());
+                if w.length_squared() < 1e-10 {
+                    continue;
+                }
+                let com = gv(b.center_of_mass());
+                for r in &a.parts {
+                    st.spin.insert(*r, (w, com));
+                }
             }
-            let w = gv(b.angvel());
-            let com = gv(b.center_of_mass());
-            for r in &a.parts {
-                st.spin.insert(*r, (w, com));
+            // A character's assembly (physics_humanoid.rs): every part reads
+            // its angular velocity (AssemblyAngularVelocity was 0 while turning).
+            for h in self.hums.by_model.values() {
+                let Some(b) = self.world.bodies.get(h.body) else { continue };
+                if !b.is_dynamic() {
+                    continue;
+                }
+                st.awake_assemblies += 1;
+                st.awake_parts += h.parts.len();
+                if b.is_sleeping() {
+                    continue;
+                }
+                let w = gv(b.angvel());
+                if w.length_squared() < 1e-10 {
+                    continue;
+                }
+                let com = gv(b.center_of_mass());
+                for p in &h.parts {
+                    st.spin.insert(p.part, (w, com));
+                }
             }
-        }
-        // A character's assembly (physics_humanoid.rs): every part reads
-        // its angular velocity (AssemblyAngularVelocity was 0 while turning).
-        for h in self.hums.by_model.values() {
-            let Some(b) = self.world.bodies.get(h.body) else { continue };
-            if !b.is_dynamic() {
-                continue;
-            }
-            st.awake_assemblies += 1;
-            st.awake_parts += h.parts.len();
-            let w = gv(b.angvel());
-            let com = gv(b.center_of_mass());
-            for p in &h.parts {
-                st.spin.insert(p.part, (w, com));
-            }
-        }
-        live::publish(doc_id, st);
+        });
     }
 }
 
@@ -4931,17 +5107,30 @@ pub mod live {
         shared().stats.insert(doc, st);
     }
 
+    /// Updates `doc`'s live stats in place, reusing its `spin` map allocation.
+    pub(super) fn publish_in_place(doc: u64, f: impl FnOnce(&mut Stats)) {
+        let mut sh = shared();
+        f(sh.stats.entry(doc).or_default());
+    }
+
     /// The client's copy of the server's stats (Play): parts mapped to the
     /// client's refs, so its scripts read angular velocities and awake counts.
     pub fn mirror(from: u64, to: u64, s2c: &rustudio_core::RefMap) {
+        if from == to {
+            return;
+        }
         let mut sh = shared();
-        let Some(st) = sh.stats.get(&from) else { return };
-        let copy = Stats {
-            awake_assemblies: st.awake_assemblies,
-            awake_parts: st.awake_parts,
-            throttle_pct: st.throttle_pct,
-            spin: st.spin.iter().filter_map(|(k, v)| s2c.get(k).map(|c| (*c, *v))).collect(),
-        };
+        if !sh.stats.contains_key(&from) {
+            return;
+        }
+        let mut copy = sh.stats.remove(&to).unwrap_or_default();
+        copy.spin.clear();
+        if let Some(st) = sh.stats.get(&from) {
+            copy.awake_assemblies = st.awake_assemblies;
+            copy.awake_parts = st.awake_parts;
+            copy.throttle_pct = st.throttle_pct;
+            copy.spin.extend(st.spin.iter().filter_map(|(k, v)| s2c.get(k).map(|c| (*c, *v))));
+        }
         sh.stats.insert(to, copy);
     }
 
@@ -7614,6 +7803,27 @@ fn same_bits(a: &rbx_dom_weak::types::CFrame, b: &rbx_dom_weak::types::CFrame) -
         [p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z].map(f32::to_bits)
     };
     f(a) == f(b)
+}
+
+/// True when two CFrames match within `pos_eps` (studs) and `rot_eps` (matrix elements).
+fn near_cframe(
+    a: &rbx_dom_weak::types::CFrame,
+    b: &rbx_dom_weak::types::CFrame,
+    pos_eps: f32,
+    rot_eps: f32,
+) -> bool {
+    (a.position.x - b.position.x).abs() <= pos_eps
+        && (a.position.y - b.position.y).abs() <= pos_eps
+        && (a.position.z - b.position.z).abs() <= pos_eps
+        && (a.orientation.x.x - b.orientation.x.x).abs() <= rot_eps
+        && (a.orientation.x.y - b.orientation.x.y).abs() <= rot_eps
+        && (a.orientation.x.z - b.orientation.x.z).abs() <= rot_eps
+        && (a.orientation.y.x - b.orientation.y.x).abs() <= rot_eps
+        && (a.orientation.y.y - b.orientation.y.y).abs() <= rot_eps
+        && (a.orientation.y.z - b.orientation.y.z).abs() <= rot_eps
+        && (a.orientation.z.x - b.orientation.z.x).abs() <= rot_eps
+        && (a.orientation.z.y - b.orientation.z.y).abs() <= rot_eps
+        && (a.orientation.z.z - b.orientation.z.z).abs() <= rot_eps
 }
 
 

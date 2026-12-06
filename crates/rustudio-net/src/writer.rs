@@ -41,7 +41,7 @@ pub fn property_with(
             (cls.name == class && prop.name == name).then_some((global, prop.ty))
         })
     };
-    let (global, ty) = find(wire_name(name))
+    let (global, ty) = find(wire_name_for(class, name))
         .or_else(|| find(name))
         .ok_or_else(|| format!("{class}.{name} is not replicated by this server"))?;
 
@@ -345,7 +345,10 @@ pub(crate) fn encode_value(
     value: &PropValue,
     compress_content: bool,
 ) -> Result<(), String> {
-    if let PropValue::Typed { bytes, .. } = value {
+    if let PropValue::Typed { ty: val_ty, bytes } = value {
+        if *val_ty != ty && !(*val_ty == 0x32 && ty == 0x33) {
+            return Err(format!("Typed value {val_ty:#x} does not match schema wire type {ty:#x}"));
+        }
         return encode_value(out, schema, ty, &PropValue::Raw(bytes.clone()), compress_content);
     }
     if let PropValue::Float32(v) = value {
@@ -1955,4 +1958,166 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn text_scaled_and_uigradient_properties_round_trip_wire() {
+        use crate::model::{typed_value, LiveModel};
+        use rbx_types as t;
+
+        let prop = |name: &str, ty| SchemaProp { name: name.into(), ty };
+        let classes = vec![
+            SchemaClass {
+                name: "TextLabel".into(),
+                props: vec![
+                    prop("Name", 0x31),
+                    prop("Text", 0x02),
+                    prop("TextScaled", 0x09),
+                    prop("TextWrapped", 0x09),
+                ],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "TextButton".into(),
+                props: vec![prop("Name", 0x31), prop("TextScaled", 0x09)],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "TextBox".into(),
+                props: vec![prop("Name", 0x31), prop("TextScaled", 0x09)],
+                events: vec![],
+            },
+            SchemaClass {
+                name: "UIGradient".into(),
+                props: vec![
+                    prop("Color", 0x26),
+                    prop("Enabled", 0x09),
+                    prop("Name", 0x31),
+                    prop("Offset", 0x15),
+                    prop("Rotation", 0x0b),
+                    prop("Transparency", 0x23),
+                ],
+                events: vec![],
+            },
+        ];
+        let mut global_props = Vec::new();
+        for (ci, c) in classes.iter().enumerate() {
+            for pi in 0..c.props.len() {
+                global_props.push((ci as u16, pi as u16));
+            }
+        }
+        let schema = Schema { classes, global_props, ..Default::default() };
+
+        let color_seq = t::ColorSequence {
+            keypoints: vec![
+                t::ColorSequenceKeypoint::new(0.0, t::Color3::new(1.0, 0.2, 0.1)),
+                t::ColorSequenceKeypoint::new(0.5, t::Color3::new(0.1, 0.9, 0.3)),
+                t::ColorSequenceKeypoint::new(1.0, t::Color3::new(0.1, 0.2, 1.0)),
+            ],
+        };
+        let transp_seq = t::NumberSequence {
+            keypoints: vec![
+                t::NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                t::NumberSequenceKeypoint::new(0.5, 0.5, 0.1),
+                t::NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+            ],
+        };
+
+        // 1. NewObject create_partial_with for TextLabel + UIGradient.
+        let (lbl_frame, lbl_skipped) = create_partial(
+            &schema,
+            10,
+            "TextLabel",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Title".into())),
+                ("Text".into(), PropValue::String("Hello".into())),
+                ("TextScaled".into(), PropValue::Bool(true)),
+                ("TextWrapped".into(), PropValue::Bool(true)),
+            ],
+        )
+        .unwrap();
+        assert!(lbl_skipped.is_empty(), "skipped: {lbl_skipped:?}");
+
+        let (grad_frame, grad_skipped) = create_partial(
+            &schema,
+            11,
+            "UIGradient",
+            10,
+            &[
+                ("Name".into(), PropValue::String("Grad".into())),
+                ("Color".into(), typed_value(&t::Variant::ColorSequence(color_seq.clone())).unwrap()),
+                ("Transparency".into(), typed_value(&t::Variant::NumberSequence(transp_seq.clone())).unwrap()),
+                ("Offset".into(), PropValue::Vector2([0.25, -0.5])),
+                ("Rotation".into(), PropValue::Float(90.0)),
+                ("Enabled".into(), PropValue::Bool(false)),
+            ],
+        )
+        .unwrap();
+        assert!(grad_skipped.is_empty(), "skipped: {grad_skipped:?}");
+
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema.clone());
+        let mut model = LiveModel::new();
+        model.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        for frame in [&lbl_frame, &grad_frame] {
+            for op in dec.decode_frame(frame[0], &frame[1..]) {
+                model.apply(op);
+            }
+        }
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+
+        let lbl_ref = model.reference(10).unwrap();
+        let lbl = model.dom().get_by_ref(lbl_ref).unwrap();
+        assert_eq!(lbl.properties.get(&"TextScaled".into()), Some(&t::Variant::Bool(true)));
+        assert_eq!(lbl.properties.get(&"TextWrapped".into()), Some(&t::Variant::Bool(true)));
+
+        let grad_ref = model.reference(11).unwrap();
+        let grad = model.dom().get_by_ref(grad_ref).unwrap();
+        assert_eq!(grad.properties.get(&"Color".into()), Some(&t::Variant::ColorSequence(color_seq)));
+        assert_eq!(grad.properties.get(&"Transparency".into()), Some(&t::Variant::NumberSequence(transp_seq)));
+        assert_eq!(grad.properties.get(&"Offset".into()), Some(&t::Variant::Vector2(t::Vector2::new(0.25, -0.5))));
+        assert_eq!(grad.properties.get(&"Rotation".into()), Some(&t::Variant::Float32(90.0)));
+        assert_eq!(grad.properties.get(&"Enabled".into()), Some(&t::Variant::Bool(false)));
+
+        // 2. ChangeProperty updates for TextLabel/TextButton/TextBox TextScaled and all UIGradient props.
+        let updated_color = t::ColorSequence {
+            keypoints: vec![
+                t::ColorSequenceKeypoint::new(0.0, t::Color3::new(0.0, 0.0, 0.0)),
+                t::ColorSequenceKeypoint::new(1.0, t::Color3::new(1.0, 1.0, 1.0)),
+            ],
+        };
+        let updated_transp = t::NumberSequence {
+            keypoints: vec![
+                t::NumberSequenceKeypoint::new(0.0, 0.25, 0.0),
+                t::NumberSequenceKeypoint::new(1.0, 0.75, 0.0),
+            ],
+        };
+        let prop_frames = [
+            property(&schema, 10, "TextLabel", "TextScaled", &PropValue::Bool(false)).unwrap(),
+            property(&schema, 11, "UIGradient", "Color", &typed_value(&t::Variant::ColorSequence(updated_color.clone())).unwrap()).unwrap(),
+            property(&schema, 11, "UIGradient", "Transparency", &typed_value(&t::Variant::NumberSequence(updated_transp.clone())).unwrap()).unwrap(),
+            property(&schema, 11, "UIGradient", "Offset", &PropValue::Vector2([-0.1, 0.4])).unwrap(),
+            property(&schema, 11, "UIGradient", "Rotation", &PropValue::Float(180.0)).unwrap(),
+            property(&schema, 11, "UIGradient", "Enabled", &PropValue::Bool(true)).unwrap(),
+        ];
+        for frame in &prop_frames {
+            for op in dec.decode_frame(frame[0], &frame[1..]) {
+                model.apply(op);
+            }
+        }
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+
+        let lbl = model.dom().get_by_ref(lbl_ref).unwrap();
+        assert_eq!(lbl.properties.get(&"TextScaled".into()), Some(&t::Variant::Bool(false)));
+        let grad = model.dom().get_by_ref(grad_ref).unwrap();
+        assert_eq!(grad.properties.get(&"Color".into()), Some(&t::Variant::ColorSequence(updated_color)));
+        assert_eq!(grad.properties.get(&"Transparency".into()), Some(&t::Variant::NumberSequence(updated_transp)));
+        assert_eq!(grad.properties.get(&"Offset".into()), Some(&t::Variant::Vector2(t::Vector2::new(-0.1, 0.4))));
+        assert_eq!(grad.properties.get(&"Rotation".into()), Some(&t::Variant::Float32(180.0)));
+        assert_eq!(grad.properties.get(&"Enabled".into()), Some(&t::Variant::Bool(true)));
+
+        // Also verify TextButton and TextBox TextScaled encode cleanly.
+        assert!(property(&schema, 12, "TextButton", "TextScaled", &PropValue::Bool(true)).is_ok());
+        assert!(property(&schema, 13, "TextBox", "TextScaled", &PropValue::Bool(true)).is_ok());
+    }
 }

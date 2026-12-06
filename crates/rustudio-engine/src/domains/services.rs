@@ -438,6 +438,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Flush", "LocalStorageService"),
     ("WhenLoaded", "LocalStorageService"),
     ("BindToSimulation", "RunService"),
+    ("UnbindFromSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
@@ -932,7 +933,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- RunService
-        ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
+        ("RunService", "BindToSimulation" | "UnbindFromSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
             // Nothing is predicted: the server is authoritative over all of
             // its instances; a client predicts nothing either (Studio's edit
@@ -1437,7 +1438,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         return Err(rt_err("URL must be http"));
     }
     http_enabled_check(lua, hs.0)?;
-    if http::is_roblox_domain(&url) {
+    if http::is_blocked_roblox_url(&url) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     // A plugin's request asks the store's permission check (the plugin
@@ -1628,7 +1629,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     }
     http_enabled_check(lua, hs)?;
     let purl = permission_url(&url);
-    if http::is_roblox_domain(&purl) {
+    if http::is_blocked_roblox_url(&purl) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE") {
@@ -2136,6 +2137,12 @@ pub mod perf {
             X::Vector2int16(_) => 5,
             X::Vector3int16(_) => 7,
             X::Axes(_) | X::Faces(_) => 5,
+            X::Content(c) => c.0.as_uri().map_or(0, str::len) as u64 + 4,
+            X::Region3int16(_) => 13,
+            X::NumberSequenceKeypoint(_) => 13,
+            X::ColorSequenceKeypoint(_) => 17,
+            X::FloatCurveKey(_) => 21,
+            X::Enum(e) => e.0.len() as u64 + 4,
         }
     }
 
@@ -3007,6 +3014,158 @@ mod offline_data_model_tests {
             "#).exec()
         }).unwrap();
         assert!(!crate::gui::share().core_menu_open);
+        runtime.leave();
+    }
+
+    #[test]
+    fn http_service_enabled_and_routing_rules() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let hs = doc
+            .find_child(root, "HttpService")
+            .unwrap_or_else(|| doc.insert(root, rbx_dom_weak::InstanceBuilder::new("HttpService").with_name("HttpService")));
+
+        // 1. Default HttpEnabled = false blocks GetAsync.
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("Play Off".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == false, "HttpEnabled should default to false")
+                local ok, err = pcall(function()
+                    return hs:GetAsync("https://example.com/")
+                end)
+                assert(not ok and string.find(tostring(err), "HTTP requests are not enabled", 1, true),
+                    "expected disabled error, got: " .. tostring(err))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+
+        // 2. Enabling HttpService.HttpEnabled on the Document persists across clone_for_play
+        //    and routes Open Cloud URLs past the Roblox domain block while still blocking
+        //    non-Open-Cloud *.roblox.com URLs and path traversal.
+        doc.set_props(
+            "HttpService.HttpEnabled",
+            vec![(hs, rbx_dom_weak::ustr("HttpEnabled"), rbx_dom_weak::types::Variant::Bool(true))],
+            None,
+        );
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("Play On".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == true, "HttpEnabled=true must survive clone_for_play")
+
+                local ok_rbx, err_rbx = pcall(function()
+                    return hs:RequestAsync({ Url = "https://users.roblox.com/v1/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_rbx and string.find(tostring(err_rbx), "not allowed to access that Roblox resource", 1, true),
+                    "expected Roblox resource block, got: " .. tostring(err_rbx))
+
+                local ok_trav, err_trav = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/../secret", Method = "BADMETHOD" })
+                end)
+                assert(not ok_trav and string.find(tostring(err_trav), "not allowed to access that Roblox resource", 1, true),
+                    "expected traversal block, got: " .. tostring(err_trav))
+
+                local ok_oc, err_oc = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_oc and string.find(tostring(err_oc), "HttpError: Aborted", 1, true),
+                    "Open Cloud URL should pass domain check and reach method validation, got: " .. tostring(err_oc))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+    }
+
+    #[test]
+    fn run_service_named_bind_and_unbind_simulation() {
+        let doc = Document::new_place();
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("SimBind".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local RunService = game:GetService("RunService")
+                _G.log = {}
+
+                -- Legacy signature: BindToSimulation(fn, freq?, priority?)
+                local legacy_conn = RunService:BindToSimulation(function(dt)
+                    table.insert(_G.log, "legacy")
+                end, Enum.StepFrequency.Hz60, 300)
+                assert(legacy_conn and legacy_conn.Connected)
+
+                -- Named signature: BindToSimulation(name, priority, fn)
+                local first_conn = RunService:BindToSimulation("HeroSim", 200, function(dt)
+                    table.insert(_G.log, "first")
+                end)
+                assert(first_conn and first_conn.Connected)
+
+                -- Replacing a prior bind with the same name disconnects the old connection
+                local second_conn = RunService:BindToSimulation("HeroSim", 100, function(dt)
+                    table.insert(_G.log, "second")
+                end)
+                assert(not first_conn.Connected, "re-binding same name should disconnect prior bind")
+                assert(second_conn and second_conn.Connected)
+                _G.second_conn = second_conn
+                _G.legacy_conn = legacy_conn
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let rs = {
+            let w = runtime.world_mut().unwrap();
+            let d = w.d();
+            d.find_child(d.dom.root_ref(), "RunService").unwrap()
+        };
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
+
+        runtime
+            .lua
+            .load(
+                r#"
+                assert(#_G.log == 2 and _G.log[1] == "second" and _G.log[2] == "legacy",
+                    "expected priority-ordered [second, legacy], got: " .. table.concat(_G.log, ","))
+                _G.log = {}
+
+                local RunService = game:GetService("RunService")
+                RunService:UnbindFromSimulation("HeroSim")
+                assert(not _G.second_conn.Connected, "UnbindFromSimulation must disconnect matching bind")
+                -- Unbinding a missing name is a safe no-op
+                RunService:UnbindFromSimulation("DoesNotExist")
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
+
+        runtime
+            .lua
+            .load(
+                r#"
+                assert(#_G.log == 1 and _G.log[1] == "legacy",
+                    "only legacy bind should run after UnbindFromSimulation, got: " .. table.concat(_G.log, ","))
+                _G.legacy_conn:Disconnect()
+                "#,
+            )
+            .exec()
+            .unwrap();
         runtime.leave();
     }
 }

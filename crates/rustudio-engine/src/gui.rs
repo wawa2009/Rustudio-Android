@@ -405,11 +405,14 @@ struct Hit {
     /// lets the finger through, as Roblox's thumbstick frame relies on.
     active: bool,
     scrolling: bool,
+    /// Nearest enclosing scrolling-enabled ScrollingFrame ancestor (if any).
+    scroll_ancestor: Option<Ref>,
     page_layout: Option<Ref>,
     drag: bool,
     painted: bool,
     /// Non-None when this hit represents a ScrollingFrame's scrollbar thumb.
     scrollbar: Option<ScrollBarHit>,
+    opaque_core: bool,
 }
 
 enum Img {
@@ -516,6 +519,9 @@ pub struct Gui {
     vf_walked: HashMap<Ref, Option<egui::TextureId>>,
     vf_live: HashSet<Ref>,
     images: HashMap<String, Img>,
+    image_use_tick: u64,
+    image_last_used: HashMap<String, u64>,
+    prune_fonts: bool,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -546,6 +552,10 @@ pub struct Gui {
     /// TextScaled sizes and reusable measurements of their size probes.
     text_fit: walk::TextFitCache,
     hits: Vec<Hit>,
+    hits_gen: u64,
+    drag_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
+    core_drag_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
+    scroll_rects_cache: std::cell::RefCell<Option<((u64, [u32; 4]), Vec<Rect>)>>,
     /// Layout of everything drawn last frame. Kept from frame to frame: a
     /// GUI walked again replaces its own entries (`layout_from`), one no
     /// longer drawn takes them away; `layout_changed` tells the game.
@@ -1984,6 +1994,88 @@ impl Gui {
         }
     }
 
+    fn reset_custom_fonts(&mut self) {
+        self.fonts_failed.clear();
+        self.faces.clear();
+        self.faces_preloaded = None;
+        self.em_ratio.clear();
+        if let Ok(mut guard) = STANDALONE_FONTS.lock() {
+            if let Some(sf) = guard.as_mut() {
+                sf.reset();
+            }
+        }
+        if let Ok(mut m) = TEXT_FACES.lock() {
+            if let Some(map) = m.as_mut() {
+                map.clear();
+            }
+        }
+    }
+
+    fn flush_font_prune(&mut self, _ctx: &egui::Context) {
+        self.prune_fonts = false;
+    }
+
+    #[cfg(target_os = "android")]
+    fn enforce_image_budget(&mut self, keep_key: &str) {
+        const MAX_GUI_IMAGE_BYTES: usize = 32 << 20;
+        let img_bytes = |k: &str, size: [usize; 2]| -> usize {
+            let base = size[0].saturating_mul(size[1]).saturating_mul(4);
+            if !k.ends_with("#nearest") && self.mips.get(k).is_some_and(|m| !m.is_empty()) {
+                base.saturating_add(base / 3)
+            } else {
+                base
+            }
+        };
+        let mut total_bytes: usize = self
+            .images
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Img::Ready(_, size) => Some(img_bytes(k, *size)),
+                Img::Failed => None,
+            })
+            .fold(0usize, usize::saturating_add);
+        if total_bytes <= MAX_GUI_IMAGE_BYTES {
+            return;
+        }
+        let cur_tick = self.image_use_tick;
+        let mut candidates: Vec<(String, u64, usize)> = self
+            .images
+            .iter()
+            .filter_map(|(k, v)| {
+                let Img::Ready(_, size) = v else { return None };
+                if k.as_str() == keep_key || self.editable_gens.contains_key(k.as_str()) {
+                    return None;
+                }
+                let tick = self.image_last_used.get(k).copied().unwrap_or(0);
+                if tick == cur_tick {
+                    return None;
+                }
+                Some((k.clone(), tick, img_bytes(k, *size)))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, tick, _)| *tick);
+        let mut evicted_any = false;
+        for (k, _, bytes) in candidates {
+            if total_bytes <= MAX_GUI_IMAGE_BYTES {
+                break;
+            }
+            self.images.remove(&k);
+            self.image_last_used.remove(&k);
+            if !k.ends_with("#nearest") {
+                self.mips.remove(&k);
+            }
+            total_bytes = total_bytes.saturating_sub(bytes);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.cache.clear();
+            self.memo.clear();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn enforce_image_budget(&mut self, _keep_key: &str) {}
+
     /// Drops all cached GUI textures, mipmaps, FX textures, editable-image
     /// generations, and queued decoded images to release GPU VRAM (e.g. on
     /// place switch or Android `onTrimMemory`), and invalidates all cached
@@ -1991,6 +2083,7 @@ impl Gui {
     /// elements re-walk and reload their textures on the next frame.
     pub fn clear_textures(&mut self) {
         self.images.clear();
+        self.image_last_used.clear();
         self.mips.clear();
         self.fx_images.clear();
         self.editable_gens.clear();
@@ -2013,6 +2106,7 @@ impl Gui {
         self.tb_scroll.shrink_to_fit();
         self.tb_layouts.clear();
         self.tb_layouts.shrink_to_fit();
+        self.reset_custom_fonts();
     }
 
     /// Whether any GUI or 3D-effect image is currently decoding off-thread or
@@ -2042,6 +2136,7 @@ impl Gui {
         self.tb_layouts.clear();
         self.tb_layouts.shrink_to_fit();
         self.images.retain(|_, v| !matches!(v, Img::Failed));
+        self.reset_custom_fonts();
     }
 
     /// Faces that weren't there, looked for again once a second: true when
@@ -2101,6 +2196,7 @@ impl Gui {
         // face_file stats every face's file: once per face, not per text
         // object per frame (60 µs each, most of Place B's GUI walk). A face
         // not here yet is looked for again a second later.
+        self.flush_font_prune(ctx);
         if !store.allows(&font.0) {
             return FontFamily::Proportional;
         }
@@ -2370,10 +2466,20 @@ impl Gui {
             self.poll_images(ctx);
         }
         if let Some(i) = self.images.get(key.as_ref()) {
-            return match i {
+            let res = match i {
                 Img::Ready(h, s) => Some((h.id(), *s)),
                 Img::Failed => None,
             };
+            if res.is_some() {
+                let tick = self.image_use_tick.max(1);
+                self.image_use_tick = tick;
+                if let Some(slot) = self.image_last_used.get_mut(key.as_ref()) {
+                    *slot = tick;
+                } else {
+                    self.image_last_used.insert(key.into_owned(), tick);
+                }
+            }
+            return res;
         }
         if self.images_decoding.contains(key.as_ref()) {
             self.no_cache = Some("image loading");
@@ -2442,6 +2548,7 @@ impl Gui {
     /// about 8 MB of new texels a frame (the rest the next frames: one image
     /// at least).
     fn poll_images(&mut self, ctx: &egui::Context) {
+        self.flush_font_prune(ctx);
         if let Some((_, rx)) = &self.image_decode {
             self.images_ready.extend(rx.try_iter());
         }
@@ -2492,7 +2599,11 @@ impl Gui {
         let size = base.size;
         let h = ctx.load_texture(format!("gui:{key}"), base, opts);
         let out = (h.id(), size);
-        self.images.insert(key, Img::Ready(h, size));
+        let tick = self.image_use_tick.max(1);
+        self.image_use_tick = tick;
+        self.image_last_used.insert(key.clone(), tick);
+        self.images.insert(key.clone(), Img::Ready(h, size));
+        self.enforce_image_budget(&key);
         share().loaded.insert(id.to_string());
         Some(out)
     }
@@ -3591,6 +3702,19 @@ impl StandaloneFonts {
         let mut fonts = egui::epaint::text::Fonts::new(egui::epaint::text::TextOptions::default(), defs.clone());
         fonts.set_measure_only(true);
         Self { defs, fonts, fallback_keys, faces: HashMap::new() }
+    }
+
+    fn reset(&mut self) {
+        let mut defs = egui::FontDefinitions::empty();
+        for (i, bytes) in fallback_fonts().iter().enumerate() {
+            let key = format!("rbx:fallback{i}");
+            defs.font_data.insert(key, std::sync::Arc::new(fallback_font_data(bytes)));
+        }
+        let mut fonts = egui::epaint::text::Fonts::new(egui::epaint::text::TextOptions::default(), defs.clone());
+        fonts.set_measure_only(true);
+        self.defs = defs;
+        self.fonts = fonts;
+        self.faces.clear();
     }
 
     fn ensure_face(&mut self, font: &FaceKey) -> Option<FontFamily> {

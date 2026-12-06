@@ -709,7 +709,35 @@ pub fn typed_value(v: &Variant) -> Option<PropValue> {
             typed(0x19, b)
         }
         Variant::NumberSequence(s) => {
-            for k in &s.keypoints {
+            let mut kps: Vec<rbx_types::NumberSequenceKeypoint> = s
+                .keypoints
+                .iter()
+                .map(|k| {
+                    let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+                    let v = if k.value.is_finite() { k.value } else { 0.0 };
+                    let e = if k.envelope.is_finite() { k.envelope.max(0.0) } else { 0.0 };
+                    rbx_types::NumberSequenceKeypoint::new(t, v, e)
+                })
+                .collect();
+            kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+            if kps.is_empty() {
+                kps.push(rbx_types::NumberSequenceKeypoint::new(0.0, 0.0, 0.0));
+                kps.push(rbx_types::NumberSequenceKeypoint::new(1.0, 0.0, 0.0));
+            } else if kps.len() >= 2 {
+                if kps[0].time > 0.0 {
+                    let first = kps[0];
+                    kps.insert(0, rbx_types::NumberSequenceKeypoint::new(0.0, first.value, first.envelope));
+                } else {
+                    kps[0].time = 0.0;
+                }
+                if kps.last().unwrap().time < 1.0 {
+                    let last = *kps.last().unwrap();
+                    kps.push(rbx_types::NumberSequenceKeypoint::new(1.0, last.value, last.envelope));
+                } else {
+                    kps.last_mut().unwrap().time = 1.0;
+                }
+            }
+            for k in &kps {
                 f(k.time);
                 f(k.value);
                 f(k.envelope);
@@ -717,7 +745,39 @@ pub fn typed_value(v: &Variant) -> Option<PropValue> {
             typed(0x23, b)
         }
         Variant::ColorSequence(s) => {
-            for k in &s.keypoints {
+            let mut kps: Vec<rbx_types::ColorSequenceKeypoint> = s
+                .keypoints
+                .iter()
+                .map(|k| {
+                    let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+                    let c = rbx_types::Color3::new(
+                        if k.color.r.is_finite() { k.color.r.clamp(0.0, 1.0) } else { 1.0 },
+                        if k.color.g.is_finite() { k.color.g.clamp(0.0, 1.0) } else { 1.0 },
+                        if k.color.b.is_finite() { k.color.b.clamp(0.0, 1.0) } else { 1.0 },
+                    );
+                    rbx_types::ColorSequenceKeypoint::new(t, c)
+                })
+                .collect();
+            kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+            if kps.is_empty() {
+                let white = rbx_types::Color3::new(1.0, 1.0, 1.0);
+                kps.push(rbx_types::ColorSequenceKeypoint::new(0.0, white));
+                kps.push(rbx_types::ColorSequenceKeypoint::new(1.0, white));
+            } else if kps.len() >= 2 {
+                if kps[0].time > 0.0 {
+                    let first = kps[0];
+                    kps.insert(0, rbx_types::ColorSequenceKeypoint::new(0.0, first.color));
+                } else {
+                    kps[0].time = 0.0;
+                }
+                if kps.last().unwrap().time < 1.0 {
+                    let last = *kps.last().unwrap();
+                    kps.push(rbx_types::ColorSequenceKeypoint::new(1.0, last.color));
+                } else {
+                    kps.last_mut().unwrap().time = 1.0;
+                }
+            }
+            for k in &kps {
                 f(k.time);
                 f(k.color.r);
                 f(k.color.g);

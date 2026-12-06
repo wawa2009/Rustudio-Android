@@ -330,9 +330,47 @@ impl Editor {
                 if let Some(t) = picked {
                     self.ui.run_type = t;
                 }
+                if mode.is_none() && self.ui.run_type == RunType::ServerClients {
+                    let cur_n = self.ui.server_client_count.clamp(1, 4);
+                    let count_label = |n: u8| {
+                        if n == 1 {
+                            "1 Player".to_string()
+                        } else {
+                            format!("{n} Players")
+                        }
+                    };
+                    let selected_label = if compact_right {
+                        format!("{cur_n}P")
+                    } else {
+                        count_label(cur_n)
+                    };
+                    let mut picked_count = None;
+                    let count_w = if compact_right { 38.0 } else { 78.0 };
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 5.0);
+                        egui::ComboBox::from_id_salt("server_client_count")
+                            .width(count_w)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for n in 1u8..=4 {
+                                    if ui.selectable_label(cur_n == n, count_label(n)).clicked() {
+                                        picked_count = Some(n);
+                                    }
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                    .on_hover_text("Number of simulated clients for Server & Clients");
+                    if let Some(n) = picked_count {
+                        self.ui.server_client_count = n;
+                    }
+                }
                 let key = match self.ui.run_type {
                     RunType::Test => " (F5)",
                     RunType::Run => " (F8)",
+                    RunType::ServerClients => " (F7)",
                     _ => "",
                 };
                 let tip = format!("{}{key}", self.ui.run_type.label());
@@ -348,6 +386,111 @@ impl Editor {
                 self.ui_rects.insert("test.stop", resp.rect);
                 if mode.is_some() && resp.clicked() {
                     self.stop_play();
+                }
+                if mode == Some(rustudio_engine::runtime::RunMode::Play) {
+                    use rustudio_player::PlayViewTarget;
+                    let active_target = self.game.play_view_target().unwrap_or(PlayViewTarget::Client(0));
+                    let client_count = self.game.play_client_count().max(1);
+                    let server_auth = self.game.play_server_authority();
+                    let compact_sw = compact_right || cfg!(target_os = "android");
+                    let mut picked_target: Option<PlayViewTarget> = None;
+
+                    ui.add_space(2.0);
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(dr, 0.0, pal.divider);
+                    ui.add_space(2.0);
+
+                    let draw_target_pill = |ui: &mut egui::Ui, label: &str, tip: &str, selected: bool| -> egui::Response {
+                        let font = egui::FontId::proportional(if compact_sw { 11.0 } else { 11.5 });
+                        let fg = if selected { pal.text_on_accent } else { pal.text };
+                        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+                        let pad_x = if compact_sw { 5.0 } else { 7.0 };
+                        let size = Vec2::new(galley.size().x + pad_x * 2.0, 22.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        let bg = if selected {
+                            pal.accent
+                        } else if resp.hovered() {
+                            pal.pill_hover
+                        } else {
+                            pal.pill_bg
+                        };
+                        let stroke_col = if selected { pal.accent } else { pal.border };
+                        ui.painter().rect_filled(rect, 4.0, bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            4.0,
+                            egui::Stroke::new(1.0, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+                    };
+
+                    let srv_label = if client_count > 1 && compact_sw { "Srv" } else { "Server" };
+                    let srv_resp = draw_target_pill(
+                        ui,
+                        srv_label,
+                        "Switch viewport and Explorer to Server",
+                        active_target == PlayViewTarget::Server,
+                    );
+                    if srv_resp.clicked() && active_target != PlayViewTarget::Server {
+                        picked_target = Some(PlayViewTarget::Server);
+                    }
+
+                    for idx in 0..client_count {
+                        let target = PlayViewTarget::Client(idx);
+                        let label = if client_count <= 1 {
+                            if compact_sw { "C1".to_string() } else { "Client".to_string() }
+                        } else if compact_sw {
+                            format!("C{}", idx + 1)
+                        } else {
+                            format!("Client {}", idx + 1)
+                        };
+                        let tip = if client_count <= 1 {
+                            "Switch viewport and Explorer to Client".to_string()
+                        } else {
+                            format!("Switch viewport and Explorer to Client {}", idx + 1)
+                        };
+                        let resp = draw_target_pill(ui, &label, &tip, active_target == target);
+                        if resp.clicked() && active_target != target {
+                            picked_target = Some(target);
+                        }
+                    }
+
+                    if server_auth {
+                        let badge_text = if compact_sw { "Auth" } else { "Server Auth" };
+                        let font = egui::FontId::proportional(10.5);
+                        let galley = ui.painter().layout_no_wrap(badge_text.to_owned(), font, pal.success);
+                        let size = Vec2::new(galley.size().x + 10.0, 20.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, pal.success.gamma_multiply(0.14));
+                        ui.painter().rect_stroke(
+                            rect,
+                            4.0,
+                            egui::Stroke::new(1.0, pal.success.gamma_multiply(0.45)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            pal.success,
+                        );
+                        resp.on_hover_text("Server Authority is active for this playtest");
+                    }
+
+                    if let Some(target) = picked_target {
+                        self.show_play_target(target);
+                    }
                 }
                 let dev_emul = rustudio_engine::gui::Gui::device_emulator_enabled();
                 let dev_enabled = mode.is_none();

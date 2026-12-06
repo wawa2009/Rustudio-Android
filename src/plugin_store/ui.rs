@@ -36,6 +36,7 @@ pub struct ManageUi {
     pub github_busy: bool,
     pub github_rx: Option<std::sync::mpsc::Receiver<Result<(String, Vec<u8>), String>>>,
     pub publish: Option<PublishDialog>,
+    pub backup_status: Option<(String, bool)>,
     icons: std::collections::HashMap<u64, egui::TextureHandle>,
 }
 
@@ -132,6 +133,36 @@ pub fn show(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedCli
                 perms_page(ui, m, &id);
                 return;
             }
+            if m.safe_mode || m.safe_mode_suspect.is_some() {
+                let pal = theme::current();
+                egui::Frame::new()
+                    .fill(pal.panel_alt)
+                    .stroke(egui::Stroke::new(1.0, pal.warning))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        let banner = if let Some(suspect) = &m.safe_mode_suspect {
+                            format!(
+                                "Plugin Safe Mode: Previous session froze/ANR'd — '{}' was disabled and plugins were paused safely (none were deleted).",
+                                suspect
+                            )
+                        } else {
+                            "Plugin Safe Mode: Previous session froze/ANR'd — plugins were paused safely (none were deleted).".to_string()
+                        };
+                        ui.label(RichText::new(banner).small().color(pal.warning).strong());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Load All Anyway").clicked() {
+                                m.exit_safe_mode_and_load_all();
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                m.safe_mode = false;
+                                m.safe_mode_suspect = None;
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
             header(ui, m, client.clone(), &list);
             ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -197,8 +228,40 @@ fn header(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>
             if ui.small_button("Import Plugin…").clicked() {
                 m.ui.import_dialog_open = true;
             }
+            if ui
+                .small_button("Restore")
+                .on_hover_text("Restore local plugins from Download/Rustudio/Plugins/")
+                .clicked()
+            {
+                match m.restore_local_plugins_from_backup() {
+                    Ok(n) => {
+                        m.ui.backup_status = Some((format!("Restored {n} plugin(s) from backup."), false));
+                    }
+                    Err(e) => {
+                        m.ui.backup_status = Some((e, true));
+                    }
+                }
+            }
+            if ui
+                .small_button("Backup")
+                .on_hover_text("Back up local plugins to Download/Rustudio/Plugins/")
+                .clicked()
+            {
+                let msg = m.backup_all_local_plugins();
+                let is_err = msg.starts_with("No local") || msg.contains("failed");
+                m.ui.backup_status = Some((msg, is_err));
+            }
         });
     });
+    if let Some((msg, is_err)) = m.ui.backup_status.clone() {
+        ui.horizontal_wrapped(|ui| {
+            let col = if is_err { pal.warning } else { pal.success };
+            ui.label(RichText::new(&msg).small().color(col));
+            if ui.small_button("×").clicked() {
+                m.ui.backup_status = None;
+            }
+        });
+    }
     if !m.signed_in {
         ui.label(RichText::new("Signed out: installed plugins and updates need you to sign in (File > Account).").small().color(pal.warning));
     }
@@ -932,13 +995,34 @@ fn import_plugin_dialog(ctx: &egui::Context, m: &mut PluginManager) {
             ui.add_space(8.0);
             ui.label(RichText::new("Built-in Procedural Plugins").strong().size(13.5));
             ui.add_space(4.0);
+            let shakify_dst = m.store.plugins_dir.join("CameraShakify.lua");
+            let shakify_existing = std::fs::read(&shakify_dst).ok();
+            let shakify_outdated = shakify_existing
+                .as_deref()
+                .is_some_and(|b| b != BUILTIN_CAMERA_SHAKIFY);
+            let shakify_label = match shakify_existing.as_deref() {
+                None => "Install Camera Shakify (Procedural 6-DOF)",
+                Some(b) if b != BUILTIN_CAMERA_SHAKIFY => "Update Camera Shakify (6-DOF Pro)",
+                Some(_) => "Reinstall Camera Shakify (Up to date)",
+            };
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Install Camera Shakify (Procedural 6-DOF)").min_size(Vec2::new(0.0, 28.0))).clicked() {
+                let mut btn = egui::Button::new(shakify_label).min_size(Vec2::new(0.0, 28.0));
+                if shakify_outdated {
+                    btn = btn.fill(pal.accent);
+                }
+                if ui.add(btn).clicked() {
                     install_shakify = true;
                 }
             });
+            if shakify_outdated {
+                ui.label(
+                    RichText::new("A newer built-in Camera Shakify version is available — click to upgrade and reload.")
+                        .small()
+                        .color(pal.accent_secondary),
+                );
+            }
             ui.label(
-                RichText::new("Clean-room real-time multi-octave procedural handheld/cinema camera shake with live preview & RuANIMATOR CameraTrack baking.")
+                RichText::new("6-DOF Perlin procedural camera shake with 10 presets, envelopes, live RenderStepped preview, RuANIMATOR track baking & runtime ModuleScript export.")
                     .small()
                     .color(pal.text_dim),
             );
@@ -968,9 +1052,11 @@ fn import_plugin_dialog(ctx: &egui::Context, m: &mut PluginManager) {
         match m.store.ensure_plugins_dir() {
             Ok(dir) => {
                 let dst = dir.join("CameraShakify.lua");
+                let was_existing = dst.exists();
                 match m.save_local(&dst, BUILTIN_CAMERA_SHAKIFY) {
                     Ok(p) => {
-                        m.ui.github_status = Some(format!("Installed & loaded '{}'!", p.name));
+                        let verb = if was_existing { "Updated & reloaded" } else { "Installed & loaded" };
+                        m.ui.github_status = Some(format!("{verb} '{}'!", p.name));
                     }
                     Err(e) => m.ui.github_status = Some(format!("Error: {e}")),
                 }

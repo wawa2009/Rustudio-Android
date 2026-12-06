@@ -102,22 +102,45 @@ pub fn public_asset(asset_id: u64) -> Result<Vec<u8>> {
     public_asset_typed(asset_id).map_err(Error::from)
 }
 
+enum PublicAssetSource {
+    Locations(Vec<String>),
+    Bytes(Vec<u8>),
+}
+
 /// Like [`public_asset`], with HTTP retry information for download scheduling.
 pub fn public_asset_typed(asset_id: u64) -> std::result::Result<Vec<u8>, AssetDownloadError> {
     let a = agent();
-    let location = public_asset_location(&a, asset_id)?;
-    download_location(&a, asset_id, &location)
+    match public_asset_source(&a, asset_id)? {
+        PublicAssetSource::Bytes(bytes) => Ok(bytes),
+        PublicAssetSource::Locations(locations) => {
+            let mut last_err = None;
+            for location in locations {
+                match download_location(&a, asset_id, &location) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                Error(format!("asset {asset_id}: public asset delivery: no download location")).into()
+            }))
+        }
+    }
 }
 
-/// The CDN URL of a public asset: the v1 redirect, else (an answer that is
-/// neither a redirect nor a refusal) the v2 descriptor's first location.
-fn public_asset_location(a: &ureq::Agent, asset_id: u64) -> std::result::Result<String, AssetDownloadError> {
+/// The CDN URL(s) (or direct 200 OK bytes) of a public asset: the v1 redirect,
+/// else (an answer that is neither a redirect nor a refusal) the v2 descriptor's
+/// locations.
+fn public_asset_source(a: &ureq::Agent, asset_id: u64) -> std::result::Result<PublicAssetSource, AssetDownloadError> {
     let url = format!("{PUBLIC_ASSET_V1_URL}?id={asset_id}");
+    let place = crate::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
     let mut r = crate::http::retry_idempotent(
         None,
         |_| {
-            a.get(&url)
-                .config()
+            let mut req = a.get(&url);
+            if place != 0 {
+                req = req.header("Roblox-Place-Id", &place.to_string());
+            }
+            req.config()
                 .max_redirects(0)
                 .max_redirects_will_error(false)
                 .build()
@@ -131,16 +154,30 @@ fn public_asset_location(a: &ureq::Agent, asset_id: u64) -> std::result::Result<
     }
     if r.status().is_redirection() {
         if let Some(location) = r.headers().get("location").and_then(|l| l.to_str().ok()) {
-            return Ok(location.to_string());
+            return Ok(PublicAssetSource::Locations(vec![location.to_string()]));
         }
     }
-    let text = r.body_mut().read_to_string().unwrap_or_default();
-    if let Some(why) = refusal(&text) {
-        return Err(AssetDownloadError::Refused(Error(format!(
-            "asset {asset_id}: public asset delivery: {why}"
-        ))));
+    let ok_status = r.status().is_success();
+    let mut bytes = Vec::new();
+    let _ = r.body_mut().with_config().limit(256 << 20).reader().read_to_end(&mut bytes);
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        if flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out).is_ok() {
+            bytes = out;
+        }
     }
-    public_asset_location_v2(a, asset_id)
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Some(why) = refusal(text) {
+            return Err(AssetDownloadError::Refused(Error(format!(
+                "asset {asset_id}: public asset delivery: {why}"
+            ))));
+        }
+    }
+    // Some regional mirrors/proxies serve the asset body directly on v1 with HTTP 200.
+    if ok_status && !bytes.is_empty() && !bytes.trim_ascii_start().starts_with(b"{") {
+        return Ok(PublicAssetSource::Bytes(bytes));
+    }
+    public_asset_locations_v2(a, asset_id).map(PublicAssetSource::Locations)
 }
 
 /// The message of a JSON `errors` answer (`{"errors":[{"code":11,"message":"…"}]}`).
@@ -152,13 +189,18 @@ fn refusal(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The v2 descriptor's first location (`locations[0].location`).
-fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Result<String, AssetDownloadError> {
+/// All CDN locations from the v2 descriptor (`locations[*].location`).
+fn public_asset_locations_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Result<Vec<String>, AssetDownloadError> {
     let url = format!("{PUBLIC_ASSET_DELIVERY_URL}/{asset_id}");
+    let place = crate::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
     let (status, text, transient_err) = crate::http::retry_idempotent(
         None,
         |_| {
-            let mut r = a.get(&url).call()?;
+            let mut req = a.get(&url);
+            if place != 0 {
+                req = req.header("Roblox-Place-Id", &place.to_string());
+            }
+            let mut r = req.call()?;
             if let Some(error) = AssetDownloadError::transient_response(asset_id, "public asset delivery", &r) {
                 return Ok((r.status().as_u16(), String::new(), Some(error)));
             }
@@ -177,12 +219,16 @@ fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Resu
             "asset {asset_id}: public asset delivery returned HTTP {status}"
         ))
     })?;
-    let location = v
+    let locations: Vec<String> = v
         .get("locations")
-        .and_then(|l| l.get(0))
-        .and_then(|l| l.get("location"))
-        .and_then(|l| l.as_str());
-    let Some(location) = location else {
+        .and_then(|l| l.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.get("location").and_then(|u| u.as_str()))
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .collect();
+    if locations.is_empty() {
         let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
         // v2 answers 200 with the refusal in the body: naming that status
         // only reads as a contradiction.
@@ -195,8 +241,8 @@ fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Resu
             Some(_) => AssetDownloadError::Refused(error),
             None => AssetDownloadError::Other(error),
         });
-    };
-    Ok(location.to_string())
+    }
+    Ok(locations)
 }
 
 /// An asset's bytes from its CDN location; gzip bodies are inflated.
