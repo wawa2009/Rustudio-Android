@@ -887,6 +887,7 @@ pub struct WorldGuiPass {
     pub sun_cascades: SunCascades,
     pipeline: wgpu::RenderPipeline,
     has_vertex_ssbo: bool,
+    can_mip_gpu: bool,
     depth_bgl: wgpu::BindGroupLayout,
     depth_binding: Option<DepthBinding>,
     tex_bgl: wgpu::BindGroupLayout,
@@ -1204,6 +1205,9 @@ impl WorldGuiPass {
                 .replace("c += fx_local(lights[i], p);", "let _skip_i = i;")
                 .replace("let g = glass[glass_idx[list.x + i]];\n        if (fx_hit(g, tone.cam.xyz, d, len)) { t *= 1.0 - g.pos.w; }", "let _skip_g = i;");
         }
+        let adapter_info = device.adapter_info();
+        let can_mip_gpu = adapter_info.backend != wgpu::Backend::Gl
+            && !crate::gpu_caps::is_powervr(&adapter_info);
         let source = crate::gpu_caps::shader_for(device, &source);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui"),
@@ -1645,6 +1649,7 @@ impl WorldGuiPass {
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
             pipeline,
             has_vertex_ssbo,
+            can_mip_gpu,
             depth_bgl,
             depth_binding: None,
             tex_bgl,
@@ -1875,9 +1880,7 @@ impl WorldGuiPass {
                     (t, Some(g))
                 }
             };
-            let adapter_info = device.adapter_info();
-            let mipped = adapter_info.backend != wgpu::Backend::Gl
-                && !crate::gpu_caps::is_powervr(&adapter_info)
+            let mipped = this.can_mip_gpu
                 && tex.size().width.max(tex.size().height) > 1;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)

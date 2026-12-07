@@ -324,19 +324,21 @@ pub fn on_soft_mouse_capture(
     scroll_x: f32,
     scroll_y: f32,
 ) {
-    push_op(ImeOp::MouseCapture {
-        action,
-        dx,
-        dy,
-        button_state,
-        action_button,
-        scroll_x,
-        scroll_y,
-        abs_x: -1.0,
-        abs_y: -1.0,
-        is_captured: true,
-        is_soft: true,
-    });
+    if let Ok(mut q) = QUEUE.lock() {
+        q.push(ImeOp::MouseCapture {
+            action,
+            dx,
+            dy,
+            button_state,
+            action_button,
+            scroll_x,
+            scroll_y,
+            abs_x: -1.0,
+            abs_y: -1.0,
+            is_captured: true,
+            is_soft: true,
+        });
+    }
 }
 
 /// Returns true while a physical hardware mouse is active in `VirtualMouseState`.

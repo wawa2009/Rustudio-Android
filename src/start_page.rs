@@ -47,7 +47,7 @@ enum Msg {
     TemplatePlace(TemplateInfo, Result<rustudio_core::doc::Document, String>, String),
     /// One of the person's templates, read from its stored file.
     /// (key, name, the place file)
-    CustomPlace(String, String, Result<Vec<u8>, String>),
+    CustomPlace(String, String, Result<rustudio_core::doc::Document, String>),
     Done,
 }
 
@@ -89,7 +89,7 @@ pub struct StartPage {
     opening: Option<String>,
     /// A fetched and decoded template place, for the editor to open.
     opened: Option<(TemplateInfo, Result<rustudio_core::doc::Document, String>, String)>,
-    opened_custom: Option<(String, String, Result<Vec<u8>, String>)>,
+    opened_custom: Option<(String, String, Result<rustudio_core::doc::Document, String>)>,
     /// A template just opened: its preview is taken from the 3D view once
     /// the place has loaded (key, document, when it opened).
     tpl_capture: Option<(String, u64, std::time::Instant)>,
@@ -583,14 +583,16 @@ impl Editor {
         self.start.opening = Some(c.name.clone());
         let (client, ep) = self.start_client();
         self.start.spawn(client, ep, move |_, tx| {
-            let r = std::fs::read(&c.file).map_err(|e| format!("{}: {e}", c.file.display()));
+            let r = std::fs::read(&c.file)
+                .map_err(|e| format!("{}: {e}", c.file.display()))
+                .and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, c.name.clone()));
             let _ = tx.send(Msg::CustomPlace(format!("c:{}", c.id), c.name, r));
         });
     }
 
     fn start_finish_custom(&mut self) {
         let Some((key, name, r)) = self.start.opened_custom.take() else { return };
-        match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
+        match r {
             Ok(doc) => {
                 self.set_document(doc);
                 self.start.tpl_capture = Some((key, self.game.doc.id, std::time::Instant::now()));

@@ -188,6 +188,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("WeldConstraint", "Part0") => "Part0Internal",
         ("WeldConstraint", "Part1") => "Part1Internal",
         ("WeldConstraint", "Enabled") => "State",
+        ("Model", "WorldPivot") => "WorldPivotData",
         _ => wire_name(name),
     }
 }
@@ -370,12 +371,26 @@ pub(crate) fn encode_value(
             }
         }
         (0x09, PropValue::Bool(v)) => out.push(u8::from(*v)),
-        (0x0a | 0x2c, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(out, zigzag(*v)),
-        (0x0a | 0x2c, PropValue::Float(v)) if v.is_finite() => put_varint(out, zigzag(v.round() as i64)),
+        (0x0a, PropValue::Bool(v)) => put_varint(out, zigzag(i64::from(*v))),
+        (0x0a, PropValue::Enum(v)) => put_varint(out, zigzag(i64::from(*v))),
+        (0x0a, PropValue::Int(v) | PropValue::Int64(v)) => {
+            let v = i32::try_from(*v).map_err(|_| "int32 property range")?;
+            put_varint(out, zigzag(i64::from(v)));
+        }
+        (0x0a, PropValue::Float(v)) if v.is_finite() => {
+            let v = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            put_varint(out, zigzag(i64::from(v)));
+        }
+        (0x2c, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(out, zigzag(*v)),
+        (0x2c, PropValue::Float(v)) if v.is_finite() => put_varint(out, zigzag(v.round() as i64)),
         (0x07, PropValue::Enum(v)) => put_varint(out, u64::from(*v)),
-        (0x0b, PropValue::Float(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
+        (0x07, PropValue::Int(v) | PropValue::Int64(v)) => {
+            let v = u32::try_from(*v).map_err(|_| "enum property range")?;
+            put_varint(out, u64::from(v));
+        }
+        (0x0b, PropValue::Float(v)) if v.is_finite() => out.extend_from_slice(&(*v as f32).to_le_bytes()),
         (0x0b, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
-        (0x0c, PropValue::Float(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (0x0c, PropValue::Float(v)) if v.is_finite() => out.extend_from_slice(&v.to_le_bytes()),
         (0x0c, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f64).to_le_bytes()),
         (0x02, PropValue::BinaryString(v)) => put_varstr(out, v),
         (0x02, PropValue::String(v)) => put_varstr(out, v.as_bytes()),
@@ -448,10 +463,10 @@ pub(crate) fn encode_value(
             encode_rotation_compressed(out, rot);
         }
         (0x1c | 0x45, PropValue::Ref(reference)) => match reference {
-            Some(id) => {
+            Some(id) if *id != 0 => {
                 put_reference(out, *id);
             }
-            None => out.push(0),
+            _ => out.push(0),
         },
         (0x06 | 0x2e | 0x2f, PropValue::CachedSharedString { hash, .. } | PropValue::SharedHash(hash)) => {
             out.extend_from_slice(hash)
@@ -461,6 +476,17 @@ pub(crate) fn encode_value(
             out.extend_from_slice(bytes);
         }
         (0x08 | 0x02, PropValue::SharedString(bytes)) => put_varstr(out, bytes),
+        (0x08, PropValue::String(v)) => put_varstr(out, v.as_bytes()),
+        (0x38, PropValue::String(v)) => {
+            put_varint(out, 0);
+            put_varint(out, v.len() as u64);
+            out.extend_from_slice(v.as_bytes());
+        }
+        (0x38, PropValue::SharedString(bytes)) => {
+            put_varint(out, 0);
+            put_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
         (0x38, PropValue::BinaryString(bytes) | PropValue::Raw(bytes)) => {
             // Uncompressed buffer: comp_len = 0, decomp_len = len, raw bytes.
             put_varint(out, 0);

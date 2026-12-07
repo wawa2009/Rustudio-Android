@@ -2884,10 +2884,16 @@ pub fn chunk_triangles_many(v: &Voxels, keys: &[[i32; 3]], cube: &(dyn Fn(u8) ->
     if active.is_empty() {
         return out;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(active.len());
+    let max_threads = if cfg!(target_os = "android") {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(2))
+            .clamp(1, 3)
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+    };
+    let threads = max_threads.min(active.len());
     // For small brush batches (<= 3 active chunks), avoid OS thread-spawn and
     // per-thread 315 KB ChunkMeshScratch allocation by reusing thread-local scratch.
     if threads <= 1 || active.len() <= 3 {
@@ -3555,6 +3561,24 @@ pub fn dirty_chunks(old: Option<&Voxels>, new: &Voxels) -> Vec<[i32; 3]> {
     let mut v: Vec<[i32; 3]> = out.into_iter().collect();
     v.sort_unstable();
     v
+}
+
+pub fn changed_chunks_exact(old: Option<&Voxels>, new: &Voxels) -> Vec<[i32; 3]> {
+    let mut changed: Vec<[i32; 3]> = Vec::new();
+    match old {
+        None => changed.extend(new.chunks.keys().copied()),
+        Some(o) => {
+            for (k, c) in &new.chunks {
+                match o.chunks.get(k) {
+                    Some(oc) if oc.mat == c.mat && oc.occ == c.occ && oc.water == c.water => {}
+                    _ => changed.push(*k),
+                }
+            }
+            changed.extend(o.chunks.keys().filter(|k| !new.chunks.contains_key(*k)).copied());
+        }
+    }
+    changed.sort_unstable();
+    changed
 }
 
 impl Voxels {

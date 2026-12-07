@@ -439,6 +439,8 @@ pub struct PluginUi {
     xdrag_dead: bool,
     /// Buttons held over the viewport (the PluginMouse's Button1Up etc.).
     pub(crate) view_buttons: [bool; 2],
+    cached_adorn_hit: Option<(u64, [f32; 2], bool, bool)>,
+    cached_plugin_pick: Option<(u64, u64, [f32; 2], Option<Ref>, Option<(Ref, glam::Vec3)>)>,
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
     layout_sent_sig: (usize, u64, u64),
@@ -1399,12 +1401,37 @@ impl Editor {
         if was_over != now_over {
             self.plugin_ui.queue.push(In::ViewportHover(now_over));
         }
+        let active_plugin = self.plugins.active_plugin().is_some();
         if let Some(p) = pointer {
             let ray = self.game.cam.ray(rect, p);
-            let hit = self.plugin_pick(&ray).map(|(t, d)| (t, ray.at(d)));
+            let xy_rel = [p.x - rect.min.x, p.y - rect.min.y];
+            let need_pick = active_plugin
+                || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+            let hit = if need_pick {
+                let filter = self.plugins.edit_mouse_target_filter();
+                let cam_sig = {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for v in [ray.origin.x, ray.origin.y, ray.origin.z, ray.dir.x, ray.dir.y, ray.dir.z] {
+                        h ^= v.to_bits() as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h
+                };
+                let doc_rev = self.game.doc.journal_end();
+                match &self.plugin_ui.cached_plugin_pick {
+                    Some((cr, cc, cxy, cf, ch)) if *cr == doc_rev && *cc == cam_sig && *cxy == xy_rel && *cf == filter => *ch,
+                    _ => {
+                        let computed = self.plugin_pick(&ray).map(|(t, d)| (t, ray.at(d)));
+                        self.plugin_ui.cached_plugin_pick = Some((doc_rev, cam_sig, xy_rel, filter, computed));
+                        computed
+                    }
+                }
+            } else {
+                None
+            };
             self.plugin_ui.view = ViewIn {
                 rect: Some(rect),
-                xy: Some([p.x - rect.min.x, p.y - rect.min.y]),
+                xy: Some(xy_rel),
                 ray: (ray.origin, ray.dir),
                 hit,
             };
@@ -1457,7 +1484,13 @@ impl Editor {
                 plugin_ui.core.keyboard(ctx, doc);
                 plugin_ui.core_text_focus_visible =
                     plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
-                let events = std::mem::take(&mut plugin_ui.core.events);
+                let mut events = std::mem::take(&mut plugin_ui.core.events);
+                if !plugin_ui.core.pointer_over_sink() {
+                    events.retain(|ev| !matches!(
+                        ev,
+                        GuiEvent::Fire(_, "MouseMoved" | "InputChanged", _)
+                    ));
+                }
                 if !events.is_empty() {
                     plugin_ui.queue.push(In::Gui(events));
                     ctx.request_repaint();
@@ -1484,7 +1517,21 @@ impl Editor {
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let exclusive = self.plugins.active_plugin_exclusive_mouse();
-        let (sync_adorn_hit, sync_handles_hit) = pointer.map_or((false, false), |p| self.plugin_touch_hits_adornment_detail(rect, p));
+        let (sync_adorn_hit, sync_handles_hit) = if self.plugins.is_idle() {
+            (false, false)
+        } else if let Some(p) = pointer {
+            let xy_key = [p.x, p.y];
+            match self.plugin_ui.cached_adorn_hit {
+                Some((f, k, a, h)) if f == self.game.frame_no && k == xy_key => (a, h),
+                _ => {
+                    let (a, h) = self.plugin_touch_hits_adornment_detail(rect, p);
+                    self.plugin_ui.cached_adorn_hit = Some((self.game.frame_no, xy_key, a, h));
+                    (a, h)
+                }
+            }
+        } else {
+            (false, false)
+        };
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
             (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_handles_hit)
@@ -1637,7 +1684,9 @@ impl Editor {
                 (i.pointer.delta(), w)
             });
             let gp = over_gui || adorn_handles;
-            if delta != egui::Vec2::ZERO || !was_over || pos_changed {
+            let want_uis_move = active
+                || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+            if want_uis_move && (delta != egui::Vec2::ZERO || !was_over || pos_changed) {
                 let d = if delta != egui::Vec2::ZERO {
                     [delta.x, delta.y]
                 } else if let Some(old) = prev_xy {
@@ -2084,7 +2133,7 @@ pub(super) fn apply_plugin_ui_flush(
         fire_inputs(rt, flush.queue, flush.active_mouse, gui_service);
     }
     crate::play::game::step_smooth_scrolls(rt, flush.dt);
-    if had_queue || had_keys || mouse_changed {
+    if had_queue || had_keys || (mouse_changed && flush.active_mouse.is_some()) {
         rt.spawn_global("__rs_input_frame_end", vec![Value::Number(0.0)]);
     }
 }
@@ -2532,6 +2581,21 @@ impl Editor {
     /// `BoxHandleAdornment`, `ImageHandleAdornment`, `PyramidHandleAdornment`)
     /// under `Workspace` or `CoreGui`, including adornments whose `Adornee` is
     /// a `Model` (resolved via its world bounding box).
+    pub(crate) fn plugin_touch_hits_adornment_cached(&mut self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        if self.plugins.is_idle() {
+            return false;
+        }
+        let xy_key = [pos.x, pos.y];
+        if let Some((f, k, a, _)) = self.plugin_ui.cached_adorn_hit {
+            if f == self.game.frame_no && k == xy_key {
+                return a;
+            }
+        }
+        let (a, h) = self.plugin_touch_hits_adornment_detail(rect, pos);
+        self.plugin_ui.cached_adorn_hit = Some((self.game.frame_no, xy_key, a, h));
+        a
+    }
+
     pub(crate) fn plugin_touch_hits_adornment(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
         self.plugin_touch_hits_adornment_detail(rect, pos).0
     }

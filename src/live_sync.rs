@@ -191,7 +191,7 @@ pub fn plan(
     for (r, name) in deferred {
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
         if let Some(Variant::Ref(target)) = doc.prop(r, &name) {
-            if target.is_none() || !doc.exists(target) || is_local_live_instance(doc, model, target) {
+            if target.is_none() || !in_place(doc, target) || is_local_live_instance(doc, model, target) {
                 continue;
             }
         }
@@ -231,6 +231,11 @@ pub fn plan(
         {
             continue;
         }
+        if let Some(twin) = rustudio_core::doc::content_twin(wire_name.as_str()) {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr(twin)) {
+                continue;
+            }
+        }
         if wire_name.as_str() == "Source" {
             let text = match doc.prop(r, "Source") {
                 Some(Variant::String(text)) => text,
@@ -252,12 +257,12 @@ pub fn plan(
                 } else if name.as_str() == "WorldPivotData" {
                     Some(Variant::OptionalCFrame(None))
                 } else {
-                    None
+                    rustudio_core::doc::class_default(inst.class.as_str(), name.as_str())
                 }
             })
         };
         if let Some(Variant::Ref(target)) = value {
-            if target.is_some() && (!doc.exists(target) || is_local_live_instance(doc, model, target)) {
+            if target.is_some() && (!in_place(doc, target) || is_local_live_instance(doc, model, target)) {
                 continue;
             }
         }
@@ -554,6 +559,7 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
         V::BinaryString(v)=>P::BinaryString(v.clone().into_vec()),
         V::Attributes(v)=>{let mut bytes=Vec::new();v.to_writer(&mut bytes).ok()?;P::BinaryString(bytes)},
         V::SharedString(v) => P::SharedString(v.data().to_vec()),
+        V::MaterialColors(v) => P::BinaryString(v.encode()),
         V::Color3(v) => P::Color3([v.r, v.g, v.b]), V::Color3uint8(v) => P::Color3uint8([v.r, v.g, v.b]),
         V::Vector2(v) => P::Vector2([v.x, v.y]), V::Vector3(v) => P::Vector3([v.x, v.y, v.z]),
         V::CFrame(v) => P::CFrame { pos: [v.position.x, v.position.y, v.position.z], rot: [v.orientation.x.x, v.orientation.x.y, v.orientation.x.z, v.orientation.y.x, v.orientation.y.y, v.orientation.y.z, v.orientation.z.x, v.orientation.z.y, v.orientation.z.z] },
@@ -980,15 +986,18 @@ pub fn probe_tcp_endpoint(host_port: &str, timeout: std::time::Duration) -> Netw
         return NetworkProbeOutcome::Offline("DNS returned no addresses".into());
     }
 
+    let mut addrs = addrs;
+    addrs.sort_by_key(|a| a.is_ipv6());
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs.into_iter().take(2) {
         let remaining = timeout.saturating_sub(t0.elapsed());
         if remaining.is_zero() {
             return NetworkProbeOutcome::Timeout;
         }
+        let t_conn = std::time::Instant::now();
         match TcpStream::connect_timeout(&addr, remaining) {
             Ok(_stream) => {
-                let rtt_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let rtt_ms = t_conn.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 return NetworkProbeOutcome::Connected { rtt_ms };
             }
             Err(e) => {

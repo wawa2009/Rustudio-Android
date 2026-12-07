@@ -149,7 +149,7 @@ impl crate::app::Editor {
             return Ok("a commit is already waiting for the server".into());
         }
         let conflict = live.drafts.conflict(id);
-        let text = live.drafts.commit_text(id, conflict || replace)?;
+        let text = live.drafts.commit_text(id, replace)?;
         let inst = self.game.doc.dom.get_by_ref(reference).ok_or("The script was removed")?;
         let guid = inst.properties.get(&"ScriptGuid".into()).and_then(|v| match v { rbx_types::Variant::String(g) if !g.is_empty() => Some(g.clone()), _ => None });
         let class = inst.class.to_string();

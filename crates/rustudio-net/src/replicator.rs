@@ -347,6 +347,8 @@ pub struct Schema {
     /// instead of v1. Set by bit 53 (`0x35`) of the header's
     /// engine configuration word.
     pub replication_pv_v2: bool,
+    pub ping_extra_float: bool,
+    pub stream_data_info_v2: bool,
 }
 
 impl Schema {
@@ -363,6 +365,8 @@ impl Schema {
         let mut s = Schema {
             net_asset_handles: (config >> 5) & 1 != 0,
             replication_pv_v2: (config >> 53) & 1 != 0,
+            ping_extra_float: (config >> 51) & 1 != 0,
+            stream_data_info_v2: (config >> 56) & 1 != 0,
             ..Schema::default()
         };
         for _ in 0..c.varint()? {
@@ -1999,7 +2003,10 @@ impl Decoder {
         let clen = c.u32()? as usize;
         let size = c.u32()? as usize;
         let d = unzstd(c.take(clen)?, size)?;
-        self.schema = Some(Schema::parse(&d)?);
+        let parsed = Schema::parse(&d)?;
+        self.ping_extra_float = parsed.ping_extra_float;
+        self.stream_data_info_v2 = parsed.stream_data_info_v2;
+        self.schema = Some(parsed);
         Ok(())
     }
 

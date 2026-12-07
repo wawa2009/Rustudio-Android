@@ -949,6 +949,8 @@ impl PluginHost {
         studio_place_name(doc);
         let pending = self.sync.take(doc);
         let cmds = std::mem::take(&mut self.cmds);
+        #[cfg(target_os = "android")]
+        let deferred_cmds = &mut self.cmds;
         let specs = &mut self.specs;
         let log = &mut self.log;
         let deferred_rev = &mut self.deferred_rev;
@@ -969,7 +971,12 @@ impl PluginHost {
         let lent = pending.fire(&e.rt);
         pre(&e.rt);
         let mut loaded_any = false;
-        for c in cmds {
+        #[cfg(target_os = "android")]
+        let tick_start = std::time::Instant::now();
+        let mut cmds_iter = cmds.into_iter().peekable();
+        while let Some(c) = cmds_iter.next() {
+            #[cfg(target_os = "android")]
+            let is_load = matches!(c, Cmd::Load(_) | Cmd::Reload(_));
             match c {
                 Cmd::Load(id) => loaded_any |= run_load(&e.rt, specs, id, log),
                 Cmd::Wake(id) => {
@@ -1043,6 +1050,15 @@ impl PluginHost {
                         fire_trigger(&e.rt, &t, log);
                     }
                 }
+            }
+            #[cfg(target_os = "android")]
+            if is_load && tick_start.elapsed().as_millis() >= 1500 {
+                if cmds_iter.peek().is_some() {
+                    let mut rest: Vec<Cmd> = cmds_iter.collect();
+                    rest.append(deferred_cmds);
+                    *deferred_cmds = rest;
+                }
+                break;
             }
         }
         if loaded_any {

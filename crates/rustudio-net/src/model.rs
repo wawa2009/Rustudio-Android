@@ -508,6 +508,7 @@ impl LiveModel {
         let r = match existing {
             Some(r) => {
                 self.refs.insert(id, r);
+                self.resolve_pending_refs(id, r);
                 r
             }
             None => self.insert_child(root, id, &class, &[("Name".into(), PropValue::String(class.clone()))]),
@@ -580,6 +581,9 @@ fn content_legacy_names(twin: &str) -> &'static [&'static str] {
     match twin {
         "MeshContent" => &["MeshId"],
         "TextureContent" => &["TextureID", "TextureId", "Texture"],
+        "VideoContent" => &["Video"],
+        "CursorIconContent" => &["CursorIcon"],
+        "ActivatedCursorIconContent" => &["ActivatedCursorIcon"],
         "ShirtTemplateContent" => &["ShirtTemplate"],
         "PantsTemplateContent" => &["PantsTemplate"],
         "GraphicContent" => &["Graphic"],
@@ -864,6 +868,7 @@ pub fn typed_value(v: &Variant) -> Option<PropValue> {
         },
         Variant::ContentId(c) => Some(PropValue::String(c.as_str().to_string())),
         Variant::Tags(t) => Some(PropValue::SharedString(t.encode())),
+        Variant::MaterialColors(v) => Some(PropValue::BinaryString(v.encode())),
         _ => None,
     }
 }

@@ -1092,8 +1092,16 @@ impl CloudApi {
                     })?;
                     let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let created = if r.get("createdTime").is_some() { s("createdTime") } else { s("created") };
-                    // saveType is a number there (its names aren't known yet).
-                    let kind = s("saveType");
+                    let kind = match r.get("saveType") {
+                        Some(x) if x.is_string() => x.as_str().unwrap_or("").to_string(),
+                        Some(x) => match x.as_u64() {
+                            Some(1) => "Auto".to_string(),
+                            Some(2) => "Manual".to_string(),
+                            Some(n) => n.to_string(),
+                            None => String::new(),
+                        },
+                        None => String::new(),
+                    };
                     let published = r.get("isPublished").and_then(|x| x.as_bool()).unwrap_or(false);
                     Some(VersionInfo {
                         version: num,
@@ -1178,9 +1186,18 @@ impl CloudApi {
         }
         let url = format!("{}/v1/universes/{universe_id}/teamcreate", self.ep.develop);
         let body = serde_json::json!({ "isEnabled": enabled }).to_string();
-        let (status, text) = self
+        let (mut status, mut text) = self
             .session
             .send_csrf("PATCH", &url, "application/json", body.as_bytes())?;
+        if matches!(status, 404 | 405 | 501) {
+            if let Ok((st2, t2)) = self
+                .session
+                .send_csrf("POST", &url, "application/json", body.as_bytes())
+            {
+                status = st2;
+                text = t2;
+            }
+        }
         if (200..300).contains(&status) {
             Ok(enabled)
         } else {
@@ -1196,70 +1213,80 @@ impl CloudApi {
             return Err(Error::new("Missing universe ID"));
         }
         let url = format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop);
-        let v = self.get_json(&url, "universe permissions")?;
+        let rows = match self.develop_pages(&url, "universe permissions") {
+            Ok(r) => r,
+            Err(_) => self
+                .get_json(&url, "universe permissions")?
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
         let mut out = Vec::new();
-        if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
-            for item in arr {
-                let get_str = |keys: &[&str]| -> String {
-                    for k in keys {
-                        if let Some(val) = item.get(*k) {
-                            if let Some(s) = val.as_str() {
-                                if !s.is_empty() {
-                                    return s.to_string();
-                                }
-                            } else if let Some(n) = val.as_u64() {
-                                return n.to_string();
+        for item in &rows {
+            let get_str = |keys: &[&str]| -> String {
+                for k in keys {
+                    if let Some(val) = item.get(*k) {
+                        if let Some(s) = val.as_str() {
+                            if !s.is_empty() {
+                                return s.to_string();
                             }
+                        } else if let Some(n) = val.as_u64() {
+                            return n.to_string();
                         }
                     }
-                    String::new()
-                };
-                let subject_type = {
-                    let s = get_str(&["subjectType", "SubjectType"]);
-                    if s.is_empty() {
-                        if item.get("groupId").is_some() {
-                            "Group".to_string()
-                        } else if item.get("rolesetId").is_some() {
-                            "Roleset".to_string()
-                        } else {
-                            "User".to_string()
-                        }
-                    } else {
-                        s
-                    }
-                };
-                let id_str = get_str(&[
-                    "userId", "subjectId", "SubjectId", "groupId", "rolesetId",
-                ]);
-                let subject_id = id_str.parse::<u64>().unwrap_or(0);
-                let name = {
-                    let s = get_str(&[
-                        "userName",
-                        "username",
-                        "subjectName",
-                        "SubjectName",
-                        "groupName",
-                        "rolesetName",
-                        "name",
-                    ]);
-                    if s.is_empty() {
-                        format!("{subject_type} #{subject_id}")
-                    } else {
-                        s
-                    }
-                };
-                let action = {
-                    let s = get_str(&["action", "Action"]);
-                    if s.is_empty() { "Edit".to_string() } else { s }
-                };
-                if subject_id != 0 {
-                    out.push(UniverseCollaborator {
-                        subject_type,
-                        subject_id,
-                        name,
-                        action,
-                    });
                 }
+                String::new()
+            };
+            let subject_type = {
+                let s = get_str(&["subjectType", "SubjectType"]);
+                if s.is_empty() {
+                    if item.get("rolesetId").is_some() {
+                        "Roleset".to_string()
+                    } else if item.get("groupId").is_some() {
+                        "Group".to_string()
+                    } else {
+                        "User".to_string()
+                    }
+                } else {
+                    s
+                }
+            };
+            let id_str = if subject_type.eq_ignore_ascii_case("Roleset") {
+                get_str(&["rolesetId", "subjectId", "SubjectId", "groupId", "userId"])
+            } else if subject_type.eq_ignore_ascii_case("Group") {
+                get_str(&["groupId", "subjectId", "SubjectId", "rolesetId", "userId"])
+            } else {
+                get_str(&["userId", "subjectId", "SubjectId", "groupId", "rolesetId"])
+            };
+            let subject_id = id_str.parse::<u64>().unwrap_or(0);
+            let name = {
+                let s = get_str(&[
+                    "userName",
+                    "username",
+                    "subjectName",
+                    "SubjectName",
+                    "groupName",
+                    "rolesetName",
+                    "name",
+                ]);
+                if s.is_empty() {
+                    format!("{subject_type} #{subject_id}")
+                } else {
+                    s
+                }
+            };
+            let action = {
+                let s = get_str(&["action", "Action"]);
+                if s.is_empty() { "Play".to_string() } else { s }
+            };
+            if subject_id != 0 {
+                out.push(UniverseCollaborator {
+                    subject_type,
+                    subject_id,
+                    name,
+                    action,
+                });
             }
         }
         Ok(out)
@@ -1520,13 +1547,66 @@ impl CloudApi {
             }
         }
 
-        if last_err.contains("PermissionResolution") && action.eq_ignore_ascii_case("Edit") {
+        if (last_err.contains("PermissionResolution") || last_err.contains("cannot be granted to this subject")) && action.eq_ignore_ascii_case("Edit") {
             Err(Error(format!(
                 "Roblox blocked Edit access for {username} (on personal games, they must be on your Roblox Friends list and age-eligible — try Play access or add them as a friend first)."
             )))
         } else {
             Err(Error(format!("Could not invite {username}: {last_err}")))
         }
+    }
+
+    pub fn update_collaborator_role(
+        &self,
+        universe_id: u64,
+        subject_type: &str,
+        subject_id: u64,
+        old_action: &str,
+        new_action: &str,
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Missing universe ID"));
+        }
+        if old_action.eq_ignore_ascii_case(new_action) {
+            return Ok(());
+        }
+        let body = serde_json::json!([{
+            "subjectType": subject_type,
+            "subjectId": subject_id.to_string(),
+            "action": new_action,
+        }])
+        .to_string();
+        let urls = [
+            format!("{}/v2/universes/{universe_id}/permissions_batched", self.ep.develop),
+            format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop),
+        ];
+        let mut granted = false;
+        let mut last_err = String::new();
+        for url in &urls {
+            match self
+                .session
+                .send_csrf("POST", url, "application/json", body.as_bytes())
+            {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    granted = true;
+                    break;
+                }
+                Ok((status, text)) => {
+                    last_err = parse_roblox_error_msg(&text)
+                        .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
+                    if !matches!(status, 404 | 405 | 501) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if !granted {
+            return Err(Error(format!("Could not update collaborator role: {last_err}")));
+        }
+        self.remove_collaborator(universe_id, subject_type, subject_id, old_action)
     }
 
     /// Removes a collaborator's permission from a universe.

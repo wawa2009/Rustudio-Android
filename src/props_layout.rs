@@ -252,7 +252,17 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
                 || name == "UniqueId"
                 || (c == "StyleQuery" && m.category == "Conditions")
                 || (c == "Path2D" && name == "Transparency")
-                || (c == "MaterialService" && (name == "Use2022Materials" || name.ends_with("Name")));
+                || (c == "MaterialService" && (name == "Use2022Materials" || name.ends_with("Name")))
+                || (c == "Workspace" && name == "AuthorityMode")
+                || (c == "StarterPlayer" && name == "CreateDefaultPlayerModule")
+                || (matches!(c.as_str(), "SurfaceAppearance" | "Decal")
+                    && matches!(name.as_str(), "TexturePack" | "TexturePackContent"))
+                || (matches!(c.as_str(), "AudioEmitter" | "AudioListener")
+                    && matches!(name.as_str(), "DistanceAttenuation" | "AngleAttenuation"))
+                || (c == "TextChatService" && name == "ChatVersion")
+                || (c == "Chat" && name == "LoadDefaultChat")
+                || (c == "AudioDeviceInput" && matches!(name.as_str(), "Active" | "AccessType"))
+                || (c == "GamepadService" && name == "GamepadCursorEnabled");
             let always_camera = class == "Camera" && matches!(name.as_str(), "FieldOfView" | "FieldOfViewMode" | "CameraType" | "CameraSubject" | "CFrame" | "Focus" | "HeadScale" | "HeadLocked");
             if !always_camera && (m.hidden || m.deprecated || !shown_security || !browsable(&chain, name) || left_out(class, name)) {
                 continue;
@@ -265,7 +275,7 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             if category.is_empty() {
                 category = "Data".into();
             }
-            if category == "Permissions" && !(is("Model") || is("LuaSourceContainer")) {
+            if category == "Permissions" && name == "IsInSandbox" && !(is("Model") || is("LuaSourceContainer")) {
                 continue;
             }
             if matches!(class, "Workspace" | "Terrain") && matches!(category.as_str(), "Transform" | "Pivot") {

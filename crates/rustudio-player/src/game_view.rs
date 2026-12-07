@@ -1927,12 +1927,13 @@ impl Game {
     /// changed, and their neighbours, are re-meshed: round 21), the water as
     /// one see-through mesh.
     fn sync_terrain(&mut self) {
+        if self.renderer.is_none() || self.render_state.is_none() {
+            return;
+        }
         let terrain = self
             .doc
             .workspace()
             .and_then(|ws| self.doc.find_child(ws, "Terrain"));
-        // A Terrain Editor stroke hands its voxels and touched chunks over
-        // (no decode, no full compare).
         let brushed = self.terrain_brushed.take();
         let (voxels, brushed) = match brushed {
             Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
@@ -1960,6 +1961,7 @@ impl Game {
                 renderer.remove_item(old);
             }
             self.terrain_drawn_chunks.clear();
+            self.terrain_pending_chunks.clear();
             self.terrain_grass_chunks.clear();
             self.terrain_grass_built.clear();
             self.terrain_tris = 0;
@@ -1977,6 +1979,7 @@ impl Game {
                 renderer.remove_item(old);
             }
             self.terrain_drawn_chunks.clear();
+            self.terrain_pending_chunks.clear();
             self.terrain_grass_chunks.clear();
             self.terrain_grass_built.clear();
         }
@@ -2004,9 +2007,23 @@ impl Game {
                 }
             }
         }
-        // Meshed a batch at a time on several threads, applied in order.
-        let meshed = to_mesh
-            .chunks(256)
+        let immediate = if to_mesh.len() > 64 {
+            let cam_pos = self.cam.pos;
+            to_mesh.sort_unstable_by(|a, b| {
+                let da = (glam::Vec3::new((a[0] * 64 + 32) as f32, (a[1] * 64 + 32) as f32, (a[2] * 64 + 32) as f32) - cam_pos).length_squared();
+                let db = (glam::Vec3::new((b[0] * 64 + 32) as f32, (b[1] * 64 + 32) as f32, (b[2] * 64 + 32) as f32) - cam_pos).length_squared();
+                db.total_cmp(&da)
+            });
+            let split = to_mesh.len().saturating_sub(32);
+            let now_batch = to_mesh.split_off(split);
+            self.terrain_pending_chunks = to_mesh;
+            now_batch
+        } else {
+            self.terrain_pending_chunks.clear();
+            to_mesh
+        };
+        let meshed = immediate
+            .chunks(64)
             .flat_map(|batch| batch.iter().zip(rustudio_core::terrain::chunk_triangles_many(&voxels, batch, &cube)));
         for (key, verts) in meshed {
             if verts.is_empty() {
@@ -2023,7 +2040,6 @@ impl Game {
                 } else {
                     self.terrain_grass_chunks.remove(key);
                 }
-                // Its blades are made again (sync_terrain_grass).
                 if self.terrain_grass_built.remove(key) {
                     renderer.set_terrain_grass(&device, *key, &[]);
                 }
@@ -2203,6 +2219,69 @@ impl Game {
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
     }
 
+    fn pump_pending_terrain_chunks(&mut self, ctx: &egui::Context) {
+        if self.terrain_pending_chunks.is_empty() {
+            return;
+        }
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            return;
+        };
+        let Some((doc_id, _, voxels)) = self.terrain_drawn.as_ref() else {
+            self.terrain_pending_chunks.clear();
+            return;
+        };
+        if *doc_id != self.doc.id {
+            self.terrain_pending_chunks.clear();
+            return;
+        }
+        let device = rs.device.clone();
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+        let start = std::time::Instant::now();
+        let mut batch = Vec::with_capacity(24);
+        while !self.terrain_pending_chunks.is_empty() && start.elapsed() < std::time::Duration::from_millis(8) {
+            batch.clear();
+            for _ in 0..24 {
+                if let Some(k) = self.terrain_pending_chunks.pop() {
+                    batch.push(k);
+                } else {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let meshed = rustudio_core::terrain::chunk_triangles_many(voxels, &batch, &cube);
+            for (key, verts) in batch.iter().zip(meshed) {
+                if verts.is_empty() {
+                    self.terrain_grass_chunks.remove(key);
+                    if self.terrain_grass_built.remove(key) {
+                        renderer.set_terrain_grass(&device, *key, &[]);
+                    }
+                    if self.terrain_drawn_chunks.remove(key) {
+                        renderer.set_terrain_chunk(&device, *key, &[]);
+                    }
+                } else {
+                    if rustudio_core::terrain::chunk_has_grass_top(&verts) {
+                        self.terrain_grass_chunks.insert(*key);
+                    } else {
+                        self.terrain_grass_chunks.remove(key);
+                    }
+                    if self.terrain_grass_built.remove(key) {
+                        renderer.set_terrain_grass(&device, *key, &[]);
+                    }
+                    self.terrain_drawn_chunks.insert(*key);
+                    renderer.set_terrain_chunk(&device, *key, &verts);
+                }
+            }
+        }
+        self.terrain_tris = renderer.terrain_triangles();
+        if !self.terrain_pending_chunks.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Terrain.Decoration grass on the Grass-topped chunks near the camera:
     /// one chunk's blades made per frame, far ones dropped (round 21).
     fn sync_terrain_grass(&mut self) {
@@ -2379,11 +2458,13 @@ impl Game {
         if std::mem::take(&mut self.scene.terrain_dirty) {
             self.sync_terrain();
         }
+        self.pump_pending_terrain_chunks(ctx);
         self.sync_terrain_params();
         self.sync_terrain_grass();
         // Decoration sways in Edit mode too, even when input is idle.
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            let ms = if self.is_playing() { 16 } else { 33 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
     }
 
@@ -2817,7 +2898,11 @@ impl Game {
                 },
             );
             if live {
-                ctx.request_repaint();
+                if self.is_playing() {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                }
             }
         }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).

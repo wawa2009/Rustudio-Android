@@ -2510,35 +2510,45 @@ impl Document {
                 })
         });
         if let Some(inst) = self.dom.get_by_ref_mut(r) {
-            inst.properties.insert(name, value);
-            self.mark_prop(r, name);
+            if inst.properties.get(&name) != Some(&value) {
+                inst.properties.insert(name, value);
+                self.mark_prop(r, name);
+            }
         }
         if let Some((twin_name, twin_val)) = twin {
             let twin_ustr = ustr(twin_name);
             if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                inst.properties.insert(twin_ustr, twin_val);
-                self.mark_prop(r, twin_ustr);
+                if inst.properties.get(&twin_ustr) != Some(&twin_val) {
+                    inst.properties.insert(twin_ustr, twin_val);
+                    self.mark_prop(r, twin_ustr);
+                }
             }
         }
     }
 
     pub fn rename(&mut self, r: Ref, name: &str) {
-        let Some(inst) = self.dom.get_by_ref_mut(r) else {
-            return;
-        };
-        if inst.name == name {
-            return;
-        }
-        let old = std::mem::replace(&mut inst.name, name.to_string());
-        self.push(
-            format!("Rename to {name}"),
-            vec![Change::Name {
+        self.rename_many(&[r], name);
+    }
+
+    pub fn rename_many(&mut self, refs: &[Ref], name: &str) {
+        let mut changes = Vec::new();
+        for &r in refs {
+            let Some(inst) = self.dom.get_by_ref_mut(r) else {
+                continue;
+            };
+            if inst.name == name {
+                continue;
+            }
+            let old = std::mem::replace(&mut inst.name, name.to_string());
+            changes.push(Change::Name {
                 r,
                 old,
                 new: name.into(),
-            }],
-            None,
-        );
+            });
+        }
+        if !changes.is_empty() {
+            self.push(format!("Rename to {name}"), changes, None);
+        }
     }
 
     /// Moves instances under a new parent. Refuses cycles, services and the root.

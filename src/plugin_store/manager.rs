@@ -389,15 +389,24 @@ impl PluginManager {
     }
 
     /// Once a frame.
-    pub fn tick(&mut self, client: Option<SharedClient>, frame_no: u64) {
-        if !self.started && self.loading_on() {
+    pub fn tick(&mut self, client: Option<SharedClient>, frame_no: u64, can_execute_plugins: bool) {
+        for flag_path in anr_flag_paths(&self.store.root) {
+            if flag_path.exists() {
+                let _ = std::fs::remove_file(&flag_path);
+                if !self.safe_mode {
+                    self.safe_mode = true;
+                    self.startup.clear();
+                    self.info("Plugin Safe Mode: previous session froze/ANR'd — auto-loading plugins paused (none were deleted).");
+                }
+            }
+        }
+        if !self.started && self.loading_on() && can_execute_plugins {
             self.started = true;
             self.queue_startup();
             self.watcher = Some(Watcher::new(&self.store.plugins_dir));
         }
-        // One plugin a frame, from the second frame.
         let mut armed_this_tick = false;
-        if frame_no >= 2 {
+        if frame_no >= 2 && can_execute_plugins {
             if let Some(p) = self.startup.pop_front() {
                 if !self.runtime.loaded().contains(&p.id) {
                     if p.kind == PluginKind::Installed && super::verify_model_file(&p.path).is_err() {
@@ -426,7 +435,7 @@ impl PluginManager {
                 }
             }
         }
-        if self.boot_guard_active && !armed_this_tick {
+        if self.boot_guard_active && !armed_this_tick && can_execute_plugins {
             self.boot_guard_frames = self.boot_guard_frames.saturating_add(1);
             if self.boot_guard_frames >= 5 {
                 self.clear_boot_guard();
@@ -887,7 +896,8 @@ impl PluginManager {
                             Why::Repair => self.info(format!("Repaired plugin {} ({id})", p.name)),
                             Why::Fetch => {}
                         }
-                        if p.enabled && self.loading_on() {
+                        if p.enabled && self.loading_on() && !self.safe_mode {
+                            self.arm_boot_guard(&p);
                             let r = if was_loaded { self.runtime.reload(&p) } else { self.runtime.load(&p) };
                             if let Err(e) = r {
                                 self.errors.insert(id.clone(), e.clone());
@@ -1221,7 +1231,7 @@ mod tests {
             let _ = release.recv_timeout(std::time::Duration::from_secs(3));
         });
         locked.recv().unwrap();
-        manager.tick(Some(client), 1);
+        manager.tick(Some(client), 1, true);
         let _ = done.send(());
         worker.join().unwrap();
         assert!(manager.signed_in);
@@ -1239,10 +1249,10 @@ mod tests {
         store.set_enabled("off.lua", false).unwrap();
         store.install_bytes(InstalledMeta { plugin_asset_id: 9, asset_version_id: 90, enabled: true, ..Default::default() }, &tiny_rbxm()).unwrap();
         let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
-        m.tick(None, 1);
+        m.tick(None, 1, true);
         assert!(m.runtime.loaded().is_empty(), "nothing on the first frame");
         for f in 2..10 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         assert_eq!(m.runtime.loaded(), ["user_a.lua", "user_b.lua", "cloud_9"]);
         m.set_enabled(None, "user_b.lua", false);
@@ -1259,7 +1269,7 @@ mod tests {
         m.on_place_opened();
         assert!(m.runtime.loaded().is_empty());
         for f in 10..20 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         // a, off (turned on), Saved; b is off and 9 was removed.
         assert_eq!(m.runtime.loaded(), ["user_a.lua", "user_off.lua", "user_Saved.rbxmx"]);
@@ -1281,7 +1291,7 @@ mod tests {
             .unwrap();
         let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
         for f in 1..6 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         assert_eq!(m.runtime.loaded(), ["user_helper.lua", "cloud_12"]);
 
@@ -1344,7 +1354,7 @@ mod tests {
             why: Why::Repair,
         })
         .unwrap();
-        m.tick(None, 2);
+        m.tick(None, 2, true);
         assert!(m.store.is_installed(404));
         assert!(m.runtime.loaded().contains(&"cloud_404".to_string()));
         assert!(m.missing_enabled_asset_ids().is_empty());
@@ -1398,13 +1408,13 @@ mod tests {
 
         // Start with runtime disabled on frame 1 (like HostBridge before host_enabled flips).
         let mut m = PluginManager::new(store, Box::new(DocFollowingRuntime { enabled: false, loaded: Vec::new() }));
-        m.tick(None, 1);
+        m.tick(None, 1, true);
         assert!(m.runtime.loaded().is_empty());
 
         // Enable runtime and open place: on_place_opened must still queue unloaded enabled plugins.
         m.runtime = Box::new(DocFollowingRuntime { enabled: true, loaded: Vec::new() });
         m.on_place_opened();
-        m.tick(None, 2);
+        m.tick(None, 2, true);
         assert!(m.runtime.loaded().contains(&"cloud_808".to_string()));
 
         // Reload works dynamically and clears any prior error.
@@ -1440,8 +1450,8 @@ mod tests {
             )
             .unwrap();
         let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
-        m.tick(None, 1);
-        m.tick(None, 2);
+        m.tick(None, 1, true);
+        m.tick(None, 2, true);
         assert!(m.runtime.loaded().is_empty());
 
         m.tx.send(Msg::Synced(Ok(Box::new(Synced {
@@ -1460,8 +1470,8 @@ mod tests {
             perms: Vec::new(),
         }))))
         .unwrap();
-        m.tick(None, 3);
-        m.tick(None, 4);
+        m.tick(None, 3, true);
+        m.tick(None, 4, true);
         assert!(m.runtime.loaded().contains(&"cloud_909".to_string()));
     }
 
@@ -1497,7 +1507,7 @@ mod tests {
         );
 
         for f in 1..12 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         assert_eq!(m.runtime.loaded(), ["user_good.lua"]);
         assert!(
@@ -1527,7 +1537,7 @@ mod tests {
         assert!(!anr_flag.exists(), "ANR flag should be consumed on startup");
 
         for f in 1..6 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         assert!(
             m.runtime.loaded().is_empty(),
@@ -1539,7 +1549,7 @@ mod tests {
         assert!(m.safe_mode_suspect.is_none());
 
         for f in 6..15 {
-            m.tick(None, f);
+            m.tick(None, f, true);
         }
         assert_eq!(m.runtime.loaded(), ["user_alpha.lua", "user_beta.lua"]);
         assert!(alpha.exists() && beta.exists());

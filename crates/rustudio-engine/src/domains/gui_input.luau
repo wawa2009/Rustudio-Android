@@ -1745,10 +1745,18 @@ local function step_adorns()
     if next(tracked.Adorn) == nil then
         if hover_a or press then G.set_adorn_hot(false) end
         hover_a = nil press = nil
+        ADORN_H.last_ray = nil
         return
     end
     local o, d = G.mouse_ray()
     if d.Magnitude < 0.5 then return end
+    local lr = ADORN_H.last_ray
+    if not press and lr and lr[1] == o.X and lr[2] == o.Y and lr[3] == o.Z
+        and lr[4] == d.X and lr[5] == d.Y and lr[6] == d.Z
+    then
+        return
+    end
+    ADORN_H.last_ray = { o.X, o.Y, o.Z, d.X, d.Y, d.Z }
     if not press then
         local best, best_err, ba, bp
         for a in tracked.Adorn do
@@ -4057,14 +4065,14 @@ local function step_all(dt)
     if not edit then step_prompts() end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     step_ui_buttons()
-    return styles_dirty
+    return (styles_dirty
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil
         or active_drag ~= nil
         or hover_a ~= nil
         or press ~= nil
         or mouse_moved
-        or focused ~= nil
+        or focused ~= nil), (next(tracked.Adorn) ~= nil)
 end
 
 -- The Play server's plugin widgets (plugin_host/widgets_ui.rs, GUI
@@ -4095,12 +4103,12 @@ function M.ui_button(btn, down)
 end
 
 function M.step(dt)
-    local ok, res = xpcall(step_all, debug.traceback, dt)
+    local ok, res, track = xpcall(step_all, debug.traceback, dt)
     if not ok then
         log("error", "gui_input step: " .. tostring(res):gsub("\n", " | "))
-        return true
+        return true, true
     end
-    return res == true
+    return res == true, track == true
 end
 
 return M

@@ -334,6 +334,14 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
         match ev {
             GuiEvent::Fire(r, name, args) => {
+                if matches!(name, "MouseMoved" | "InputChanged") {
+                    let listening = rustudio_engine::runtime::world(lua)
+                        .ok()
+                        .is_some_and(|w| w.listening.contains(&r));
+                    if !listening {
+                        return;
+                    }
+                }
                 let vals: Vec<Value> = args
                     .iter()
                     .filter_map(|a| match a {

@@ -242,6 +242,16 @@ fn build_api(raw: RawDump) -> Option<Api> {
                     | ("MeshPart", "MeshContent")
                     | ("HttpService", "HttpEnabled")
                     | ("MaterialService", "Use2022Materials")
+                    | ("TextChatService", "ChatVersion")
+                    | ("Chat", "LoadDefaultChat")
+                    | ("AudioDeviceInput", "Active")
+                    | ("GamepadService", "GamepadCursorEnabled")
+                    | ("NetworkSettings", "HttpProxyEnabled" | "HttpProxyURL")
+                    | (
+                        "UserGameSettings",
+                        "VREnabled" | "VRRotationIntensity" | "VRSafetyBubbleMode" | "VignetteEnabled"
+                    )
+                    | ("Studio", "LocalAssetsFolder")
             ) || (c.name == "MaterialService"
                 && kind == Kind::Property
                 && mname.ends_with("Name"));
@@ -250,7 +260,8 @@ fn build_api(raw: RawDump) -> Option<Api> {
                     || (kind == Kind::Property
                         && !matches!(write_sec.as_str(), "None" | "PluginSecurity")));
             let deprecated = has_tag(&m.tags, "Deprecated");
-            let unhide_2026 = c.name == "UIGradient" && matches!(mname.as_str(), "Scale" | "TileMode" | "Type");
+            let unhide_2026 = (c.name == "UIGradient" && matches!(mname.as_str(), "Scale" | "TileMode" | "Type"))
+                || (c.name == "MaterialVariant" && mname == "AlphaMode");
             let hidden = !unhide_2026 && (has_tag(&m.tags, "Hidden") || has_tag(&m.tags, "NotBrowsable"));
             let (vt_cat, vt_name) = match m.value_type {
                 Some(vt) => (vt.category.unwrap_or_default(), vt.name.unwrap_or_default()),

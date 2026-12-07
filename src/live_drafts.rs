@@ -176,6 +176,15 @@ impl DraftStore {
         self.dirty.insert(id);
         self.sources.get(&id).cloned()
     }
+    pub fn remove(&mut self, id: u64) {
+        self.drafts.remove(&id);
+        self.sources.remove(&id);
+        self.dirty.remove(&id);
+        if let Some(path) = self.path(id) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.keys.remove(&id);
+    }
     fn path(&self, id: u64) -> Option<PathBuf> {
         self.keys
             .get(&id)

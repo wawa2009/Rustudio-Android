@@ -263,6 +263,10 @@ impl Editor {
                 true,
                 Some(self.is_avatar_tool_open(crate::studio_panels::anim_editor::AvatarToolPanel::AccessoryFitter)),
             ),
+            "attach_part" => (
+                true,
+                Some(self.is_avatar_tool_open(crate::studio_panels::anim_editor::AvatarToolPanel::PartAttacher) || self.ui.anim.attach_drawer_open),
+            ),
             "adaptive" => (
                 true,
                 Some(self.is_avatar_tool_open(crate::studio_panels::anim_editor::AvatarToolPanel::AdaptiveWrap)),
@@ -1046,6 +1050,13 @@ impl Editor {
             }
             "accessory_editor" => {
                 self.toggle_avatar_tool_panel(crate::studio_panels::anim_editor::AvatarToolPanel::AccessoryFitter);
+            }
+            "attach_part" => {
+                if self.ui.anim.anim_open {
+                    self.ui.anim.attach_drawer_open = !self.ui.anim.attach_drawer_open;
+                } else {
+                    self.toggle_avatar_tool_panel(crate::studio_panels::anim_editor::AvatarToolPanel::PartAttacher);
+                }
             }
             "adaptive" => {
                 self.toggle_avatar_tool_panel(crate::studio_panels::anim_editor::AvatarToolPanel::AdaptiveWrap);

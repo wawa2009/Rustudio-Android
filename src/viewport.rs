@@ -596,6 +596,9 @@ impl Editor {
     /// selects the individual limb directly so it can be posed/animated with 3D gizmos.
     fn selection_target(&self, r: Ref) -> Ref {
         if self.ui.anim.anim_open {
+            if self.is_active_rig_part(r) {
+                return r;
+            }
             if let Some(rig_r) = self.ui.anim.active_rig_ref() {
                 if r == rig_r {
                     return r;
@@ -1159,7 +1162,7 @@ impl Editor {
         changes.extend(crate::part_drag::pivot_changes(&self.game.doc, drag.undo_pivots.as_ref().unwrap_or(&drag.pivots)));
         let moved_parts: Vec<Ref> = drag.parts.iter().map(|(r, _, _)| *r).collect();
         self.game.doc.record_props(label, changes);
-        if matches!(drag.handle.tool, Tool::Rotate | Tool::Move | Tool::Transform) {
+        if matches!(drag.handle.tool, Tool::Rotate | Tool::Move | Tool::Transform | Tool::Scale) {
             self.capture_3d_pose_for_parts(&moved_parts);
         }
         if let Some(rend) = self.game.renderer.as_mut() {
@@ -1961,7 +1964,9 @@ impl Editor {
                         && pointer.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p)))
                     || (!driving
                         && !self.plugins.is_idle()
-                        && pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p))),
+                        && (!self.virtual_mouse.has_active_touch()
+                            || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed()))
+                        && pointer.is_some_and(|p| self.plugin_touch_hits_adornment_cached(rect, p))),
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving
@@ -1993,10 +1998,7 @@ impl Editor {
             .play
             .as_ref()
             .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
-        let roblox_dragger_idle = self
-            .builtin_tools
-            .use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
-            && self.tool == Tool::None;
+
         let pointer_on_joystick = pointer.is_some_and(|p| joystick_zone.is_some_and(|jr| jr.contains(p)));
         let press_started_on_joystick = ctx
             .input(|i| i.pointer.press_origin())
@@ -2013,7 +2015,7 @@ impl Editor {
             && !press_started_on_overlay
             && !pointer_on_overlay
             && !self.clean_view
-            && !roblox_dragger_idle
+            && self.tool != Tool::None
             && self.plugins.active_plugin().is_none()
             && !joystick_or_look_busy
             && !pointer_on_joystick

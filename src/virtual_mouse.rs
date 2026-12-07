@@ -166,6 +166,10 @@ impl VirtualMousePad {
 
     /// Returns true if the virtual mouse feature should currently be visible
     /// (enabled in settings and not auto-hidden by soft keyboard or physical mouse).
+    pub fn has_active_touch(&self) -> bool {
+        !self.pad_touches.is_empty() || self.pill_touch.is_some()
+    }
+
     pub fn is_visible(&self, kb_open: bool) -> bool {
         if !rustudio_core::rustudio_settings::virtual_mouse_enabled() {
             return false;
@@ -430,6 +434,15 @@ impl VirtualMousePad {
                         had_pad_touch = true;
                         intercepted.push((id, phase, pos));
                         if phase == TouchPhase::Start {
+                            if self.pad_touches.remove(&id).is_some() {
+                                self.lmb_touches.remove(&id);
+                                self.rmb_touches.remove(&id);
+                                self.mmb_touches.remove(&id);
+                                if self.tap_drag_touch == Some(id) {
+                                    self.tap_drag_touch = None;
+                                }
+                                self.sync_buttons();
+                            }
                             let role = self.classify_touch(pos, pad_rect);
                             self.pad_touches.insert(id, role);
                         }
@@ -1011,7 +1024,10 @@ impl VirtualMousePad {
             );
         } else {
             for tp in active_tp {
-                let p = trackpad_rect.clamp(tp);
+                if !trackpad_rect.contains(tp) {
+                    continue;
+                }
+                let p = trackpad_rect.shrink(9.0).clamp(tp);
                 painter.circle_filled(p, 9.0, with_opacity(pal.accent, 70, opacity));
                 painter.circle_stroke(p, 9.0, Stroke::new(1.2, apply_opacity(pal.accent_hover, opacity)));
             }

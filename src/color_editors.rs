@@ -590,9 +590,23 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
                 }
             }
             if primary_button(ui, Rect::from_min_size(o + Vec2::new(355.0, 363.0), Vec2::new(75.0, 25.0)), "OK") {
-                if let Some((6, ref t)) = d.edit {
-                    if let Some(c) = parse_hex(t) {
-                        d.set_rgb(c);
+                if let Some((idx, ref t)) = d.edit {
+                    if idx == 6 {
+                        if let Some(c) = parse_hex(t) {
+                            d.set_rgb(c);
+                        }
+                    } else if let Ok(v) = t.trim().parse::<i32>() {
+                        match idx {
+                            0 => d.set_hsv(v.clamp(0, 359), d.hsv.1, d.hsv.2),
+                            1 => d.set_hsv(d.hsv.0, v.clamp(0, 255), d.hsv.2),
+                            2 => d.set_hsv(d.hsv.0, d.hsv.1, v.clamp(0, 255)),
+                            3..=5 => {
+                                let mut c = d.rgb;
+                                c[idx - 3] = v.clamp(0, 255) as u8;
+                                d.set_rgb(c);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 d.edit = None;

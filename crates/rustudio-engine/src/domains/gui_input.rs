@@ -1683,6 +1683,7 @@ pub fn check_gui_state(lua: &Lua, r: Ref) {
 struct EditStepCache {
     primed: bool,
     busy: bool,
+    track_mouse: bool,
     doc_id: u64,
     tree_rev: u64,
     style_rev: u64,
@@ -1746,7 +1747,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                     && c.tree_rev == tree_rev
                     && c.style_rev == style_rev
                     && c.view_size == view_size
-                    && c.mouse_xy == mouse_xy
+                    && (!c.track_mouse || c.mouse_xy == mouse_xy)
                     && c.hover_sig == hover_sig
             });
         if skip {
@@ -1759,13 +1760,13 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         });
         let Ok(m) = module(lua) else { return Ok(()) };
         let f: Function = m.get("step")?;
-        let busy = match f.call::<bool>(dt) {
-            Ok(b) => b,
+        let (busy, track_mouse) = match f.call::<(bool, bool)>(dt) {
+            Ok(pair) => pair,
             Err(e) => {
                 if let Ok(mut w) = world(lua) {
                     w.output.push((rustudio_core::log::Level::Error, format!("gui_input step: {}", error_message(&e))));
                 }
-                true
+                (true, true)
             }
         };
         let (hover_after, _) = compute_hover_sig();
@@ -1775,6 +1776,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         lua.set_app_data(EditStepCache {
             primed: true,
             busy,
+            track_mouse,
             doc_id,
             tree_rev: tree_after,
             style_rev: style_after,

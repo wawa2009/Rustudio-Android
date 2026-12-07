@@ -731,7 +731,10 @@ impl Painter {
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
+                #[cfg(not(target_os = "android"))]
+                {
+                    surface_state.needs_reconfigure = true;
+                }
                 frame
             }
             other => {

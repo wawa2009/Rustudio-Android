@@ -694,7 +694,7 @@ public class RustudioActivity extends NativeActivity {
                         try {
                             String line;
                             int lines = 0;
-                            while ((line = br.readLine()) != null && lines < 400) {
+                            while ((line = br.readLine()) != null && lines < 1500) {
                                 sb.append(line).append("\n");
                                 lines++;
                             }
@@ -714,11 +714,39 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void markRecentAnrSynchronously() {
+        if (Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) {
+                return;
+            }
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            long lastSeenTs = prefs.getLong(PREF_LAST_EXIT_TS, 0L);
+            List<ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(getPackageName(), 0, 2);
+            if (reasons == null) {
+                return;
+            }
+            for (ApplicationExitInfo info : reasons) {
+                long ts = info.getTimestamp();
+                if (ts <= lastSeenTs) {
+                    continue;
+                }
+                if (info.getReason() == ApplicationExitInfo.REASON_ANR) {
+                    writeAnrMarker(ts, ApplicationExitInfo.REASON_ANR);
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
-        // Run ApplicationExitInfo + MediaStore crash harvesting on a low-priority
-        // background thread so cold startup never blocks the UI thread on eMMC/IPC I/O.
+        markRecentAnrSynchronously();
         Thread exitHarvester = new Thread(new Runnable() {
             @Override
             public void run() {

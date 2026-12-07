@@ -471,7 +471,7 @@ impl LiveSession {
         }
         // Bound pending model work: a large place cannot enqueue its entire
         // DataModel while the editor is applying a previous batch.
-        let (tx, events) = mpsc::sync_channel(8);
+        let (tx, events) = mpsc::sync_channel(256);
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();
@@ -1724,6 +1724,22 @@ async fn run(
                         sent_stream_request = true;
                     }
                 }
+                if send_err.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
+                    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during keepalive: {e}")),
+                        Err(_) => send_err = Some("Team Create keepalive timed out".into()),
+                    }
+                    if send_err.is_none() && control_started {
+                        match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
+                            Err(_) => send_err = Some("Team Create keepalive timed out".into()),
+                        }
+                    }
+                    last_ping = Instant::now();
+                }
                 let mut written = 0;
                 for _ in 0..EDITS_PER_TICK {
                     if send_err.is_some() || written >= BYTES_PER_TICK { break; }
@@ -1803,22 +1819,6 @@ async fn run(
                             }
                         }
                     }
-                }
-                if send_err.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
-                    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during keepalive: {e}")),
-                        Err(_) => send_err = Some("Team Create keepalive timed out".into()),
-                    }
-                    if send_err.is_none() && control_started {
-                        match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
-                            Err(_) => send_err = Some("Team Create keepalive timed out".into()),
-                        }
-                    }
-                    last_ping = Instant::now();
                 }
                 if let Some(err) = send_err {
                     if !ready {

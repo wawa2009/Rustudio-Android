@@ -18,7 +18,7 @@ impl Editor {
                     self.push_log(level, text);
                 }
             }
-            if self.harness.no_plugins {
+            if self.harness.no_plugins || self.plugin_store.safe_mode {
                 self.plugins.set_enabled(false);
             } else {
                 self.builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();

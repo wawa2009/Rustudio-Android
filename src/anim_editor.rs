@@ -35,6 +35,19 @@ pub enum AvatarToolPanel {
     AccessoryFitter,
     AdaptiveWrap,
     UgcValidation,
+    PartAttacher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachJointMode {
+    Motor6D,
+    WeldConstraint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachOffsetMode {
+    KeepCurrentOffset,
+    SnapToLimbGrip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +217,27 @@ struct AnimClipSnapshot {
     keyframes: Vec<AnimKeyframeSnapshot>,
     cam_keyframes: Vec<CamKeyframe>,
     vfx_keyframes: Vec<VfxKeyframe>,
+    extra_part_refs: Vec<Ref>,
+    part_keyframes: Vec<PartKeyframe>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PartKeyframe {
+    pub target: Ref,
+    pub time: f32,
+    pub size: Option<Vec3>,
+    pub transparency: Option<f32>,
+    pub color: Option<[f32; 3]>,
+    pub easing_style: PoseEasingStyle,
+    pub easing_dir: PoseEasingDirection,
+}
+
+#[derive(Clone, Debug)]
+struct PartRestProps {
+    part_ref: Ref,
+    size: Option<rbx_dom_weak::types::Vector3>,
+    transparency: Option<f32>,
+    color: Option<rbx_dom_weak::types::Color3>,
 }
 
 /// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
@@ -216,7 +250,16 @@ pub struct AnimEditorState {
     pub accessory_open: bool,
     pub adaptive_open: bool,
     pub ugc_open: bool,
+    pub attach_open: bool,
     focus_next: Option<AvatarToolPanel>,
+    pub(crate) attach_drawer_open: bool,
+    attach_source_ref: Option<Ref>,
+    attach_target_limb: String,
+    attach_custom_part: Option<Ref>,
+    attach_joint_mode: AttachJointMode,
+    attach_offset_mode: AttachOffsetMode,
+    attach_reparent_into_rig: bool,
+    attach_auto_weld_model_parts: bool,
 
     // Active rig & clip
     rig_ref: Option<Ref>,
@@ -285,7 +328,7 @@ pub struct AnimEditorState {
     // Per-generation caches (avoid walking 30k+ DOM descendants every frame)
     cached_rigs: Option<((u64, u64), Rc<Vec<(Ref, String)>>)>,
     cached_clips: Option<((u64, u64, Option<Ref>, Vec<Ref>), Rc<Vec<(Ref, String)>>)>,
-    cached_joints: Option<((u64, u64, Ref), Rc<Vec<RigJointInfo>>)>,
+    cached_joints: Option<((u64, u64, Ref, u64), Rc<Vec<RigJointInfo>>)>,
     cached_kfs: Option<((u64, u64, u64, Ref), Rc<Vec<KeyframeData>>)>,
     cached_tree: Option<((u64, u64, Ref, u64), Rc<Vec<JointTreeRow>>)>,
     cached_sel_rig: Option<((u64, u64, Vec<Ref>), Option<Ref>)>,
@@ -301,6 +344,11 @@ pub struct AnimEditorState {
     pub(crate) vfx_draft_range: f32,
 
     // RuANIMATOR dedicated undo / redo history stack
+    pub(crate) extra_part_refs: Vec<Ref>,
+    pub(crate) part_keyframes: Vec<PartKeyframe>,
+    saved_part_props: Vec<PartRestProps>,
+    part_prop_easing_style: PoseEasingStyle,
+    part_prop_easing_dir: PoseEasingDirection,
     undo_stack: Vec<AnimClipSnapshot>,
     redo_stack: Vec<AnimClipSnapshot>,
     pose_slider_undo_pushed: bool,
@@ -376,7 +424,16 @@ impl Default for AnimEditorState {
             accessory_open: false,
             adaptive_open: false,
             ugc_open: false,
+            attach_open: false,
             focus_next: None,
+            attach_drawer_open: false,
+            attach_source_ref: None,
+            attach_target_limb: "RightHand".to_string(),
+            attach_custom_part: None,
+            attach_joint_mode: AttachJointMode::Motor6D,
+            attach_offset_mode: AttachOffsetMode::KeepCurrentOffset,
+            attach_reparent_into_rig: true,
+            attach_auto_weld_model_parts: true,
 
             rig_ref: None,
             clip_ref: None,
@@ -448,6 +505,11 @@ impl Default for AnimEditorState {
             vfx_draft_enabled: true,
             vfx_draft_intensity: 20.0,
             vfx_draft_range: 16.0,
+            extra_part_refs: Vec::new(),
+            part_keyframes: Vec::new(),
+            saved_part_props: Vec::new(),
+            part_prop_easing_style: PoseEasingStyle::Linear,
+            part_prop_easing_dir: PoseEasingDirection::Out,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pose_slider_undo_pushed: false,
@@ -713,6 +775,10 @@ struct RigJointInfo {
 }
 
 fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
+    rig_joints_with_extras(doc, rig_r, &[])
+}
+
+fn rig_joints_with_extras(doc: &Document, rig_r: Ref, extra_parts: &[Ref]) -> Vec<RigJointInfo> {
     let rig = Rig::read(doc, rig_r);
     let mut out = Vec::new();
     let mut seen_refs = HashSet::new();
@@ -929,6 +995,64 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                         push_part(&mut out, cur, inst.name.clone(), p0);
                     }
                     for &ch in inst.children().iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    for &er in extra_parts {
+        let Some(inst) = doc.dom.get_by_ref(er) else {
+            continue;
+        };
+        let push_extra = |out: &mut Vec<RigJointInfo>, r: Ref, name: String, p0: String| {
+            let norm_name = normalize_joint_key(&name);
+            let stripped_name = strip_rig_prefix_key(&name);
+            out.push(RigJointInfo {
+                motor: r,
+                part1: r,
+                motor_name: name.clone(),
+                part0_name: p0,
+                part1_name: name,
+                is_bone: false,
+                is_part: true,
+                sibling_bones: Vec::new(),
+                norm_name: norm_name.clone(),
+                stripped_name: stripped_name.clone(),
+                motor_norm: norm_name,
+                motor_stripped: stripped_name,
+            });
+        };
+        if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+            if seen_refs.insert(er) {
+                push_extra(&mut out, er, inst.name.clone(), String::new());
+            }
+        } else if inst.class == "Model" {
+            let pp = match doc.prop(er, "PrimaryPart") {
+                Some(Variant::Ref(p))
+                    if p.is_some()
+                        && doc.exists(p)
+                        && doc.class_of(p).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) =>
+                {
+                    Some(p)
+                }
+                _ => None,
+            };
+            if let Some(p) = pp {
+                if let Some(pi) = doc.dom.get_by_ref(p) {
+                    if seen_refs.insert(p) {
+                        push_extra(&mut out, p, pi.name.clone(), inst.name.clone());
+                    }
+                }
+            } else {
+                let mut stack: Vec<Ref> = inst.children().iter().rev().copied().collect();
+                while let Some(cur) = stack.pop() {
+                    let Some(ci) = doc.dom.get_by_ref(cur) else { continue };
+                    if is_anim_data_subtree_class(ci.class.as_str()) { continue; }
+                    if rustudio_core::doc::is_a(ci.class.as_str(), "BasePart") && seen_refs.insert(cur) {
+                        push_extra(&mut out, cur, ci.name.clone(), inst.name.clone());
+                    }
+                    for &ch in ci.children().iter().rev() {
                         stack.push(ch);
                     }
                 }
@@ -2938,6 +3062,49 @@ fn apply_pose_to_rig_with_joints(
             }
         }
 
+        let mut rest_map: HashMap<Ref, Xform> = HashMap::new();
+        for (r, cf) in saved_part_cframes {
+            rest_map.insert(*r, Xform::from_cframe(cf));
+        }
+        let mut weld_edges: Vec<(Ref, Ref)> = Vec::new();
+        if let Some(root_inst) = doc.dom.get_by_ref(rig_r) {
+            let mut stack: Vec<Ref> = root_inst.children().to_vec();
+            while let Some(cur) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(cur) else { continue };
+                if is_anim_data_subtree_class(inst.class.as_str()) { continue; }
+                if inst.class == "WeldConstraint" && rustudio_core::body::joint_enabled(doc, cur) {
+                    if let Some((a, b)) = rustudio_core::body::joint_parts(doc, cur) {
+                        weld_edges.push((a, b));
+                    }
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        if !weld_edges.is_empty() {
+            loop {
+                let mut grew = false;
+                for &(a, b) in &weld_edges {
+                    let (held, free) = if world_parts.contains_key(&a) && !world_parts.contains_key(&b) {
+                        (a, b)
+                    } else if world_parts.contains_key(&b) && !world_parts.contains_key(&a) {
+                        (b, a)
+                    } else {
+                        continue;
+                    };
+                    let held_rest = rest_map.get(&held).copied().unwrap_or_else(|| part_cframe(doc, held));
+                    let free_rest = rest_map.get(&free).copied().unwrap_or_else(|| part_cframe(doc, free));
+                    let offset = rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&held_rest), &free_rest);
+                    let free_xf = rustudio_engine::ltypes::cf_mul(&world_parts[&held], &offset);
+                    world_parts.insert(free, free_xf);
+                    extra_solved.push((free, free_xf));
+                    grew = true;
+                }
+                if !grew {
+                    break;
+                }
+            }
+        }
+
         if let Some(fy) = floor_y {
             enforce_floor_contact(doc, rig.root, &mut solved, &mut extra_solved, fy);
         }
@@ -3032,6 +3199,7 @@ impl Editor {
             AvatarToolPanel::AccessoryFitter => &mut self.ui.anim.accessory_open,
             AvatarToolPanel::AdaptiveWrap => &mut self.ui.anim.adaptive_open,
             AvatarToolPanel::UgcValidation => &mut self.ui.anim.ugc_open,
+            AvatarToolPanel::PartAttacher => &mut self.ui.anim.attach_open,
         };
         *flag = !*flag;
         if *flag {
@@ -3051,6 +3219,7 @@ impl Editor {
             AvatarToolPanel::AccessoryFitter => self.ui.anim.accessory_open,
             AvatarToolPanel::AdaptiveWrap => self.ui.anim.adaptive_open,
             AvatarToolPanel::UgcValidation => self.ui.anim.ugc_open,
+            AvatarToolPanel::PartAttacher => self.ui.anim.attach_open,
         }
     }
 
@@ -3079,14 +3248,25 @@ impl Editor {
         v
     }
 
+    fn anim_extra_parts_fp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ui.anim.extra_part_refs.len().hash(&mut h);
+        for r in &self.ui.anim.extra_part_refs {
+            r.hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn anim_cached_joints(&mut self, rig_r: Ref) -> Rc<Vec<RigJointInfo>> {
-        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        let fp = self.anim_extra_parts_fp();
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r, fp);
         if let Some((k, v)) = &self.ui.anim.cached_joints {
             if *k == key {
                 return v.clone();
             }
         }
-        let v = Rc::new(rig_joints(&self.game.doc, rig_r));
+        let v = Rc::new(rig_joints_with_extras(&self.game.doc, rig_r, &self.ui.anim.extra_part_refs));
         self.ui.anim.cached_joints = Some((key, v.clone()));
         v
     }
@@ -3257,12 +3437,39 @@ impl Editor {
             }
         };
         let mut saved = Vec::new();
+        let mut saved_props = Vec::new();
+        let mut seen_saved = HashSet::new();
+        let mut record_part = |r: Ref| {
+            if !seen_saved.insert(r) {
+                return;
+            }
+            if let Some(Variant::CFrame(cf)) = self.game.doc.prop(r, "CFrame") {
+                saved.push((r, cf));
+            }
+            let size = match self.game.doc.prop(r, "Size") {
+                Some(Variant::Vector3(v)) => Some(v),
+                _ => None,
+            };
+            let transparency = match self.game.doc.prop(r, "Transparency") {
+                Some(Variant::Float32(t)) => Some(t),
+                Some(Variant::Float64(t)) => Some(t as f32),
+                _ => None,
+            };
+            let color = match self.game.doc.prop(r, "Color") {
+                Some(Variant::Color3(c)) => Some(c),
+                Some(Variant::Color3uint8(c)) => Some(rbx_dom_weak::types::Color3::new(
+                    c.r as f32 / 255.0,
+                    c.g as f32 / 255.0,
+                    c.b as f32 / 255.0,
+                )),
+                _ => None,
+            };
+            saved_props.push(PartRestProps { part_ref: r, size, transparency, color });
+        };
         if has_motor || has_part {
             if let Some(root_inst) = self.game.doc.dom.get_by_ref(rig_r) {
                 if rustudio_core::doc::is_a(root_inst.class.as_str(), "BasePart") {
-                    if let Some(Variant::CFrame(cf)) = self.game.doc.prop(rig_r, "CFrame") {
-                        saved.push((rig_r, cf));
-                    }
+                    record_part(rig_r);
                 }
                 let mut stack: Vec<Ref> = root_inst.children().to_vec();
                 while let Some(cur) = stack.pop() {
@@ -3273,17 +3480,21 @@ impl Editor {
                         continue;
                     }
                     if rustudio_core::doc::is_a(desc.class.as_str(), "BasePart") {
-                        if let Some(Variant::CFrame(cf)) = self.game.doc.prop(cur, "CFrame") {
-                            saved.push((cur, cf));
-                        }
+                        record_part(cur);
                     }
                     stack.extend_from_slice(desc.children());
+                }
+            }
+            for j in joints.iter() {
+                if j.is_part && self.game.doc.exists(j.part1) {
+                    record_part(j.part1);
                 }
             }
         }
         self.ui.anim.active_pose_rig = Some(rig_r);
         self.ui.anim.rest_root = Some(root_xf);
         self.ui.anim.saved_part_cframes = saved;
+        self.ui.anim.saved_part_props = saved_props;
     }
 
     /// Returns true if `r` is the active Animation Editor rig or a descendant of it.
@@ -3297,7 +3508,10 @@ impl Editor {
         if !self.game.doc.exists(rig_r) {
             return false;
         }
-        r == rig_r || self.game.doc.is_ancestor(rig_r, r)
+        r == rig_r
+            || self.game.doc.is_ancestor(rig_r, r)
+            || self.ui.anim.extra_part_refs.contains(&r)
+            || self.ui.anim.extra_part_refs.iter().any(|&ep| self.game.doc.is_ancestor(ep, r))
     }
 
     /// Finds the active rig's animatable `Motor6D`/`AnimationConstraint` joint whose `part1 == part_r`.
@@ -3358,24 +3572,21 @@ impl Editor {
             return None;
         }
         let rig_r = self.ui.anim.rig_ref?;
-        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r, self.anim_extra_parts_fp());
         let is_part_joint = match self.ui.anim.cached_joints.as_ref() {
             Some((k, v)) if *k == key => v.iter().any(|j| j.is_part && j.part1 == part_r),
-            _ => rig_joints(&self.game.doc, rig_r)
+            _ => rig_joints_with_extras(&self.game.doc, rig_r, &self.ui.anim.extra_part_refs)
                 .iter()
                 .any(|j| j.is_part && j.part1 == part_r),
         };
         if is_part_joint {
-            let rest_xf = self
-                .ui
-                .anim
-                .saved_part_cframes
-                .iter()
-                .find(|(r, _)| *r == part_r)
-                .map(|(_, cf)| Xform::from_cframe(cf))
-                .or_else(|| self.game.scene.get(part_r).map(|sp| sp.xf))
+            let live_xf = self
+                .game
+                .scene
+                .get(part_r)
+                .map(|sp| sp.xf)
                 .unwrap_or_else(|| part_cframe(&self.game.doc, part_r));
-            return Some((rest_xf.pos, rest_xf.rot));
+            return Some((live_xf.pos, live_xf.rot));
         }
         None
     }
@@ -3395,6 +3606,18 @@ impl Editor {
             }
             if self.tool == crate::app::Tool::Select {
                 self.tool = crate::app::Tool::Rotate;
+            }
+        } else if let Some(rig_r) = self.ui.anim.rig_ref {
+            let joints = self.anim_cached_joints(rig_r);
+            if let Some(j) = joints.iter().find(|j| j.is_part && j.part1 == r) {
+                let p1_name = j.part1_name.clone();
+                if self.ui.anim.selected_joint.as_deref() != Some(p1_name.as_str()) {
+                    self.ui.anim.selected_joint = Some(p1_name);
+                    self.ui.anim.pose_euler_cache = None;
+                }
+                if self.tool == crate::app::Tool::Select {
+                    self.tool = crate::app::Tool::Move;
+                }
             }
         }
     }
@@ -3576,6 +3799,8 @@ impl Editor {
             keyframes,
             cam_keyframes: self.ui.anim.cam_keyframes.clone(),
             vfx_keyframes: self.ui.anim.vfx_keyframes.clone(),
+            extra_part_refs: self.ui.anim.extra_part_refs.clone(),
+            part_keyframes: self.ui.anim.part_keyframes.clone(),
         }
     }
 
@@ -3716,6 +3941,10 @@ impl Editor {
         self.ui.anim.selected_kf_time = snap.selected_kf_time;
         self.ui.anim.cam_keyframes = snap.cam_keyframes.clone();
         self.ui.anim.vfx_keyframes = snap.vfx_keyframes.clone();
+        self.ui.anim.extra_part_refs = snap.extra_part_refs.clone();
+        self.ui.anim.part_keyframes = snap.part_keyframes.clone();
+        self.ui.anim.cached_joints = None;
+        self.ui.anim.cached_tree = None;
         self.ui.anim.dragging_kf = None;
         self.ui.anim.graph_drag = None;
         self.ui.anim.pose_euler_cache = None;
@@ -3724,7 +3953,7 @@ impl Editor {
         self.ui.anim.playing = false;
         self.ui.anim.last_tick = None;
         if let Some(rig_r) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
-            if snap.keyframes.is_empty() {
+            if snap.keyframes.is_empty() && snap.part_keyframes.is_empty() {
                 self.stop_anim_preview();
             } else {
                 self.apply_live_pose(rig_r, clip_r);
@@ -3962,6 +4191,7 @@ impl Editor {
             &self.ui.anim.saved_part_cframes,
         );
         self.apply_cam_and_vfx_tracks();
+        self.apply_part_property_tracks();
         self.bump_cached_kfs_journal();
         self.game.scene.sync(&mut self.game.doc);
     }
@@ -4183,7 +4413,19 @@ impl Editor {
                     self.push_anim_undo(clip_r);
                     undo_pushed = true;
                 }
-                self.write_joint_pose_inner(clip_r, t, &p1_name, delta, false);
+                if self.tool == crate::app::Tool::Scale {
+                    if let Some(Variant::Vector3(sz)) = self.game.doc.prop(part_r, "Size") {
+                        self.upsert_part_prop_keyframe(
+                            part_r,
+                            t,
+                            Some(Vec3::new(sz.x, sz.y, sz.z)),
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    self.write_joint_pose_inner(clip_r, t, &p1_name, delta, false);
+                }
                 self.ui.anim.selected_joint = Some(p1_name);
                 any_captured = true;
             }
@@ -4228,10 +4470,24 @@ impl Editor {
                             .set_prop_live(part_r, ustr("CFrame"), Variant::CFrame(cf));
                     }
                 }
+                for rp in self.ui.anim.saved_part_props.drain(..) {
+                    if self.game.doc.exists(rp.part_ref) {
+                        if let Some(sz) = rp.size {
+                            self.game.doc.set_prop_live(rp.part_ref, ustr("Size"), Variant::Vector3(sz));
+                        }
+                        if let Some(tr) = rp.transparency {
+                            self.game.doc.set_prop_live(rp.part_ref, ustr("Transparency"), Variant::Float32(tr));
+                        }
+                        if let Some(col) = rp.color {
+                            self.game.doc.set_prop_live(rp.part_ref, ustr("Color"), Variant::Color3(col));
+                        }
+                    }
+                }
             }
         }
         self.ui.anim.rest_root = None;
         self.ui.anim.saved_part_cframes.clear();
+        self.ui.anim.saved_part_props.clear();
         self.game.scene.sync(&mut self.game.doc);
     }
 
@@ -4891,7 +5147,8 @@ impl Editor {
             if let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
                 if self.game.doc.exists(rig_r) && self.game.doc.exists(clip_r) {
                     let kfs = self.anim_cached_kfs(clip_r);
-                    let kfs_dur = clip_duration(&kfs);
+                    let part_dur = self.ui.anim.part_keyframes.iter().map(|k| k.time).fold(0.0f32, f32::max);
+                    let kfs_dur = clip_duration(&kfs).max(part_dur);
                     let dur = if kfs_dur > 0.01 {
                         kfs_dur
                     } else {
@@ -5057,6 +5314,29 @@ impl Editor {
         }
 
         // 8. Render Publish to Roblox Modal
+        if self.ui.anim.attach_open {
+            let mut open = self.ui.anim.attach_open;
+            let focus = self.ui.anim.focus_next == Some(AvatarToolPanel::PartAttacher);
+            if focus {
+                self.ui.anim.focus_next = None;
+            }
+            let resp = egui::Window::new("Attach Part to Limb / Part")
+                .id(egui::Id::new("rustudio_part_attacher"))
+                .open(&mut open)
+                .default_size(Vec2::new(360.0, 340.0))
+                .resizable(true)
+                .collapsible(true)
+                .show(ctx, |ui| self.attach_part_panel_ui(ui));
+            if focus {
+                if let Some(r) = resp {
+                    ctx.move_to_top(r.response.layer_id);
+                }
+            }
+            if !open {
+                self.ui.anim.attach_open = false;
+            }
+        }
+
         self.publish_modal_ui(ctx);
     }
 
@@ -5710,6 +5990,12 @@ impl Editor {
                                         }
                                     }
                                 });
+                            if self.ui.anim.rig_ref.is_some()
+                                && inline_icon_btn(ui, "plus", "Add selected Part / Model to animation", anim_pal().anim_accent, sq)
+                                    .clicked()
+                            {
+                                self.add_selected_parts_to_anim();
+                            }
 
                             // Clip Selector
                             let clip_label = clip_r
@@ -5832,6 +6118,21 @@ impl Editor {
                                             ui.close();
                                         }
                                     }
+                                    if rig_r.is_some() {
+                                        ui.separator();
+                                        if menu_row(ui, "code", "Export Part Animation Script (Luau)") {
+                                            if let Some(rr) = rig_r {
+                                                self.export_part_anim_luau_script(rr, cr);
+                                            }
+                                            ui.close();
+                                        }
+                                        if menu_row(ui, "folder", "Save Part Track Folder") {
+                                            if let Some(rr) = rig_r {
+                                                self.save_part_track_folder(rr, cr);
+                                            }
+                                            ui.close();
+                                        }
+                                    }
                                 });
                                 if do_publish_roblox {
                                     let cname = self
@@ -5916,6 +6217,18 @@ impl Editor {
                                 self.ui.anim.pose_drawer_open = !self.ui.anim.pose_drawer_open;
                             }
 
+                            let attach_active = self.ui.anim.attach_drawer_open;
+                            let attach_clicked = if is_narrow {
+                                icon_btn(ui, "link-plus", "Attach Part to Hand / Limb", attach_active, anim_pal().anim_accent, true, sq).clicked()
+                            } else {
+                                icon_label_btn(ui, "link-plus", "Attach", attach_active, anim_pal().anim_accent, true, btn_h)
+                                    .on_hover_text("Attach Part or Weapon to Hand / Limb / Part")
+                                    .clicked()
+                            };
+                            if attach_clicked {
+                                self.ui.anim.attach_drawer_open = !self.ui.anim.attach_drawer_open;
+                            }
+
                             ui.separator();
 
                             // 3D Gizmo Tool Icons: Rotate / Move + Local / World
@@ -5989,6 +6302,18 @@ impl Editor {
                             }
                         }
                     });
+                });
+        }
+
+        if self.ui.anim.attach_drawer_open {
+            ui.add_space(2.0);
+            egui::Frame::new()
+                .fill(anim_pal().bar)
+                .stroke(Stroke::new(1.0, anim_pal().border))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    self.attach_part_panel_ui(ui);
                 });
         }
 
@@ -7733,6 +8058,13 @@ impl Editor {
                     .partial_cmp(&(b.time - self.ui.anim.time).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+        if let Some(part_r) = joints.iter().find(|j| j.is_part && j.part1_name == joint_name).map(|j| j.part1) {
+            ui.add_space(4.0);
+            ui.separator();
+            self.part_properties_inspector_ui(ui, rig_r, clip_r, part_r);
+        }
+
+        ui.add_space(4.0);
         ui.label(RichText::new("Keyframe Events").small().strong().color(anim_pal().anim_event));
         let mut del_m: Option<Ref> = None;
         if let Some(kf) = current_kf {
@@ -9497,7 +9829,8 @@ impl Editor {
             return false;
         }
         let kfs = self.anim_cached_kfs(clip_r);
-        let kfs_dur = clip_duration(&kfs);
+        let part_dur = self.ui.anim.part_keyframes.iter().map(|k| k.time).fold(0.0f32, f32::max);
+        let kfs_dur = clip_duration(&kfs).max(part_dur);
         let dur = if kfs_dur > 0.01 {
             kfs_dur
         } else {
@@ -10429,6 +10762,726 @@ impl Editor {
         })
     }
 }
+impl Editor {
+    fn snapshot_part_rest_if_missing(&mut self, part_r: Ref) {
+        if self.ui.anim.saved_part_props.iter().any(|p| p.part_ref == part_r) {
+            return;
+        }
+        if let Some(Variant::CFrame(cf)) = self.game.doc.prop(part_r, "CFrame") {
+            if !self.ui.anim.saved_part_cframes.iter().any(|(r, _)| *r == part_r) {
+                self.ui.anim.saved_part_cframes.push((part_r, cf));
+            }
+        }
+        let size = match self.game.doc.prop(part_r, "Size") {
+            Some(Variant::Vector3(v)) => Some(v),
+            _ => None,
+        };
+        let transparency = match self.game.doc.prop(part_r, "Transparency") {
+            Some(Variant::Float32(t)) => Some(t),
+            Some(Variant::Float64(t)) => Some(t as f32),
+            _ => None,
+        };
+        let color = match self.game.doc.prop(part_r, "Color") {
+            Some(Variant::Color3(c)) => Some(c),
+            Some(Variant::Color3uint8(c)) => Some(rbx_dom_weak::types::Color3::new(
+                c.r as f32 / 255.0,
+                c.g as f32 / 255.0,
+                c.b as f32 / 255.0,
+            )),
+            _ => None,
+        };
+        self.ui.anim.saved_part_props.push(PartRestProps { part_ref: part_r, size, transparency, color });
+    }
+
+    pub(crate) fn add_selected_parts_to_anim(&mut self) {
+        let Some(rig_r) = self.ui.anim.rig_ref else { return; };
+        let sel = self.game.doc.selection.clone();
+        let mut added = 0usize;
+        for r in sel {
+            if r == rig_r || self.game.doc.is_ancestor(rig_r, r) || self.ui.anim.extra_part_refs.contains(&r) {
+                continue;
+            }
+            let is_part_or_model = self.game.doc.class_of(r).is_some_and(|c| {
+                rustudio_core::doc::is_a(&c, "BasePart") || c == "Model"
+            });
+            if is_part_or_model {
+                self.ui.anim.extra_part_refs.push(r);
+                self.snapshot_part_rest_if_missing(r);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.ui.anim.cached_joints = None;
+            self.ui.anim.cached_tree = None;
+            self.info(format!("Added {added} part(s) to animation."));
+        } else {
+            self.warn("Select a BasePart or Model in Workspace (outside the active rig) to add.");
+        }
+    }
+
+    fn upsert_part_prop_keyframe(
+        &mut self,
+        target: Ref,
+        time: f32,
+        size: Option<Vec3>,
+        transparency: Option<f32>,
+        color: Option<[f32; 3]>,
+    ) {
+        let style = self.ui.anim.part_prop_easing_style;
+        let dir = self.ui.anim.part_prop_easing_dir;
+        if let Some(existing) = self
+            .ui
+            .anim
+            .part_keyframes
+            .iter_mut()
+            .find(|k| k.target == target && (k.time - time).abs() < 0.005)
+        {
+            if let Some(sz) = size { existing.size = Some(sz); }
+            if let Some(tr) = transparency { existing.transparency = Some(tr); }
+            if let Some(c) = color { existing.color = Some(c); }
+            existing.easing_style = style;
+            existing.easing_dir = dir;
+        } else {
+            self.ui.anim.part_keyframes.push(PartKeyframe {
+                target,
+                time,
+                size,
+                transparency,
+                color,
+                easing_style: style,
+                easing_dir: dir,
+            });
+            self.ui.anim.part_keyframes.sort_by(|a, b| {
+                a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    fn apply_part_property_tracks(&mut self) {
+        if self.ui.anim.part_keyframes.is_empty() {
+            return;
+        }
+        let t = self.ui.anim.time;
+        let mut targets: Vec<Ref> = Vec::new();
+        for k in &self.ui.anim.part_keyframes {
+            if self.game.doc.exists(k.target) && !targets.contains(&k.target) {
+                targets.push(k.target);
+            }
+        }
+        for target in targets {
+            if let Some(name) = self.game.doc.dom.get_by_ref(target).map(|i| &i.name) {
+                if self.ui.anim.muted_joints.contains(name) {
+                    continue;
+                }
+            }
+            let mut size_kfs: Vec<(f32, Vec3, PoseEasingStyle, PoseEasingDirection)> = Vec::new();
+            let mut trans_kfs: Vec<(f32, f32, PoseEasingStyle, PoseEasingDirection)> = Vec::new();
+            let mut col_kfs: Vec<(f32, [f32; 3], PoseEasingStyle, PoseEasingDirection)> = Vec::new();
+            for k in &self.ui.anim.part_keyframes {
+                if k.target != target { continue; }
+                if let Some(sz) = k.size { size_kfs.push((k.time, sz, k.easing_style, k.easing_dir)); }
+                if let Some(tr) = k.transparency { trans_kfs.push((k.time, tr, k.easing_style, k.easing_dir)); }
+                if let Some(c) = k.color { col_kfs.push((k.time, c, k.easing_style, k.easing_dir)); }
+            }
+            if !size_kfs.is_empty() {
+                let val = eval_channel(&size_kfs, t, |a, b, s| a.lerp(b, s));
+                self.game.doc.set_prop_live(
+                    target,
+                    ustr("Size"),
+                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(val.x, val.y, val.z)),
+                );
+            }
+            if !trans_kfs.is_empty() {
+                let val = eval_channel(&trans_kfs, t, |a, b, s| a + (b - a) * s).clamp(0.0, 1.0);
+                self.game.doc.set_prop_live(target, ustr("Transparency"), Variant::Float32(val));
+            }
+            if !col_kfs.is_empty() {
+                let val = eval_channel(&col_kfs, t, |a, b, s| [
+                    (a[0] + (b[0] - a[0]) * s).clamp(0.0, 1.0),
+                    (a[1] + (b[1] - a[1]) * s).clamp(0.0, 1.0),
+                    (a[2] + (b[2] - a[2]) * s).clamp(0.0, 1.0),
+                ]);
+                self.game.doc.set_prop_live(
+                    target,
+                    ustr("Color"),
+                    Variant::Color3(rbx_dom_weak::types::Color3::new(val[0], val[1], val[2])),
+                );
+            }
+        }
+    }
+
+    fn part_properties_inspector_ui(&mut self, ui: &mut egui::Ui, rig_r: Ref, clip_r: Ref, part_r: Ref) {
+        if !self.game.doc.exists(part_r) {
+            return;
+        }
+        ui.label(RichText::new("Part Properties").small().strong().color(anim_pal().anim_accent));
+        let mut sz = match self.game.doc.prop(part_r, "Size") {
+            Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+            _ => Vec3::ONE,
+        };
+        let mut tr = match self.game.doc.prop(part_r, "Transparency") {
+            Some(Variant::Float32(t)) => t,
+            Some(Variant::Float64(t)) => t as f32,
+            _ => 0.0,
+        };
+        let mut col = match self.game.doc.prop(part_r, "Color") {
+            Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+            Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+            _ => [0.64, 0.64, 0.65],
+        };
+        let mut edited_sz = false;
+        let mut edited_tr = false;
+        let mut edited_col = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Size").small());
+            edited_sz |= ui.add(egui::DragValue::new(&mut sz.x).speed(0.05).range(0.05..=2048.0).prefix("X ")).changed();
+            edited_sz |= ui.add(egui::DragValue::new(&mut sz.y).speed(0.05).range(0.05..=2048.0).prefix("Y ")).changed();
+            edited_sz |= ui.add(egui::DragValue::new(&mut sz.z).speed(0.05).range(0.05..=2048.0).prefix("Z ")).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Transp").small());
+            edited_tr |= ui.add(egui::Slider::new(&mut tr, 0.0..=1.0)).changed();
+            ui.label(RichText::new("Color").small());
+            edited_col |= ui.color_edit_button_rgb(&mut col).changed();
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("part_prop_ease_style")
+                .selected_text(self.ui.anim.part_prop_easing_style.label())
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for st in PoseEasingStyle::ALL {
+                        ui.selectable_value(&mut self.ui.anim.part_prop_easing_style, st, st.label());
+                    }
+                });
+            egui::ComboBox::from_id_salt("part_prop_ease_dir")
+                .selected_text(self.ui.anim.part_prop_easing_dir.label())
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    for d in PoseEasingDirection::ALL {
+                        ui.selectable_value(&mut self.ui.anim.part_prop_easing_dir, d, d.label());
+                    }
+                });
+            if ui.small_button("+ Key Props").clicked() {
+                self.ensure_pose_snapshot(rig_r);
+                self.push_anim_undo(clip_r);
+                let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+                self.upsert_part_prop_keyframe(part_r, t, Some(sz), Some(tr), Some(col));
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        });
+        if edited_sz || edited_tr || edited_col {
+            self.ensure_pose_snapshot(rig_r);
+            if edited_sz {
+                self.game.doc.set_prop_live(part_r, ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(sz.x, sz.y, sz.z)));
+            }
+            if edited_tr {
+                self.game.doc.set_prop_live(part_r, ustr("Transparency"), Variant::Float32(tr));
+            }
+            if edited_col {
+                self.game.doc.set_prop_live(part_r, ustr("Color"), Variant::Color3(rbx_dom_weak::types::Color3::new(col[0], col[1], col[2])));
+            }
+            if self.ui.anim.auto_key {
+                let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+                self.upsert_part_prop_keyframe(
+                    part_r,
+                    t,
+                    edited_sz.then_some(sz),
+                    edited_tr.then_some(tr),
+                    edited_col.then_some(col),
+                );
+            }
+            self.game.scene.sync(&mut self.game.doc);
+        }
+    }
+
+    fn export_part_anim_luau_script(&mut self, rig_r: Ref, clip_r: Ref) {
+        let cname = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "PartAnimation".into());
+        let joints = self.anim_cached_joints(rig_r);
+        let kfs = self.anim_cached_kfs(clip_r);
+        let mut lines = vec![
+            r#"local TweenService = game:GetService("TweenService")"#.to_string(),
+            "local model = script.Parent".to_string(),
+            format!("local looping = {}", if self.ui.anim.looping { "true" } else { "false" }),
+            "local function findPart(name)".to_string(),
+            "	return model:FindFirstChild(name, true)".to_string(),
+            "end".to_string(),
+            "local function playOnce()".to_string(),
+        ];
+        let mut times: Vec<f32> = kfs.iter().map(|k| k.time).collect();
+        for pk in &self.ui.anim.part_keyframes {
+            if !times.iter().any(|&t| (t - pk.time).abs() < 0.002) {
+                times.push(pk.time);
+            }
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut prev_t = 0.0f32;
+        for t in times {
+            let dt = (t - prev_t).max(0.01);
+            prev_t = t;
+            let mut emitted = false;
+            for j in joints.iter().filter(|j| j.is_part) {
+                let name = &j.part1_name;
+                let pk = self.ui.anim.part_keyframes.iter().find(|k| k.target == j.part1 && (k.time - t).abs() < 0.005);
+                let pose = kfs.iter().find(|k| (k.time - t).abs() < 0.005).and_then(|k| k.poses.get(name));
+                if pk.is_none() && pose.is_none() {
+                    continue;
+                }
+                let mut props = Vec::new();
+                if let Some(p) = pose {
+                    let rest = self.ui.anim.saved_part_cframes.iter().find(|(r, _)| *r == j.part1).map(|(_, cf)| Xform::from_cframe(cf)).unwrap_or_else(|| part_cframe(&self.game.doc, j.part1));
+                    let wf = rustudio_engine::ltypes::cf_mul(&rest, &p.xform);
+                    let (ax, ay, az) = wf.rot.to_euler(glam::EulerRot::YXZ);
+                    props.push(format!("CFrame = CFrame.new({:.3}, {:.3}, {:.3}) * CFrame.Angles({:.4}, {:.4}, {:.4})", wf.pos.x, wf.pos.y, wf.pos.z, ay, ax, az));
+                }
+                if let Some(k) = pk {
+                    if let Some(sz) = k.size {
+                        props.push(format!("Size = Vector3.new({:.3}, {:.3}, {:.3})", sz.x, sz.y, sz.z));
+                    }
+                    if let Some(tr) = k.transparency {
+                        props.push(format!("Transparency = {:.3}", tr));
+                    }
+                    if let Some(c) = k.color {
+                        props.push(format!("Color = Color3.new({:.3}, {:.3}, {:.3})", c[0], c[1], c[2]));
+                    }
+                }
+                if !props.is_empty() {
+                    let (st, dr) = pk.map(|k| (k.easing_style.label(), k.easing_dir.label())).unwrap_or(("Linear", "Out"));
+                    lines.push(format!(
+                        "	do local p = findPart({:?}); if p then TweenService:Create(p, TweenInfo.new({:.3}, Enum.EasingStyle.{}, Enum.EasingDirection.{}), {{ {} }}):Play() end end",
+                        name, dt, st, dr, props.join(", ")
+                    ));
+                    emitted = true;
+                }
+            }
+            if emitted {
+                lines.push(format!("	task.wait({:.3})", dt));
+            }
+        }
+        lines.push("end".to_string());
+        lines.push("if looping then while model.Parent do playOnce() end else playOnce() end".to_string());
+        let parent = self.game.doc.dom.get_by_ref(rig_r).map(|i| i.parent()).filter(|p| p.is_some()).unwrap_or(rig_r);
+        let script_r = self.game.doc.insert(
+            rig_r,
+            InstanceBuilder::new("Script")
+                .with_name(format!("{cname}_PartPlayback"))
+                .with_property("Source", Variant::String(lines.join("\n")))
+                .with_property("ScriptGuid", Variant::String(rustudio_core::doc::new_script_guid())),
+        );
+        let _ = parent;
+        self.game.doc.selection = vec![script_r];
+        self.info(format!("Exported Luau Part Animation script ({cname}_PartPlayback)."));
+    }
+
+    fn save_part_track_folder(&mut self, rig_r: Ref, clip_r: Ref) {
+        let cname = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "PartAnimation".into());
+        let saves = self.game.doc.find_child(rig_r, "AnimSaves").unwrap_or_else(|| {
+            self.game.doc.insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+        });
+        let root_folder = self.game.doc.insert(saves, InstanceBuilder::new("Folder").with_name(format!("{cname}_PartTrack")));
+        let mut by_target: HashMap<Ref, Vec<PartKeyframe>> = HashMap::new();
+        for pk in &self.ui.anim.part_keyframes {
+            by_target.entry(pk.target).or_default().push(pk.clone());
+        }
+        for (target, kfs) in by_target {
+            let tname = self.game.doc.dom.get_by_ref(target).map(|i| i.name.clone()).unwrap_or_else(|| "Part".into());
+            let pf = self.game.doc.insert(root_folder, InstanceBuilder::new("Folder").with_name(tname));
+            self.game.doc.insert(pf, InstanceBuilder::new("ObjectValue").with_name("Target").with_property("Value", Variant::Ref(target)));
+            for (idx, k) in kfs.into_iter().enumerate() {
+                let mut attrs = rbx_dom_weak::types::Attributes::new();
+                attrs.insert("Time".into(), Variant::Float64(k.time as f64));
+                attrs.insert("EasingStyle".into(), Variant::String(k.easing_style.label().into()));
+                attrs.insert("EasingDirection".into(), Variant::String(k.easing_dir.label().into()));
+                if let Some(sz) = k.size {
+                    attrs.insert("Size".into(), Variant::Vector3(rbx_dom_weak::types::Vector3::new(sz.x, sz.y, sz.z)));
+                }
+                if let Some(tr) = k.transparency {
+                    attrs.insert("Transparency".into(), Variant::Float64(tr as f64));
+                }
+                if let Some(c) = k.color {
+                    attrs.insert("Color".into(), Variant::Color3(rbx_dom_weak::types::Color3::new(c[0], c[1], c[2])));
+                }
+                self.game.doc.insert(pf, InstanceBuilder::new("Configuration").with_name(format!("Key_{idx}")).with_property("Attributes", Variant::Attributes(attrs)));
+            }
+        }
+        self.game.doc.selection = vec![root_folder];
+        self.info(format!("Saved Part Track Folder under AnimSaves ({cname}_PartTrack)."));
+    }
+
+    fn resolve_attach_handle(&self, source_ref: Ref) -> Option<Ref> {
+        let inst = self.game.doc.dom.get_by_ref(source_ref)?;
+        if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+            return Some(source_ref);
+        }
+        if let Some(Variant::Ref(pp)) = self.game.doc.prop(source_ref, "PrimaryPart") {
+            if pp.is_some() && self.game.doc.exists(pp) && self.game.doc.class_of(pp).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                return Some(pp);
+            }
+        }
+        if let Some(h) = self.game.doc.find_named(source_ref, "Handle") {
+            if self.game.doc.class_of(h).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                return Some(h);
+            }
+        }
+        for d in self.game.doc.subtree(source_ref) {
+            if d != source_ref && self.game.doc.class_of(d).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn resolve_limb_grip_xform(&self, target_part: Ref, handle_part: Ref, limb_name: &str) -> (Xform, Xform) {
+        let att_name = match limb_name {
+            "RightHand" | "Right Arm" => Some("RightGripAttachment"),
+            "LeftHand" | "Left Arm" => Some("LeftGripAttachment"),
+            "Head" => Some("HatAttachment"),
+            "UpperTorso" | "Torso" => Some("BodyBackAttachment"),
+            "HumanoidRootPart" => Some("RootAttachment"),
+            _ => None,
+        };
+        let p0_local = att_name
+            .and_then(|an| self.game.doc.find_child(target_part, an))
+            .map(|a| part_cframe(&self.game.doc, a))
+            .unwrap_or_else(|| match limb_name {
+                "RightHand" | "LeftHand" => Xform { pos: Vec3::new(0.0, -0.15, 0.0), rot: Mat3::IDENTITY },
+                "Right Arm" | "Left Arm" => Xform { pos: Vec3::new(0.0, -1.0, 0.0), rot: Mat3::IDENTITY },
+                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            });
+        let p1_local = att_name
+            .and_then(|an| self.game.doc.find_child(handle_part, an))
+            .or_else(|| self.game.doc.find_child(handle_part, "GripAttachment"))
+            .map(|a| part_cframe(&self.game.doc, a))
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        (p0_local, p1_local)
+    }
+
+    fn find_attached_parts(&self, rig_r: Ref) -> Vec<(Ref, String, String, &'static str)> {
+        let core_body = [
+            "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso", "Head",
+            "Left Arm", "Right Arm", "Left Leg", "Right Leg",
+            "LeftUpperArm", "LeftLowerArm", "LeftHand",
+            "RightUpperArm", "RightLowerArm", "RightHand",
+            "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+            "RightUpperLeg", "RightLowerLeg", "RightFoot",
+        ];
+        let mut out = Vec::new();
+        let Some(root_inst) = self.game.doc.dom.get_by_ref(rig_r) else { return out; };
+        let mut stack = root_inst.children().to_vec();
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = self.game.doc.dom.get_by_ref(cur) else { continue };
+            if is_anim_data_subtree_class(inst.class.as_str()) { continue; }
+            if matches!(inst.class.as_str(), "Motor6D" | "WeldConstraint") {
+                if let Some((p0, p1)) = rustudio_core::body::joint_parts(&self.game.doc, cur) {
+                    let p0_name = self.game.doc.dom.get_by_ref(p0).map(|i| i.name.clone()).unwrap_or_default();
+                    let p1_name = self.game.doc.dom.get_by_ref(p1).map(|i| i.name.clone()).unwrap_or_default();
+                    if inst.class == "WeldConstraint" || !core_body.contains(&p1_name.as_str()) {
+                        let kind = if inst.class == "Motor6D" { "Motor6D" } else { "WeldConstraint" };
+                        out.push((cur, p1_name, p0_name, kind));
+                    }
+                }
+            }
+            stack.extend_from_slice(inst.children());
+        }
+        out
+    }
+
+    pub(crate) fn attach_part_to_rig(
+        &mut self,
+        rig_r: Ref,
+        source_ref: Ref,
+        target_part: Ref,
+        joint_mode: AttachJointMode,
+        offset_mode: AttachOffsetMode,
+        reparent_into_rig: bool,
+        auto_weld_model: bool,
+    ) -> Result<Ref, String> {
+        if !self.game.doc.exists(rig_r) || !self.game.doc.exists(source_ref) || !self.game.doc.exists(target_part) {
+            return Err("Missing rig, source, or target part.".into());
+        }
+        if source_ref == rig_r || source_ref == target_part || self.game.doc.is_ancestor(source_ref, target_part) {
+            return Err("Cannot attach a rig or ancestor to its own descendant.".into());
+        }
+        let handle_part = self.resolve_attach_handle(source_ref).ok_or_else(|| "Selected item has no BasePart handle.".to_string())?;
+        if self.ui.anim.active_pose_rig == Some(rig_r) {
+            self.stop_anim_preview();
+        }
+        let p0_xf = part_cframe(&self.game.doc, target_part);
+        let p1_xf = part_cframe(&self.game.doc, handle_part);
+        let target_name = self.game.doc.dom.get_by_ref(target_part).map(|i| i.name.clone()).unwrap_or_else(|| "Part".into());
+        let handle_name = self.game.doc.dom.get_by_ref(handle_part).map(|i| i.name.clone()).unwrap_or_else(|| "Prop".into());
+
+        let (c0, c1) = match offset_mode {
+            AttachOffsetMode::SnapToLimbGrip => {
+                let (l0, l1) = self.resolve_limb_grip_xform(target_part, handle_part, &target_name);
+                let desired_p1 = rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_mul(&p0_xf, &l0), &rustudio_engine::ltypes::cf_inv(&l1));
+                let delta = rustudio_engine::ltypes::cf_mul(&desired_p1, &rustudio_engine::ltypes::cf_inv(&p1_xf));
+                let mut changes = Vec::new();
+                for d in self.game.doc.subtree(source_ref) {
+                    if self.game.doc.class_of(d).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                        let xf = part_cframe(&self.game.doc, d);
+                        let moved = if d == handle_part { desired_p1 } else { rustudio_engine::ltypes::cf_mul(&delta, &xf) };
+                        changes.push((d, ustr("CFrame"), Variant::CFrame(moved.to_cframe())));
+                    }
+                }
+                self.game.doc.set_props("Snap Part to Limb", changes, None);
+                (l0, l1)
+            }
+            AttachOffsetMode::KeepCurrentOffset => {
+                let c0 = rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&p0_xf), &p1_xf);
+                (c0, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })
+            }
+        };
+
+        let mut unanchor = Vec::new();
+        let mut sub_parts = Vec::new();
+        for d in self.game.doc.subtree(source_ref) {
+            if self.game.doc.class_of(d).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                unanchor.push((d, ustr("Anchored"), Variant::Bool(false)));
+                if d != handle_part {
+                    sub_parts.push(d);
+                }
+            }
+        }
+        if !unanchor.is_empty() {
+            self.game.doc.set_props("Unanchor Attached Part", unanchor, None);
+        }
+        if auto_weld_model {
+            for sp in sub_parts {
+                let already_joined = self.game.doc.dom.get_by_ref(handle_part).is_some_and(|hi| {
+                    hi.children().iter().any(|&c| {
+                        self.game.doc.class_of(c).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k))
+                            && rustudio_core::body::joint_parts(&self.game.doc, c)
+                                .is_some_and(|(a, b)| (a == handle_part && b == sp) || (a == sp && b == handle_part))
+                    })
+                });
+                if !already_joined {
+                    self.game.doc.insert(
+                        handle_part,
+                        InstanceBuilder::new("WeldConstraint")
+                            .with_name("PartWeld")
+                            .with_property("Part0", Variant::Ref(handle_part))
+                            .with_property("Part1", Variant::Ref(sp)),
+                    );
+                }
+            }
+        }
+
+        if reparent_into_rig && !self.game.doc.is_ancestor(rig_r, source_ref) {
+            self.game.doc.reparent(&[source_ref], rig_r);
+        }
+
+        let joint_r = match joint_mode {
+            AttachJointMode::Motor6D => {
+                let mut to_remove = Vec::new();
+                for d in self.game.doc.subtree(rig_r) {
+                    if self.game.doc.class_of(d).is_some_and(|k| k == "Motor6D") {
+                        if let Some((_, b)) = rustudio_core::body::joint_parts(&self.game.doc, d) {
+                            if b == handle_part {
+                                to_remove.push(d);
+                            }
+                        }
+                    }
+                }
+                if !to_remove.is_empty() {
+                    self.game.doc.remove(&to_remove);
+                }
+                self.game.doc.insert(
+                    target_part,
+                    InstanceBuilder::new("Motor6D")
+                        .with_name(format!("{target_name}_{handle_name}"))
+                        .with_property("Part0", Variant::Ref(target_part))
+                        .with_property("Part1", Variant::Ref(handle_part))
+                        .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                        .with_property("C1", Variant::CFrame(c1.to_cframe())),
+                )
+            }
+            AttachJointMode::WeldConstraint => {
+                self.game.doc.insert(
+                    target_part,
+                    InstanceBuilder::new("WeldConstraint")
+                        .with_name(format!("Weld_{handle_name}"))
+                        .with_property("Part0", Variant::Ref(target_part))
+                        .with_property("Part1", Variant::Ref(handle_part)),
+                )
+            }
+        };
+
+        self.ui.anim.cached_joints = None;
+        self.ui.anim.cached_tree = None;
+        self.ui.anim.cached_floor_y = None;
+        self.ui.anim.active_pose_rig = None;
+        if joint_mode == AttachJointMode::Motor6D {
+            self.ui.anim.selected_joint = Some(handle_name.clone());
+            self.ui.anim.pose_euler_cache = None;
+        }
+        if let Some(clip_r) = self.ui.anim.clip_ref {
+            if self.game.doc.exists(clip_r) {
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+        self.info(format!("Attached {handle_name} to {target_name}."));
+        Ok(joint_r)
+    }
+
+    pub(crate) fn detach_attached_part(&mut self, rig_r: Ref, joint_r: Ref, reparent_to_workspace: bool) {
+        if self.ui.anim.active_pose_rig == Some(rig_r) {
+            self.stop_anim_preview();
+        }
+        let p1 = rustudio_core::body::joint_parts(&self.game.doc, joint_r).map(|(_, b)| b);
+        self.game.doc.remove(&[joint_r]);
+        if reparent_to_workspace {
+            if let (Some(part_r), Some(ws)) = (p1, self.game.doc.workspace()) {
+                let mut move_root = part_r;
+                if let Some(parent) = self.game.doc.dom.get_by_ref(part_r).map(|i| i.parent()) {
+                    if parent != rig_r && self.game.doc.dom.get_by_ref(parent).is_some_and(|pi| pi.parent() == rig_r && matches!(pi.class.as_str(), "Model" | "Tool" | "Accessory")) {
+                        move_root = parent;
+                    }
+                }
+                if self.game.doc.exists(move_root) {
+                    self.game.doc.reparent(&[move_root], ws);
+                }
+            }
+        }
+        self.ui.anim.cached_joints = None;
+        self.ui.anim.cached_tree = None;
+        self.ui.anim.cached_floor_y = None;
+        if let Some(part_r) = p1 {
+            if let Some(name) = self.game.doc.dom.get_by_ref(part_r).map(|i| &i.name) {
+                if self.ui.anim.selected_joint.as_deref() == Some(name.as_str()) {
+                    self.ui.anim.selected_joint = None;
+                }
+            }
+        }
+        if let Some(clip_r) = self.ui.anim.clip_ref {
+            if self.game.doc.exists(clip_r) {
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+        self.info("Detached part from rig.");
+    }
+
+    fn attach_part_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let rigs = self.anim_cached_rigs();
+        let rig_r = self.ui.anim.rig_ref.or_else(|| rigs.first().map(|(r, _)| *r));
+        let Some(rig_r) = rig_r.filter(|r| self.game.doc.exists(*r)) else {
+            ui.label(RichText::new("Select or spawn a character rig first.").small().color(anim_pal().text_dim));
+            return;
+        };
+
+        let sel_candidate = self.game.doc.selection.iter().copied().find(|&r| {
+            r != rig_r
+                && !self.game.doc.is_ancestor(rig_r, r)
+                && self.game.doc.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart") || matches!(c.as_str(), "Model" | "Tool" | "Accessory"))
+        });
+        if self.ui.anim.attach_source_ref.is_none_or(|r| !self.game.doc.exists(r)) {
+            self.ui.anim.attach_source_ref = sel_candidate;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let src_name = self.ui.anim.attach_source_ref.and_then(|r| self.game.doc.dom.get_by_ref(r)).map(|i| i.name.clone()).unwrap_or_else(|| "(Select Part/Weapon)".into());
+            ui.label(RichText::new(format!("Part: {src_name}")).small().strong());
+            if ui.add_enabled(sel_candidate.is_some(), egui::Button::new("Use Selected").small()).clicked() {
+                self.ui.anim.attach_source_ref = sel_candidate;
+            }
+        });
+
+        let is_r15 = self.game.doc.find_named(rig_r, "UpperTorso").is_some();
+        let limbs: &[&str] = if is_r15 {
+            &["RightHand", "LeftHand", "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart"]
+        } else {
+            &["Right Arm", "Left Arm", "Head", "Torso", "HumanoidRootPart"]
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Target:").small());
+            for &limb in limbs {
+                if ui.selectable_label(self.ui.anim.attach_custom_part.is_none() && self.ui.anim.attach_target_limb == limb, limb).clicked() {
+                    self.ui.anim.attach_target_limb = limb.to_string();
+                    self.ui.anim.attach_custom_part = None;
+                }
+            }
+            if let Some(custom_p) = self.game.doc.selection.iter().copied().find(|&r| self.game.doc.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart"))) {
+                if ui.small_button("Pick Selected Target").clicked() {
+                    self.ui.anim.attach_custom_part = Some(custom_p);
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.ui.anim.attach_joint_mode, AttachJointMode::Motor6D, "Motor6D (Animatable)");
+            ui.selectable_value(&mut self.ui.anim.attach_joint_mode, AttachJointMode::WeldConstraint, "WeldConstraint (Rigid)");
+            ui.selectable_value(&mut self.ui.anim.attach_offset_mode, AttachOffsetMode::KeepCurrentOffset, "Keep Offset");
+            ui.selectable_value(&mut self.ui.anim.attach_offset_mode, AttachOffsetMode::SnapToLimbGrip, "Snap to Grip");
+        });
+
+        let target_part = self.ui.anim.attach_custom_part.filter(|r| self.game.doc.exists(*r))
+            .or_else(|| self.game.doc.find_named(rig_r, &self.ui.anim.attach_target_limb));
+        let can_attach = self.ui.anim.attach_source_ref.is_some() && target_part.is_some();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can_attach, egui::Button::new("Attach to Limb / Part")).clicked() {
+                if let (Some(src), Some(tgt)) = (self.ui.anim.attach_source_ref, target_part) {
+                    if let Err(e) = self.attach_part_to_rig(
+                        rig_r,
+                        src,
+                        tgt,
+                        self.ui.anim.attach_joint_mode,
+                        self.ui.anim.attach_offset_mode,
+                        self.ui.anim.attach_reparent_into_rig,
+                        self.ui.anim.attach_auto_weld_model_parts,
+                    ) {
+                        self.warn(e);
+                    }
+                }
+            }
+        });
+
+        let attached = self.find_attached_parts(rig_r);
+        if !attached.is_empty() {
+            ui.separator();
+            for (jr, p1, p0, kind) in attached {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{p1} -> {p0} ({kind})")).small());
+                    if ui.small_button("Detach").clicked() {
+                        self.detach_attached_part(rig_r, jr, true);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn eval_channel<T: Copy>(kfs: &[(f32, T, PoseEasingStyle, PoseEasingDirection)], t: f32, lerp_fn: impl Fn(T, T, f32) -> T) -> T {
+    if kfs.len() == 1 || t <= kfs[0].0 {
+        return kfs[0].1;
+    }
+    let last = kfs.len() - 1;
+    if t >= kfs[last].0 {
+        return kfs[last].1;
+    }
+    for w in kfs.windows(2) {
+        let (t0, v0, st, dr) = w[0];
+        let (t1, v1, _, _) = w[1];
+        if t >= t0 && t <= t1 {
+            let span = (t1 - t0).max(1e-5);
+            let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+            let s = evaluate_easing(alpha, st, dr);
+            return lerp_fn(v0, v1, s);
+        }
+    }
+    kfs[last].1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11165,7 +12218,7 @@ mod tests {
         }
         // Verify all Tabler vector icons used in RuANIMATOR exist in the bundled font
         for icon in [
-            "plus", "copy", "download", "device-floppy", "cloud-upload", "folder",
+            "plus", "link-plus", "code", "copy", "download", "device-floppy", "cloud-upload", "folder",
             "timeline", "chart-line", "adjustments",
             "rotate-360", "arrows-move", "axis-x", "world",
             "player-skip-back-filled", "player-track-prev-filled",
@@ -12064,5 +13117,107 @@ mod tests {
             ed.ui.anim.undo_stack.len(),
             ANIM_HISTORY_LIMIT
         );
+    }
+
+    #[test]
+    fn part_animation_property_tracks_interpolate_and_restore_on_stop() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("AnimBox")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("Color", Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 0.0, 0.0))),
+        );
+        ed.ui.anim.anim_open = true;
+        ed.ui.anim.rig_ref = Some(part);
+        ed.create_new_clip(part);
+        let clip = ed.ui.anim.clip_ref.unwrap();
+        ed.ensure_pose_snapshot(part);
+        ed.upsert_part_prop_keyframe(part, 0.0, Some(Vec3::new(2.0, 2.0, 2.0)), Some(0.0), Some([1.0, 0.0, 0.0]));
+        ed.upsert_part_prop_keyframe(part, 1.0, Some(Vec3::new(6.0, 4.0, 2.0)), Some(0.8), Some([0.0, 1.0, 0.0]));
+        ed.ui.anim.time = 0.5;
+        ed.apply_live_pose(part, clip);
+
+        let Variant::Vector3(sz) = ed.game.doc.prop(part, "Size").unwrap() else { panic!("size") };
+        assert!((sz.x - 4.0).abs() < 0.05 && (sz.y - 3.0).abs() < 0.05);
+        let Variant::Float32(tr) = ed.game.doc.prop(part, "Transparency").unwrap() else { panic!("transp") };
+        assert!((tr - 0.4).abs() < 0.05);
+        let Variant::Color3(col) = ed.game.doc.prop(part, "Color").unwrap() else { panic!("color") };
+        assert!((col.r - 0.5).abs() < 0.05 && (col.g - 0.5).abs() < 0.05);
+
+        ed.stop_anim_preview();
+        let Variant::Vector3(rsz) = ed.game.doc.prop(part, "Size").unwrap() else { panic!("rsize") };
+        assert!((rsz.x - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn attach_motor6d_and_weld_to_hand_refreshes_joints_and_detaches() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let rig = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+        ed.game.doc.insert(rig, InstanceBuilder::new("Humanoid"));
+        let hrp = ed.game.doc.insert(rig, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let hand = ed.game.doc.insert(rig, InstanceBuilder::new("Part").with_name("RightHand"));
+        ed.game.doc.insert(
+            hand,
+            InstanceBuilder::new("Attachment")
+                .with_name("RightGripAttachment")
+                .with_property("CFrame", Variant::CFrame(CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -0.15, 0.0), rbx_dom_weak::types::Matrix3::identity()))),
+        );
+        ed.game.doc.insert(
+            rig,
+            InstanceBuilder::new("Motor6D")
+                .with_name("RightWrist")
+                .with_property("Part0", Variant::Ref(hrp))
+                .with_property("Part1", Variant::Ref(hand)),
+        );
+        let sword = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Sword")
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        ed.ui.anim.rig_ref = Some(rig);
+
+        let j = ed
+            .attach_part_to_rig(
+                rig,
+                sword,
+                hand,
+                AttachJointMode::Motor6D,
+                AttachOffsetMode::SnapToLimbGrip,
+                true,
+                true,
+            )
+            .expect("attach sword");
+        assert_eq!(ed.game.doc.prop(sword, "Anchored"), Some(Variant::Bool(false)));
+        let joints = ed.anim_cached_joints(rig);
+        assert!(joints.iter().any(|info| info.part1 == sword), "attached sword must appear in rig joints");
+
+        ed.detach_attached_part(rig, j, true);
+        let joints_after = ed.anim_cached_joints(rig);
+        assert!(!joints_after.iter().any(|info| info.part1 == sword));
+        assert_eq!(ed.game.doc.dom.get_by_ref(sword).unwrap().parent(), ws);
     }
 }

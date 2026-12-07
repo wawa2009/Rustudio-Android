@@ -470,7 +470,7 @@ struct LiveView {
     labels: HashMap<u64,String>,
     /// Referents this session deleted: a later server op naming one means
     /// the server did not apply the delete.
-    deleted: HashMap<u64,String>,
+    deleted: HashMap<u64,(String,std::time::Instant)>,
     /// Document edits queued, newest last: (when, what), for the report a
     /// disconnect gives of edits the server may not have applied.
     sent: std::collections::VecDeque<(std::time::Instant,String)>,
@@ -663,7 +663,7 @@ fn live_source_text(value:&rustudio_net::replicator::PropValue)->Option<String> 
 }
 
 /// How long after an edit is sent a disconnect still leaves it in doubt.
-const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(35);
 
 /// The server's reason, when the stream reset carries a Roblox disconnect
 /// code (QUIC application error `0x100_0000_0000 | code`; the texts are
@@ -2942,6 +2942,7 @@ impl Editor {
             || self.cloud.opening > 0
             || self.cloud.opened.is_some()
             || self.live_join_pending()
+            || self.local_load.is_active()
     }
     /// Play asked for while [`Self::place_loading`]: held until the place is in.
     /// True when it was held.
@@ -3066,9 +3067,10 @@ impl Editor {
             let (label, result) = match op {
                 LiveOp::Create { reference, id, class, parent, props } => {
                     let label = format!("created {}", crate::live_sync::path(&self.game.doc, reference));
-                    if let Some((_, rustudio_net::replicator::PropValue::String(source))) = props.iter().find(|(n, _)| n == "Source") {
+                    if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                        let source = props.iter().find_map(|(n, v)| (n == "Source").then(|| live_source_text(v)).flatten()).unwrap_or_default();
                         let guid = self.game.doc.prop(reference, "ScriptGuid").and_then(|v| if let rbx_types::Variant::String(g) = v { Some(g) } else { None });
-                        if let Err(error) = live.drafts.register(id, guid.as_deref(), source.clone()) { self.warn(error); }
+                        if let Err(error) = live.drafts.register(id, guid.as_deref(), source) { self.warn(error); }
                     }
                     live.labels.insert(id, crate::live_sync::path(&self.game.doc, reference));
                     live.created_ids.insert(id);
@@ -3081,27 +3083,45 @@ impl Editor {
                 LiveOp::Property { reference, id, class, name, value } => {
                     if class == "Terrain" && name == "SmoothGrid" {
                         let bytes = match &value {
-                            rustudio_net::replicator::PropValue::BinaryString(b) => Some(b.as_slice()),
+                            rustudio_net::replicator::PropValue::BinaryString(b)
+                            | rustudio_net::replicator::PropValue::SharedString(b) => Some(b.as_slice()),
                             _ => None,
                         };
                         if let Some(b) = bytes {
-                            if let Ok(new_voxels) = rustudio_core::terrain::Voxels::decode(b) {
-                                let chunks = build_live_terrain_chunks(live.last_terrain.as_ref(), &new_voxels);
-                                live.last_terrain = Some(new_voxels);
-                                if chunks.is_empty() {
+                            match rustudio_core::terrain::Voxels::decode(b) {
+                                Ok(new_voxels) => {
+                                    let chunks = build_live_terrain_chunks(live.last_terrain.as_ref(), &new_voxels);
+                                    if chunks.is_empty() {
+                                        live.last_terrain = Some(new_voxels);
+                                        continue;
+                                    }
+                                    let mut send_res = Ok(());
+                                    let count = chunks.len();
+                                    for batch in chunks.chunks(32) {
+                                        if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                                            send_res = Err(e);
+                                            break;
+                                        }
+                                    }
+                                    if send_res.is_ok() {
+                                        live.last_terrain = Some(new_voxels);
+                                    }
+                                    (format!("terrain ({count} chunk(s))"), send_res)
+                                }
+                                Err(e) => {
+                                    live.sync_failed = true;
+                                    self.warn(format!("Team Create: terrain decode failed: {e}"));
+                                    live.record_sync_issue(
+                                        SyncIssueKind::EditFailed,
+                                        "Workspace.Terrain".into(),
+                                        Some("SmoothGrid".into()),
+                                        e.to_string(),
+                                        Some(id),
+                                        Some(reference),
+                                    );
+                                    live.record_unsynced("Workspace.Terrain.SmoothGrid".into());
                                     continue;
                                 }
-                                let mut send_res = Ok(());
-                                let count = chunks.len();
-                                for batch in chunks.chunks(32) {
-                                    if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
-                                        send_res = Err(e);
-                                        break;
-                                    }
-                                }
-                                (format!("terrain ({count} chunk(s))"), send_res)
-                            } else {
-                                continue;
                             }
                         } else {
                             continue;
@@ -3117,7 +3137,9 @@ impl Editor {
                 LiveOp::Delete { reference, id } => {
                     let label = format!("deleted {}", live.labels.get(&id).cloned().unwrap_or_else(|| crate::live_sync::path(&self.game.doc, reference)));
                     log::info!("Team Create: {label} ({id:#x})");
-                    live.deleted.insert(id, label.clone());
+                    live.drafts.remove(id);
+                    live.script_commits.retain(|_, (script, _, _)| *script != id);
+                    live.deleted.insert(id, (label.clone(), std::time::Instant::now()));
                     (label, live.session.send_delete(id))
                 }
             };
@@ -3254,7 +3276,18 @@ impl Editor {
         let was_dirty = self.game.doc.dirty();
         // The saved terrain arrived (see `saved_terrain`): it goes in as the
         // server's own data, never sent back.
-        if let Some(saved) = live.saved_terrain.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        let saved_terrain_msg = match live.saved_terrain.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(saved)) => {
+                live.saved_terrain = None;
+                Some(saved)
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                live.saved_terrain = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(saved) = saved_terrain_msg {
             live.saved_terrain = None;
             if live.document_id == Some(self.game.doc.id) {
                 let mut loaded_voxels = false;
@@ -3386,21 +3419,23 @@ impl Editor {
                             continue;
                         }
                         if let rustudio_net::replicator::RepOp::NewInstance { id, .. } | rustudio_net::replicator::RepOp::ChangeProperty { id, .. } | rustudio_net::replicator::RepOp::ChangeAttribute { id, .. } | rustudio_net::replicator::RepOp::Reparent { id, .. } = &op {
-                            if let Some(label) = live.deleted.remove(id) {
-                                let message = format!("{label}: the server still has it (it sent a change to it after the delete); delete it again or in Roblox Studio");
-                                log::warn!("Team Create (place={}): {message} ({id:#x})", live.place);
-                                self.error(format!("Team Create: {message}"));
-                                live.sync_failed = true;
-                                let (path, prop, reason) = split_sync_message(&message);
-                                live.record_sync_issue(
-                                    SyncIssueKind::EditFailed,
-                                    path,
-                                    prop,
-                                    reason,
-                                    Some(*id),
-                                    live.model.reference(*id),
-                                );
-                                live.record_unsynced(message);
+                            if live.deleted.get(id).is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3)) {
+                                if let Some((label, _)) = live.deleted.remove(id) {
+                                    let message = format!("{label}: the server still has it (it sent a change to it after the delete); delete it again or in Roblox Studio");
+                                    log::warn!("Team Create (place={}): {message} ({id:#x})", live.place);
+                                    self.error(format!("Team Create: {message}"));
+                                    live.sync_failed = true;
+                                    let (path, prop, reason) = split_sync_message(&message);
+                                    live.record_sync_issue(
+                                        SyncIssueKind::EditFailed,
+                                        path,
+                                        prop,
+                                        reason,
+                                        Some(*id),
+                                        live.model.reference(*id),
+                                    );
+                                    live.record_unsynced(message);
+                                }
                             }
                         }
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
@@ -3522,12 +3557,20 @@ impl Editor {
                                     .is_some_and(|inst| inst.class.as_str() == "Player")
                             },
                         );
+                        if let rustudio_net::replicator::RepOp::NewInstance { id, class, .. } = &op {
+                            if class == "TeamCreatePublishService" && live.publish_service.is_none() {
+                                live.publish_service = Some(*id);
+                            } else if class == "LiveScriptingService" && live.script_service.is_none() {
+                                live.script_service = Some(*id);
+                            }
+                        }
                         let source_id=match &op {
-                            rustudio_net::replicator::RepOp::NewInstance {id,props,..} => {
+                            rustudio_net::replicator::RepOp::NewInstance {id,class,props,..} => {
                                 let source=props.iter().find_map(|(k,v)| (k=="Source").then(|| live_source_text(v)).flatten());
-                                if let Some(source)=source {
+                                let is_script = matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript");
+                                if source.is_some() || is_script {
                                     let guid=props.iter().find_map(|(k,v)| if k=="ScriptGuid" {if let rustudio_net::replicator::PropValue::String(g)=v {Some(g.as_str())} else {None}} else {None});
-                                    if let Err(error)=live.drafts.register(*id,guid,source) {self.warn(error);}
+                                    if let Err(error)=live.drafts.register(*id,guid,source.unwrap_or_default()) {self.warn(error);}
                                     Some(*id)
                                 } else {None}
                             }
@@ -3543,7 +3586,22 @@ impl Editor {
                             Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
                             Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
                             Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
-                            Op::DeleteInstance { .. } => { live_rebuild = true; None }
+                            Op::DeleteInstance { id } => {
+                                live.drafts.remove(*id);
+                                live.script_commits.retain(|_, (script, _, _)| *script != *id);
+                                live.players.remove(id);
+                                live.selections.remove(id);
+                                live.labels.remove(id);
+                                live.created_ids.remove(id);
+                                live.deleted.remove(id);
+                                if let Some(r) = live.model.reference(*id) {
+                                    live.collaborators.remove(&r);
+                                    live_marks.push(rustudio_core::doc::Mark::Tree(r));
+                                } else {
+                                    live_rebuild = true;
+                                }
+                                None
+                            }
                             Op::JoinDataBegin => { live_rebuild = true; None }
                             // A listed service may be made here, with children parked for it.
                             Op::Services(_) => { live_rebuild = true; None }
@@ -3645,22 +3703,31 @@ impl Editor {
                             self.active_place_tab = Some(live.place);
                         }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
-                        live.collaborators = self.game.doc.dom.descendants().filter(|inst| inst.class.as_str()=="Collaborator").map(|inst| inst.referent()).collect();
+                        live.collaborators.clear();
+                        live.publish_service = None;
+                        live.script_service = None;
                         for inst in self.game.doc.dom.descendants() {
-                            if inst.class.as_str() == "Player" {
-                                if let Some(id) = live.model.server_id(inst.referent()) {
-                                    let uid = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
-                                    if let Some(uid) = uid {
-                                        live.players.entry(id).or_insert(uid);
-                                        if live.own_player.is_none() && Some(uid) == live.owner_user {
-                                            live.own_player = Some(id);
+                            match inst.class.as_str() {
+                                "Collaborator" => { live.collaborators.insert(inst.referent()); },
+                                "Player" => {
+                                    if let Some(id) = live.model.server_id(inst.referent()) {
+                                        if let Some(uid) = inst.properties.get(&"UserId".into()).and_then(variant_user_id) {
+                                            live.players.entry(id).or_insert(uid);
+                                            if live.own_player.is_none() && Some(uid) == live.owner_user {
+                                                live.own_player = Some(id);
+                                            }
                                         }
                                     }
                                 }
+                                "TeamCreatePublishService" if live.publish_service.is_none() => {
+                                    live.publish_service = live.model.server_id(inst.referent());
+                                }
+                                "LiveScriptingService" if live.script_service.is_none() => {
+                                    live.script_service = live.model.server_id(inst.referent());
+                                }
+                                _ => {}
                             }
                         }
-                        live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
-                        live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
                         if live.last_terrain.is_none() {
@@ -8339,16 +8406,10 @@ fn write_live_terrain(
 ) -> usize {
     use rustudio_core::terrain::Voxels;
     let property = rbx_dom_weak::ustr("SmoothGrid");
-    // Start an authoritative grid on the first update, replacing a saved
-    // fallback that arrived while the server stream was still pending.
-    let mut grid = if lods.is_empty() {
-        Voxels::empty()
-    } else {
-        match inst.properties.get(&property) {
-            Some(rbx_types::Variant::BinaryString(bytes)) =>
-                Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty()),
-            _ => Voxels::empty(),
-        }
+    let mut grid = match inst.properties.get(&property) {
+        Some(rbx_types::Variant::BinaryString(bytes)) =>
+            Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty()),
+        _ => Voxels::empty(),
     };
     let applied = apply_live_terrain(&mut grid, lods, chunks);
     if applied != 0 {
@@ -8425,7 +8486,7 @@ fn build_live_terrain_chunks(
     new: &rustudio_core::terrain::Voxels,
 ) -> Vec<rustudio_net::replicator::TerrainChunk> {
     use rustudio_net::replicator::{TerrainChunk, TerrainRun};
-    let dirty = rustudio_core::terrain::dirty_chunks(old, new);
+    let dirty = rustudio_core::terrain::changed_chunks_exact(old, new);
     let mut out = Vec::with_capacity(dirty.len() * 8);
     for key in dirty {
         for oy in [0i32, 16] {

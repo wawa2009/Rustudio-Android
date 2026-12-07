@@ -146,7 +146,7 @@ fn collapsed_zone2_width(tab: RibbonTab) -> f32 {
     let count: usize = match tab {
         RibbonTab::Home => 10,
         RibbonTab::Model => 10,
-        RibbonTab::Avatar => 9,
+        RibbonTab::Avatar => 10,
         RibbonTab::Ui => 8,
         RibbonTab::Script => 7,
         RibbonTab::Plugins => 5,
@@ -684,6 +684,7 @@ impl Editor {
                                 top_act(ui, ed, "user-plus", "Character", "character");
                                 top_act(ui, ed, "accessible", "Avatar Setup", "avatar_setup");
                                 top_act(ui, ed, "hanger", "Accessory", "accessory_editor");
+                                top_act(ui, ed, "link-plus", "Attach Part", "attach_part");
                                 top_act(ui, ed, "shirt", "Adaptive", "adaptive");
                                 top_act(ui, ed, "checklist", "UGC Validation", "ugc_validation");
                                 top_act(ui, ed, "link", "Smart Bones", "smart_bones");
@@ -1000,6 +1001,8 @@ impl Editor {
                     self.rb(ui, "accessible", "Setup", "avatar_setup", setup_on, a);
                     let acc_on = self.action_state("accessory_editor").1 == Some(true);
                     self.rb(ui, "hanger", "Accessory", "accessory_editor", acc_on, a);
+                    let att_on = self.action_state("attach_part").1 == Some(true);
+                    self.rb(ui, "link-plus", "Attach Part", "attach_part", att_on, a);
                     let adap_on = self.action_state("adaptive").1 == Some(true);
                     self.rb(ui, "shirt", "Adaptive…", "adaptive", adap_on, a);
                     let ugc_on = self.action_state("ugc_validation").1 == Some(true);
@@ -2396,7 +2399,7 @@ impl Editor {
             let (right_icons, right_dividers) = match self.ui.tab {
                 RibbonTab::Home => (8, 1),
                 RibbonTab::Model => (7, 1),
-                RibbonTab::Avatar => (4, 0),
+                RibbonTab::Avatar => (5, 0),
                 RibbonTab::Ui => (4, 1),
                 RibbonTab::Script => (7, 1),
                 RibbonTab::Plugins => (3, 0),
@@ -2455,6 +2458,8 @@ impl Editor {
                                             ed.rail_action(ui, "sparkles", "RuANIMATOR", "ru_animator", ruanim_on, a);
                                             let sb_on = ed.action_state("smart_bones").1 == Some(true);
                                             ed.rail_action(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
+                                            let att_on = ed.action_state("attach_part").1 == Some(true);
+                                            ed.rail_action(ui, "link-plus", "Attach Part", "attach_part", att_on, a);
                                         }
                                         RibbonTab::Ui => {
                                             ed.rail_ui_anchor_button(ui);

@@ -188,33 +188,43 @@ pub fn prewarm(sources: Vec<String>) {
     if !enabled() || sources.is_empty() {
         return;
     }
-    let mut seen = rustc_hash::FxHashSet::default();
-    let mut work: Vec<String> = Vec::with_capacity(sources.len());
-    for s in sources {
-        if s.len() < MIN_MEMORY || s.as_bytes()[0] < 0x09 {
-            continue;
-        }
-        let hash = *blake3::hash(s.as_bytes()).as_bytes();
-        if seen.insert(hash) {
-            work.push(s);
-        }
-    }
-    if work.is_empty() {
-        return;
-    }
-    work.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    let _ = std::thread::Builder::new()
+        .name("luau-prewarm-prep".into())
+        .spawn(move || {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+            if PREWARM_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let mut seen = rustc_hash::FxHashSet::default();
+            let mut work: Vec<String> = Vec::with_capacity(sources.len());
+            for s in sources {
+                if s.len() < MIN_MEMORY || s.as_bytes()[0] < 0x09 {
+                    continue;
+                }
+                let hash = *blake3::hash(s.as_bytes()).as_bytes();
+                if seen.insert(hash) {
+                    work.push(s);
+                }
+            }
+            if work.is_empty() || PREWARM_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            work.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
 
-    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    let threads = avail.saturating_sub(1).clamp(1, 2).min(work.len());
-    let queue = Arc::new(work);
-    let cursor = Arc::new(AtomicUsize::new(0));
+            let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+            let threads = avail.saturating_sub(1).clamp(1, 2).min(work.len());
+            let queue = Arc::new(work);
+            let cursor = Arc::new(AtomicUsize::new(0));
 
-    for t in 0..threads {
-        let queue = Arc::clone(&queue);
-        let cursor = Arc::clone(&cursor);
-        let _ = std::thread::Builder::new()
-            .name(format!("luau-prewarm-{t}"))
-            .spawn(move || {
+            for t in 0..threads {
+                let queue = Arc::clone(&queue);
+                let cursor = Arc::clone(&cursor);
+                let _ = std::thread::Builder::new()
+                    .name(format!("luau-prewarm-{t}"))
+                    .spawn(move || {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 unsafe {
                     libc::setpriority(libc::PRIO_PROCESS, 0, 10);
@@ -230,5 +240,6 @@ pub fn prewarm(sources: Vec<String>) {
                     let _ = get(&queue[idx]);
                 }
             });
-    }
+            }
+        });
 }

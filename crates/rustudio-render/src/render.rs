@@ -4134,6 +4134,7 @@ pub struct Renderer {
     pending_free_textures: Vec<egui::TextureId>,
     st: StaticLayout,
     occlusion: crate::occlusion::OcclusionBuffer,
+    occlusion_cache_key: Option<([u32; 16], u64, u32)>,
     pending: usize,
     pending_at: Option<Instant>,
     /// Last static rebuild / quiet-part scan (both rate-limited).
@@ -5112,6 +5113,7 @@ impl Renderer {
             pending_free_textures: Vec::new(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
+            occlusion_cache_key: None,
             pending: 0,
             pending_at: None,
             last_rebuild: Instant::now(),
@@ -6885,6 +6887,10 @@ impl Renderer {
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
         if occlusion_enabled {
+            let vp_bits = frame.cull_view_proj.to_cols_array().map(f32::to_bits);
+            let occ_key = (vp_bits, self.caster_gen, draw_distance.to_bits());
+            let skip_occ = self.dyn_occluders.is_empty() && self.occlusion_cache_key == Some(occ_key);
+            if !skip_occ {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
             let dyn_occluders = &mut scratch.dyn_occluders;
             for r in &self.dyn_occluders {
@@ -6927,7 +6933,10 @@ impl Renderer {
                 |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
                 dyn_occluders,
             );
+            self.occlusion_cache_key = if self.dyn_occluders.is_empty() { Some(occ_key) } else { None };
+            }
         } else {
+            self.occlusion_cache_key = None;
             self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
         }
 

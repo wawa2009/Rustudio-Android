@@ -118,6 +118,7 @@ pub struct Game {
     /// Chunks currently holding uploaded GPU terrain geometry (to skip redundant
     /// empty clears on untouched neighbor chunks during brush strokes).
     pub terrain_drawn_chunks: std::collections::HashSet<[i32; 3]>,
+    pub terrain_pending_chunks: Vec<[i32; 3]>,
     /// Chunks with Grass tops (decoration candidates) and those whose blades
     /// are built.
     pub terrain_grass_chunks: std::collections::HashSet<[i32; 3]>,
@@ -238,6 +239,7 @@ impl Game {
             terrain_params_gen: u64::MAX,
             terrain_present: [false; 23],
             terrain_drawn_chunks: Default::default(),
+            terrain_pending_chunks: Vec::new(),
             terrain_grass_chunks: Default::default(),
             terrain_grass_built: Default::default(),
             terrain_grass_density: -1.0,
@@ -338,6 +340,8 @@ impl Game {
         self.terrain_drawn = None;
         self.terrain_drawn_chunks.clear();
         self.terrain_drawn_chunks.shrink_to_fit();
+        self.terrain_pending_chunks.clear();
+        self.terrain_pending_chunks.shrink_to_fit();
         self.terrain_grass_chunks.clear();
         self.terrain_grass_chunks.shrink_to_fit();
         self.terrain_grass_built.clear();

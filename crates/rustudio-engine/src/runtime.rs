@@ -6722,11 +6722,18 @@ impl Runtime {
                 if let Some(s) = b.start {
                     // Studio Settings > Debugger > Script Timeout Length
                     // (0 or less: no limit; the default without the store).
-                    let limit = domains::settings_host::num(
+                    let mut limit = domains::settings_host::num(
                         "Studio",
                         "ScriptTimeoutLength",
                         mech::SCRIPT_TIMEOUT_S as f64,
                     );
+                    #[cfg(target_os = "android")]
+                    {
+                        let is_edit = world(lua).ok().is_some_and(|w| w.mode == RunMode::Edit);
+                        if is_edit && (limit <= 0.0 || limit > 2.5) {
+                            limit = 2.5;
+                        }
+                    }
                     if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
                         // Name the script and line that ran too long.
                         let at = (0..32)

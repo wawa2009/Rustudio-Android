@@ -791,12 +791,16 @@ fn light_point(l: Light, world: vec3<f32>) -> vec3<f32> {
 }
 
 fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let to = light_point(l, world) - world;
-    let d = length(to);
     let range = l.pos_range.w;
-    if (d >= range || range <= 0.0) {
+    if (range <= 0.0) {
         return vec3<f32>(0.0);
     }
+    let to = light_point(l, world) - world;
+    let d2 = dot(to, to);
+    if (d2 >= range * range) {
+        return vec3<f32>(0.0);
+    }
+    let d = sqrt(d2);
     let dir = to / max(d, 1e-4);
     var k = light_falloff(d, range);
     let kind = l.color.w;
@@ -836,11 +840,15 @@ fn occ_transmit(a: vec3<f32>, b: vec3<f32>) -> f32 {
         return 1.0;
     }
     let steps = clamp(ceil(len / g.lightocc.w), 1.0, LIGHTOCC_MAX_STEPS);
+    let step_k = (len / steps) * LIGHTOCC_DENSITY;
     var tau = 0.0;
     for (var i = 0.0; i < steps; i += 1.0) {
         tau += occ_at(a + d * ((i + 0.5) / steps));
+        if (tau * step_k > 5.0) {
+            return 0.0;
+        }
     }
-    return exp(-tau * (len / steps) * LIGHTOCC_DENSITY);
+    return exp(-tau * step_k);
 }
 
 /// A shadowed local light (Shadows on) blocked by the parts between it and
@@ -922,11 +930,16 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
     }
     for (var i = 0u; i < u32(g.params.x); i++) {
         let light = lights[i];
+        let range = light.pos_range.w;
+        if (range <= 0.0) { continue; }
+        let lpos = light_point(light, world);
+        let to = lpos - world;
+        if (dot(to, to) >= range * range) { continue; }
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
         if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
-        else if (light.extra.z > 0.5) { radiance *= light_occlusion(world, n, light_point(light, world)); }
-        let direction = normalize(light_point(light, world) - world);
+        else if (light.extra.z > 0.5) { radiance *= light_occlusion(world, n, lpos); }
+        let direction = normalize(to);
         let vh = v + direction;
         let h = vh * inverseSqrt(max(dot(vh, vh), 0.0001));
         let nh = max(dot(n, h), 0.001);

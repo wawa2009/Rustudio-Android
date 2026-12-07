@@ -411,6 +411,33 @@ pub struct Editor {
     /// Per-place background auto-save and crash-recovery prompt state.
     pub autosave: crate::autosave::AutoSaveState,
     pub import_3d_settings: crate::import_studio::Import3DSettings,
+    pub local_load: LocalLoadState,
+}
+
+pub struct ActiveLocalLoad {
+    pub gen: u64,
+    pub label: String,
+    pub path: PathBuf,
+    pub started: Instant,
+    pub harness: bool,
+    pub rx: std::sync::mpsc::Receiver<Result<(Document, usize, u64), String>>,
+}
+
+#[derive(Default)]
+pub struct LocalLoadState {
+    pub active: Option<ActiveLocalLoad>,
+    pub next_gen: u64,
+}
+
+impl LocalLoadState {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn cancel(&mut self) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.active = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +702,7 @@ impl RustudioApp {
             configs_window_open: false,
             autosave: crate::autosave::AutoSaveState::new(),
             import_3d_settings: crate::import_studio::Import3DSettings::default(),
+            local_load: LocalLoadState::default(),
         };
         ed.info(format!(
             "rustudio {} ready. Reflection database has {} classes.",
@@ -977,7 +1005,8 @@ impl Editor {
         if let Some(b) = self.plugin_store.runtime.bridge() {
             b.host_enabled = host_on;
         }
-        self.plugin_store.tick(client, self.game.frame_no);
+        let can_execute_plugins = !self.on_start_page() && !self.place_loading();
+        self.plugin_store.tick(client, self.game.frame_no, can_execute_plugins);
         // The store's loads / unloads / reloads, applied to the host.
         let cmds = self.plugin_store.runtime.bridge().map(|b| std::mem::take(&mut b.cmds)).unwrap_or_default();
         for cmd in cmds {
@@ -1070,8 +1099,7 @@ impl Editor {
     pub fn set_document(&mut self, doc: Document) {
         self.reset_cloud_save_dialogs();
         self.ui.anim.clear_transient_caches();
-        let rs = self.game.render_state.clone();
-        self.game.trim_memory(rs.as_ref(), false);
+
         self.autosave.pending_recovery = None;
         // Another document closes the open project (open_project sets it again).
         self.project = None;
@@ -1124,7 +1152,7 @@ impl Editor {
         if !self.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
             self.terrain_ed.tool = None;
         }
-        if self.harness.plugins_started && !self.harness.no_plugins {
+        if self.harness.plugins_started && !self.harness.no_plugins && !self.plugin_store.safe_mode {
             self.plugins.replace_builtins(self.builtin_tools);
             if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
                 self.plugins.wake_plugin_by_name("ViewSelector");
@@ -1148,35 +1176,76 @@ impl Editor {
         // A copy downloaded from Roblox (places/<id>/origin.json beside it):
         // assets are asked for in that place's context, as when opened from
         // Roblox. RUSTUDIO_PLACE_CONTEXT (harness) wins.
-        if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
-            let origin = path.parent().map(|d| d.join("origin.json"));
-            let place = origin
-                .and_then(|o| std::fs::read_to_string(o).ok())
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v.get("place_id")?.as_u64())
-                .unwrap_or(0);
-            rustudio_account::session::set_place_context(place);
-        }
-        // A project folder, or a project file itself.
         if path.is_dir() {
             return self.open_folder(path, false);
         }
         if crate::project::name_of(&path).ends_with(".project.json") {
             return self.open_project(&path);
         }
-        match Document::open(&path) {
-            Ok(d) => {
-                let n = d.dom.descendants().count();
-                rustudio_core::load_trace::mark("document built");
-                self.set_document(d);
-                if !harness {
-                    self.autosave.check_local_recovery(&path);
-                }
-                rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
-                self.info(format!("Opened {} ({n} instances)", path.display()));
+        let sync_mode = harness || self.harness.run.no_ui;
+        if sync_mode {
+            if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
+                let origin = path.parent().map(|d| d.join("origin.json"));
+                let place = origin
+                    .and_then(|o| std::fs::read_to_string(o).ok())
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("place_id")?.as_u64())
+                    .unwrap_or(0);
+                rustudio_account::session::set_place_context(place);
             }
-            Err(e) => self.show_import_error("Could Not Open File", format!("Could not open {}: {e}", path.display())),
+            match Document::open(&path) {
+                Ok(d) => {
+                    let n = d.dom.descendants().count();
+                    rustudio_core::load_trace::mark("document built");
+                    self.set_document(d);
+                    if !harness {
+                        self.autosave.check_local_recovery(&path);
+                    }
+                    rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
+                    self.info(format!("Opened {} ({n} instances)", path.display()));
+                }
+                Err(e) => self.show_import_error("Could Not Open File", format!("Could not open {}: {e}", path.display())),
+            }
+            return;
         }
+        self.local_load.next_gen = self.local_load.next_gen.wrapping_add(1);
+        let gen = self.local_load.next_gen;
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Place")
+            .to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_path = path.clone();
+        let read_origin = std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none();
+        let _ = std::thread::Builder::new()
+            .name("local-place-open".into())
+            .spawn(move || {
+                let place = if read_origin {
+                    worker_path
+                        .parent()
+                        .map(|d| d.join("origin.json"))
+                        .and_then(|o| std::fs::read_to_string(o).ok())
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("place_id")?.as_u64())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let res = Document::open(&worker_path).map(|d| {
+                    let n = d.dom.descendants().count();
+                    (d, n, place)
+                });
+                let _ = tx.send(res);
+            });
+        self.local_load.active = Some(ActiveLocalLoad {
+            gen,
+            label,
+            path,
+            started: Instant::now(),
+            harness,
+            rx,
+        });
     }
 
     /// A project folder: its project file (asks which one when there are
@@ -4514,6 +4583,63 @@ impl Editor {
         }
     }
 
+    pub fn poll_local_load(&mut self) {
+        let Some(active) = self.local_load.active.as_ref() else { return };
+        let res = match active.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("File loader stopped unexpectedly".into()),
+        };
+        let Some(active) = self.local_load.active.take() else { return };
+        if active.gen != self.local_load.next_gen {
+            return;
+        }
+        match res {
+            Ok((d, n, place)) => {
+                if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
+                    rustudio_account::session::set_place_context(place);
+                }
+                rustudio_core::load_trace::mark("document built");
+                self.set_document(d);
+                if !active.harness {
+                    self.autosave.check_local_recovery(&active.path);
+                }
+                rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
+                self.info(format!("Opened {} ({n} instances)", active.path.display()));
+            }
+            Err(e) => self.show_import_error("Could Not Open File", format!("Could not open {}: {e}", active.path.display())),
+        }
+    }
+
+    pub(crate) fn local_load_modal(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.local_load.active.as_ref() else { return };
+        let label = active.label.clone();
+        let secs = active.started.elapsed().as_secs_f32();
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("local_load_modal")).show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            ui.set_max_width(420.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.strong(format!("Opening {label}..."));
+            });
+            ui.add_space(4.0);
+            ui.weak(format!("Loading place in background ({secs:.1}s)"));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.local_load.cancel();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
     pub(crate) fn import_error_modal(&mut self, ctx: &egui::Context) {
         let Some((title, msg)) = self.import_error.clone() else {
             return;
@@ -5936,7 +6062,7 @@ impl RustudioApp {
             let focus_kick = ctx.data(|d| d.get_temp::<Instant>(egui::Id::new("android_focus_kick_until")))
                 .is_some_and(|until| Instant::now() < until);
             if self.ed.harness.run.started.elapsed() < std::time::Duration::from_secs(3) || focus_kick {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
             if !self.play_fills_screen() {
                 crate::android::touch::auto_zoom(&mut self.ed, &ctx);
@@ -5945,6 +6071,7 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.poll_file_dialogs();
+        ed.poll_local_load();
         self.crash_dialog.show(&ctx);
         #[cfg(target_os = "android")]
         let bootstrapper_active = self.bootstrapper.is_active();
@@ -5995,12 +6122,10 @@ impl RustudioApp {
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
         const IDLE_PAUSE_S: f32 = 0.25;
-        let workspace_active = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
         let continuous = ed.game.play.is_some()
             || ed.game.is_starting_play()
             || ed.ui.anim.playing
             || ed.ui.smart_bones.shake.active
-            || workspace_active
             || ctx.requested_repaint_last_pass();
         let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
         if dt > 0.0 && !is_idle_gap && dt < 2.0 {
@@ -6224,6 +6349,8 @@ impl RustudioApp {
             ed.sync_orientation(false);
             ed.confirm_ui(&ctx);
             ed.import_error_modal(&ctx);
+        ed.local_load_modal(&ctx);
+            ed.local_load_modal(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
@@ -6236,7 +6363,7 @@ impl RustudioApp {
                 ctx.request_repaint();
             }
             if ed.game.account.busy() || ed.game.assets.busy() {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             #[cfg(target_os = "android")]
             {
@@ -7200,7 +7327,7 @@ impl RustudioApp {
             return;
         }
         let fps_cap = rustudio_core::rustudio_settings::fps_limit();
-        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) || ed.virtual_mouse.has_active_touch();
         let high_priority_repaint = ed.drag.is_some()
             || ed.game.play.is_some()
             || ed.game.is_starting_play()
@@ -7224,7 +7351,7 @@ impl RustudioApp {
             || ed.asset_picker.busy()
             || ed.plugin_ui.has_queued_input()
             || ed.plugin_bar.icons.busy();
-        if high_priority_repaint || fps_cap.is_some() {
+        if high_priority_repaint {
             #[cfg(target_os = "android")]
             if let Some(cap) = fps_cap.filter(|&c| c > 0.0 && !has_input && ed.drag.is_none()) {
                 let period = std::time::Duration::from_secs_f32((1.0 / cap).clamp(0.001, 0.2));
