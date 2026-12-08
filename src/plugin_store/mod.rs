@@ -120,6 +120,20 @@ pub struct InstalledMeta {
     pub local_only: bool,
 }
 
+impl InstalledMeta {
+    pub fn to_cloud(&self) -> rustudio_account::plugins::CloudPlugin {
+        rustudio_account::plugins::CloudPlugin {
+            plugin_asset_id: self.plugin_asset_id,
+            asset_version_id: self.asset_version_id,
+            latest_version: self.latest_version,
+            enabled: self.enabled,
+            moderated: self.moderated,
+            plugin_name: self.plugin_name.clone(),
+            auto_update_enabled: self.auto_update_enabled,
+        }
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -522,6 +536,23 @@ impl Store {
     }
 
     /// Enables / disables a plugin and saves. Err when there is no such plugin.
+    pub fn cloud_row(&self, asset_id: u64) -> Option<rustudio_account::plugins::CloudPlugin> {
+        self.meta
+            .plugin_metadata
+            .iter()
+            .find(|m| m.plugin_asset_id == asset_id)
+            .map(InstalledMeta::to_cloud)
+    }
+
+    pub fn mark_cloud_synced(&mut self, asset_id: u64) {
+        if let Some(m) = self.meta.plugin_metadata.iter_mut().find(|m| m.plugin_asset_id == asset_id) {
+            if m.local_only {
+                m.local_only = false;
+                let _ = self.save();
+            }
+        }
+    }
+
     pub fn set_enabled(&mut self, id: &str, on: bool) -> Result<PluginSource, String> {
         let p = self.resolve(id).ok_or_else(|| format!("no plugin {id:?}"))?;
         match p.kind {

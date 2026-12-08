@@ -57,8 +57,10 @@ public class DiscordPresenceService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startForegroundSafe();
-        return START_STICKY;
+        if (!startForegroundSafe()) {
+            stopSelf();
+        }
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -128,7 +130,19 @@ public class DiscordPresenceService extends Service {
         return builder.build();
     }
 
-    private void startForegroundSafe() {
+    // Android 14+ (API 34) callback; omit @Override so android-33 javac compiles cleanly.
+    public void onTimeout(int startId) {
+        stopForegroundSafe();
+        stopSelf();
+    }
+
+    // Android 15+ (API 35) callback; omit @Override so android-33 javac compiles cleanly.
+    public void onTimeout(int startId, int fgsType) {
+        stopForegroundSafe();
+        stopSelf();
+    }
+
+    private boolean startForegroundSafe() {
         try {
             ensureNotificationChannel();
             Notification notification = buildNotification();
@@ -141,8 +155,10 @@ public class DiscordPresenceService extends Service {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            return true;
         } catch (Throwable t) {
             Log.w(TAG, "Unable to promote DiscordPresenceService to foreground", t);
+            return false;
         }
     }
 

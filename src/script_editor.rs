@@ -946,7 +946,7 @@ fn toggle_comment_lines(text: &str, sel_start: usize, sel_end: usize) -> (String
 /// 1-based line number of `byte_idx` in `text`.
 fn line_of_byte(text: &str, byte_idx: usize) -> usize {
     let end = byte_idx.min(text.len());
-    text[..end].bytes().filter(|&b| b == b'\n').count() + 1
+    text.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
 /// A highlighted layout job; the error line gets a red wavy-looking underline.

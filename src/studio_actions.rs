@@ -861,8 +861,31 @@ impl Editor {
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
             "logs_folder" => {
-                if let Err(error) = rustudio_core::diagnostics::open_folder() {
-                    self.error(format!("Could not open the logs folder: {error}"));
+                #[cfg(target_os = "android")]
+                {
+                    if let Some(log_path) = rustudio_core::diagnostics::path() {
+                        match std::fs::read(log_path) {
+                            Ok(bytes) => {
+                                let name = log_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("rustudio-session.log");
+                                match crate::android::crash_export::save_to_downloads_android(name, &bytes) {
+                                    Ok(saved) => self.info(format!("Saved diagnostic log to {saved}")),
+                                    Err(e) => self.error(format!("Could not export diagnostic log: {e}")),
+                                }
+                            }
+                            Err(e) => self.error(format!("Could not read diagnostic log: {e}")),
+                        }
+                    } else {
+                        self.info("Logs are stored in Android/data/com.logosforgestudios.rustudio/cache/rustudio/logs");
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    if let Err(error) = rustudio_core::diagnostics::open_folder() {
+                        self.error(format!("Could not open the logs folder: {error}"));
+                    }
                 }
             }
             "studio_settings" => self.ui.studio_settings.open = true,
@@ -1387,7 +1410,7 @@ impl Editor {
     /// Starts the selected kind of test session (Studio's Play button).
     pub fn start_run(&mut self, t: RunType) {
         use rustudio_engine::runtime::RunMode;
-        if self.game.play.is_some() || !t.available() {
+        if self.game.play.is_some() || self.game.is_starting_play() || !t.available() {
             return;
         }
         self.ui.run_type = t;

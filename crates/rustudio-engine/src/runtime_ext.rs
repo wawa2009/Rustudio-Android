@@ -4495,11 +4495,13 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
                 _ => [dflt, dflt],
             };
             let (mn, mx) = (v("MinSize", 0.0), v("MaxSize", f32::INFINITY));
-            if mn[0] <= mx[0] {
-                size[0] = size[0].clamp(mn[0] * scale, mx[0] * scale);
-            }
-            if mn[1] <= mx[1] {
-                size[1] = size[1].clamp(mn[1] * scale, mx[1] * scale);
+            let s = scale.max(0.0);
+            let scale_bound = |val: f32, sc: f32| if val.is_infinite() { val } else { val * sc };
+            for i in 0..2 {
+                let (lo, hi) = (scale_bound(mn[i], s), scale_bound(mx[i], s));
+                if !lo.is_nan() && !hi.is_nan() && lo <= hi {
+                    size[i] = size[i].clamp(lo, hi);
+                }
             }
         }
         if let Some(c) = child_of(x, "UIAspectRatioConstraint") {

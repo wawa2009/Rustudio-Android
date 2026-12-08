@@ -1249,6 +1249,22 @@ impl Editor {
 
     #[allow(clippy::too_many_arguments)]
     fn prop_row(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, class: &str, name: &str, ro_api: bool, edits: &mut Vec<Edit>) {
+        // Fast viewport cull for off-screen non-editing, non-expanded rows:
+        // avoids O(rows * sel) DOM reads, String formatting, and 2x painter.text() per offscreen row.
+        let is_editing_this = self.props.editing.as_ref().is_some_and(|e| e.0 == name);
+        let is_expanded_fold = self.props.open_rows.contains(name)
+            || name == "CustomPhysicalProperties"
+            || (name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer") && !self.props.open_rows.contains("fold:AudioContent"));
+        if !is_editing_this && !is_expanded_fold {
+            let cur = p.ui.cursor();
+            let est = Rect::from_min_size(cur.min, egui::Vec2::new(p.ui.available_width().max(1.0), ROW_H + 1.0));
+            if !p.ui.is_rect_visible(est) {
+                let (r, _) = p.ui.allocate_exact_size(egui::Vec2::new(p.ui.available_width().max(1.0), ROW_H + 1.0), egui::Sense::hover());
+                self.props.row_rects.insert(name.to_string(), r);
+                self.props.drawn.push(name.to_string());
+                return;
+            }
+        }
         // ClassName / Parent aren't stored properties.
         let value = self.read_prop_value(first, class, name).or_else(|| {
             sel.iter().skip(1).find_map(|&r| {

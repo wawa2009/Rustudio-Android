@@ -493,14 +493,28 @@ fn state() -> &'static RwLock<ThemeState> {
     })
 }
 
-/// Returns the active `ThemePalette` (zero heap allocations).
+/// Returns the active `ThemePalette` (zero heap allocations, lock-free thread-local cache).
 pub fn current() -> ThemePalette {
-    state().read().unwrap().palette
+    use std::cell::Cell;
+    thread_local! {
+        static CACHE: Cell<(u64, ThemePalette)> = Cell::new((u64::MAX, dark_palette()));
+    }
+    let gen = GENERATION.load(Ordering::Relaxed);
+    CACHE.with(|c| {
+        let (cached_gen, pal) = c.get();
+        if cached_gen == gen {
+            pal
+        } else {
+            let fresh = state().read().unwrap().palette;
+            c.set((gen, fresh));
+            fresh
+        }
+    })
 }
 
 /// Returns true if the active theme uses light polarity.
 pub fn is_light() -> bool {
-    state().read().unwrap().palette.is_light
+    current().is_light
 }
 
 /// Returns the active theme identifier (`"dark"`, `"light"`, `"christmas"`, or imported theme ID).

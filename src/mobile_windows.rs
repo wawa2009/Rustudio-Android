@@ -306,6 +306,14 @@ impl FloatingWindowState {
         {
             return;
         }
+        if !self.pos[0].is_finite()
+            || !self.pos[1].is_finite()
+            || !self.size[0].is_finite()
+            || !self.size[1].is_finite()
+            || !title_h.is_finite()
+        {
+            self.clamp_to_bounds(bounds, title_h);
+        }
         let max_w = (bounds.max.x - self.pos[0]).clamp(0.0, bounds.width());
         let max_h = (bounds.max.y - self.pos[1]).clamp(0.0, bounds.height());
         let min_w = self.min_size[0].min(max_w);
@@ -914,8 +922,10 @@ impl MobileWindowManager {
             return;
         }
         let title_h = self.current_title_bar_height();
-        let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
-        let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
+        let edge_in = if self.touch_mode { 6.0 } else { 4.0 };
+        let edge_out = if self.touch_mode { 12.0 } else { 6.0 };
+        let corner_in = if self.touch_mode { 10.0 } else { 6.0 };
+        let corner_out = if self.touch_mode { 14.0 } else { 8.0 };
         for w in self.windows.iter().filter(|w| !w.minimized && filter(w)) {
             let r = w.visible_rect(title_h);
             let title_r = Rect::from_min_max(r.min, Pos2::new(r.max.x, (r.min.y + title_h).min(r.max.y)));
@@ -923,10 +933,24 @@ impl MobileWindowManager {
             out.push(lay.drag_rect);
             if !w.collapsed {
                 let corner = Rect::from_min_max(
-                    Pos2::new(r.max.x - edge_in, r.max.y - edge_in),
-                    Pos2::new(r.max.x + edge_out, r.max.y + edge_out),
+                    Pos2::new(r.max.x - corner_in, r.max.y - corner_in),
+                    Pos2::new(r.max.x + corner_out, r.max.y + corner_out),
+                );
+                let right_r = Rect::from_min_max(
+                    Pos2::new(r.max.x - edge_in, (r.min.y + title_h).min(r.max.y)),
+                    Pos2::new(r.max.x + edge_out, corner.min.y.max((r.min.y + title_h).min(r.max.y))),
+                );
+                let bottom_r = Rect::from_min_max(
+                    Pos2::new(r.min.x, r.max.y - edge_in),
+                    Pos2::new(corner.min.x.max(r.min.x), r.max.y + edge_out),
                 );
                 out.push(corner);
+                if right_r.is_positive() {
+                    out.push(right_r);
+                }
+                if bottom_r.is_positive() {
+                    out.push(bottom_r);
+                }
             }
         }
     }
@@ -1396,6 +1420,7 @@ impl MobileWindowManager {
 
                     if title_resp.dragged() {
                         to_focus = Some(idx);
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
                         let delta = title_resp.drag_delta();
                         if let Some(state) = self.title_press.get_mut(&win_id) {
                             state.accumulated_dist += delta.length();
@@ -1504,8 +1529,10 @@ impl MobileWindowManager {
                         }
                         if corner_resp.drag_started() || corner_resp.dragged() {
                             to_focus = Some(idx);
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
                             self.windows[idx].resize_by(corner_resp.drag_delta(), bounds, title_h);
                             self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                            ui.ctx().request_repaint();
                         }
 
                         // Right edge resize strip outside body_rect.
@@ -1524,11 +1551,13 @@ impl MobileWindowManager {
                             }
                             if right_resp.drag_started() || right_resp.dragged() {
                                 to_focus = Some(idx);
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
                                 self.windows[idx].resize_by(
                                     Vec2::new(right_resp.drag_delta().x, 0.0),
                                     bounds,
                                     title_h,
                                 );
+                                ui.ctx().request_repaint();
                             }
                         }
 
@@ -1548,12 +1577,14 @@ impl MobileWindowManager {
                             }
                             if bottom_resp.drag_started() || bottom_resp.dragged() {
                                 to_focus = Some(idx);
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), true));
                                 self.windows[idx].resize_by(
                                     Vec2::new(0.0, bottom_resp.drag_delta().y),
                                     bounds,
                                     title_h,
                                 );
                                 self.preferred_height.insert(win_id.clone(), self.windows[idx].size[1]);
+                                ui.ctx().request_repaint();
                             }
                         }
 

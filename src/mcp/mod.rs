@@ -23,6 +23,7 @@
 //! polled each frame until done.
 
 pub mod bridge;
+pub mod eclipse;
 mod exec;
 mod exec_extra;
 pub mod project_apply;

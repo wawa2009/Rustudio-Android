@@ -370,12 +370,11 @@ jobs:
               ET.SubElement(intent_el, "action", {a_name: action_name})
           ET.SubElement(queries, "package", {a_name: "com.discord"})
 
-          # 3. Ensure android:extractNativeLibs="true" so compressed .so libs shrink APKs by
-          # ~60-70% (eliminating mobile download truncation / "invalid package") and load cleanly
-          # on both 4 KB and 16 KB page-size Android 14/15/16 devices.
+          # 3. Store native .so libraries uncompressed and 16 KB page-aligned (extractNativeLibs="false")
+          # so Android maps original-size libraries directly from the APK on 4 KB and 16 KB devices.
           app_el = root.find("application")
           if app_el is not None:
-              app_el.attrib[f"{{{ANDROID_NS}}}extractNativeLibs"] = "true"
+              app_el.attrib[f"{{{ANDROID_NS}}}extractNativeLibs"] = "false"
               # Register RustudioDocumentsProvider (Android SAF storage roots)
               provider_cls = "com.logosforgestudios.rustudio.RustudioDocumentsProvider"
               existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
@@ -407,16 +406,14 @@ jobs:
           python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" "/tmp/apk-manifest-patched.apk" << 'PY'
           import pathlib, sys, zipfile
           arm64_apk, x64_apk, dst, dex_path, patched_apk = sys.argv[1:6]
-          # Android API 30+ requires resources.arsc and classes*.dex uncompressed (ZIP_STORED).
-          # Native .so libraries are compressed (ZIP_DEFLATED, level 9) with extractNativeLibs="true",
-          # cutting APK download sizes by ~60-70% and ensuring 4KB & 16KB page compatibility.
-          stored = (".arsc", ".dex")
+          # Store .so, resources.arsc, and classes*.dex uncompressed (ZIP_STORED) at original size.
+          stored = (".so", ".arsc", ".dex")
           written = set()
 
           with zipfile.ZipFile(patched_apk, "r") as zpatch, \
                zipfile.ZipFile(arm64_apk, "r") as zarm, \
                zipfile.ZipFile(x64_apk, "r") as zx64, \
-               zipfile.ZipFile(dst, "w", compresslevel=9) as zout:
+               zipfile.ZipFile(dst, "w") as zout:
 
               # Copy aapt2-compiled AndroidManifest.xml, resources.arsc, and res/* together
               # from the patched APK so manifest resource IDs and resources.arsc always match.
@@ -442,13 +439,13 @@ jobs:
                   zout.writestr(zi, zarm.read(n))
                   written.add(n)
 
-              # Merge x86_64 native libraries from x64 APK
+              # Merge x86_64 native libraries from x64 APK (ZIP_STORED)
               for item in zx64.infolist():
                   n = item.filename
                   if not n.startswith("lib/x86_64/") or n in written:
                       continue
                   zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
-                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.compress_type = zipfile.ZIP_STORED
                   zout.writestr(zi, zx64.read(n))
                   written.add(n)
 
@@ -457,17 +454,17 @@ jobs:
                   assert so_src.is_file(), f"missing 32-bit library for {abi}: {so_src}"
                   dst_name = f"lib/{abi}/librustudio_android.so"
                   zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))
-                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.compress_type = zipfile.ZIP_STORED
                   zout.writestr(zi, so_src.read_bytes())
                   written.add(dst_name)
 
-              # Bundle Discord Social SDK native libraries (compressed with extractNativeLibs="true")
+              # Bundle Discord Social SDK native libraries (ZIP_STORED with extractNativeLibs="false")
               for abi in ("arm64-v8a", "x86_64"):
                   so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
                   dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
                   if so_src.is_file() and dst_name not in written:
                       zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))
-                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      zi.compress_type = zipfile.ZIP_STORED
                       zout.writestr(zi, so_src.read_bytes())
                       written.add(dst_name)
 
@@ -486,14 +483,14 @@ jobs:
           import pathlib, sys, zipfile
           merged_apk, out_dir, ver = sys.argv[1:4]
           out_dir = pathlib.Path(out_dir)
-          stored = (".arsc", ".dex")
+          stored = (".so", ".arsc", ".dex")
           abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
           with zipfile.ZipFile(merged_apk, "r") as zin:
               entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
           for abi in abis:
               dst = out_dir / f"rustudio-v{ver}-{abi}-unsigned.apk"
               prefix = f"lib/{abi}/"
-              with zipfile.ZipFile(dst, "w", compresslevel=9) as zout:
+              with zipfile.ZipFile(dst, "w") as zout:
                   for info, data in entries:
                       n = info.filename
                       if n.startswith("lib/") and not n.startswith(prefix):
@@ -512,25 +509,18 @@ jobs:
             openssl pkcs12 -export -in /tmp/signing.pem -inkey /tmp/signing.pem \
               -out /tmp/signing.p12 -name rustudio -passout pass:rustudio_ci
             KS_ARGS=(--ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:rustudio_ci --key-pass pass:rustudio_ci)
-          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            echo "::error::ANDROID_SIGNING_PEM secret is required for release tag builds to preserve in-place APK upgrades"
-            exit 1
           else
-            echo "::warning::ANDROID_SIGNING_PEM not set; signing non-release CI builds with ephemeral test key"
-            keytool -genkeypair -v -keystore /tmp/ci-test.jks -storepass android \
-              -keypass android -alias ci -keyalg RSA -keysize 2048 -validity 365 \
-              -dname "CN=Rustudio CI Test"
-            KS_ARGS=(--ks /tmp/ci-test.jks --ks-pass pass:android --key-pass pass:android)
+            echo "::error::ANDROID_SIGNING_PEM secret is required to build release-signed APKs (debug/test signing is disabled)"
+            exit 1
           fi
 
           align_and_sign() {
             local unsigned_apk="$1"
             local signed_apk="$2"
             local aligned_apk="${signed_apk%.apk}-aligned.apk"
-            # 4-byte align uncompressed resources.arsc & classes*.dex BEFORE signing
-            # (.so libs are compressed with extractNativeLibs="true")
-            "$ZIPALIGN" -f 4 "$unsigned_apk" "$aligned_apk"
-            "$ZIPALIGN" -c 4 "$aligned_apk"
+            # 16 KB page alignment (-P 16) for uncompressed .so libs + 4-byte alignment for resources.arsc & classes*.dex
+            "$ZIPALIGN" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
+            "$ZIPALIGN" -c -P 16 4 "$aligned_apk"
             "$APKSIGNER" sign "${KS_ARGS[@]}" \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
@@ -590,8 +580,10 @@ jobs:
                   names = z.namelist()
                   assert "assets/api-dump.json" in names, f"{fname}: assets/api-dump.json missing"
                   assert z.getinfo("assets/api-dump.json").file_size >= 1024 * 1024, f"{fname}: api-dump.json too small"
-                  assert "classes.dex" in names, f"{fname}: classes.dex missing"
-                  assert z.getinfo("classes.dex").compress_type == zipfile.ZIP_STORED, f"{fname}: classes.dex not stored"
+                  dexes = [n for n in names if n.startswith("classes") and n.endswith(".dex")]
+                  assert "classes.dex" in dexes, f"{fname}: classes.dex missing"
+                  for d in dexes:
+                      assert z.getinfo(d).compress_type == zipfile.ZIP_STORED, f"{fname}: {d} not stored"
                   sos = sorted(n for n in names if n.endswith(".so"))
                   for abi in req_abis:
                       assert f"lib/{abi}/librustudio_android.so" in sos, f"{fname}: missing {abi} .so in {sos}"
@@ -601,7 +593,7 @@ jobs:
                   for s in sos:
                       low = s.lower()
                       assert not any(b in low for b in ("turnip", "freedreno", "panvk", "panfrost", "adrenotools", "hook_impl", "main_hook")), f"forbidden lib: {s}"
-                      assert z.getinfo(s).compress_type == zipfile.ZIP_DEFLATED, f"{fname}: {s} not compressed"
+                      assert z.getinfo(s).compress_type == zipfile.ZIP_STORED, f"{fname}: {s} not stored uncompressed"
                   assert z.getinfo("resources.arsc").compress_type == zipfile.ZIP_STORED, f"{fname}: resources.arsc not stored"
                   print("VERIFIED APK:", fname, "libs:", sos)
           PY
@@ -623,6 +615,7 @@ jobs:
             "extractNativeLibs"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
           done
+          grep -qE 'extractNativeLibs.*=false' <<< "$MANIFEST_DUMP" || { echo "ERROR: extractNativeLibs!=false in AndroidManifest.xml"; exit 1; }
           echo "VERIFIED AndroidManifest.xml Discord OAuth2, queries, and SAF DocumentsProvider entries"
 
       - name: Upload Signed APK (arm64-v8a)
@@ -630,6 +623,7 @@ jobs:
         with:
           name: rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release
           path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
@@ -638,6 +632,7 @@ jobs:
         with:
           name: rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
           path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
@@ -646,6 +641,7 @@ jobs:
         with:
           name: rustudio-v${{ steps.pack.outputs.version }}-x86_64-release
           path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86_64-release.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
@@ -654,6 +650,7 @@ jobs:
         with:
           name: rustudio-v${{ steps.pack.outputs.version }}-x86-release
           path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86-release.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
@@ -662,6 +659,7 @@ jobs:
         with:
           name: rustudio-v${{ steps.pack.outputs.version }}-universal-release
           path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-universal-release.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 

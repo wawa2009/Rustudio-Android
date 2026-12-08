@@ -833,9 +833,15 @@ pub enum Priority {
 
 /// Preloads downloading at once while `Needed` jobs are queued, out of
 /// [`MAX_ASSET_DOWNLOADS`]: the rest of the slots stay free for what is needed now.
+#[cfg(target_os = "android")]
+pub const MAX_PRELOAD_DOWNLOADS: usize = 1;
+#[cfg(not(target_os = "android"))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 4;
 
 /// Preloads downloading at once when no `Needed` jobs are queued.
+#[cfg(target_os = "android")]
+pub const MAX_PRELOAD_DOWNLOADS_IDLE: usize = 2;
+#[cfg(not(target_os = "android"))]
 pub const MAX_PRELOAD_DOWNLOADS_IDLE: usize = 6;
 
 /// Number of `Needed` jobs popped before granting one `Preload` slot under contention.
@@ -1159,6 +1165,9 @@ fn write_cache(a: AssetRef, bytes: &[u8]) {
     let _ = write_cache_result(a, bytes);
 }
 
+#[cfg(target_os = "android")]
+const MAX_ASSET_DOWNLOADS: usize = 4;
+#[cfg(not(target_os = "android"))]
 const MAX_ASSET_DOWNLOADS: usize = 12;
 const ASSET_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
@@ -2398,6 +2407,9 @@ const UPLOAD_BUDGET_MS: f32 = 6.0;
 /// upload is only a copy, so the time budget alone let a map load push
 /// hundreds of MB through the upload staging memory in a few frames.
 /// RUSTUDIO_UPLOAD_BUDGET_MB overrides it (0: no byte budget).
+#[cfg(target_os = "android")]
+const UPLOAD_BUDGET_BYTES: usize = 4 << 20;
+#[cfg(not(target_os = "android"))]
 const UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 
 fn upload_budget_bytes() -> usize {
@@ -2438,7 +2450,7 @@ pub struct LoadedTexture {
 
 /// Released pixels kept around for the next composite that shares them.
 #[cfg(target_os = "android")]
-const LOOSE_PIXELS_BYTES: usize = 24 << 20;
+const LOOSE_PIXELS_BYTES: usize = 8 << 20;
 #[cfg(not(target_os = "android"))]
 const LOOSE_PIXELS_BYTES: usize = 192 << 20;
 

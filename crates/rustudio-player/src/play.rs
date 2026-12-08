@@ -433,7 +433,7 @@ pub struct PlaySession {
     /// Place content loads only Roblox content while this session lives
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
-    saved_doc: Option<Document>,
+    pub(super) saved_doc: Option<Document>,
     saved_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
@@ -961,6 +961,13 @@ impl Game {
         self.shown_front();
         self.doc.selection.clear();
         self.scene = rustudio_render::scene::Scene::default();
+        self.draw_cache = Default::default();
+        self.vf_scene = rustudio_render::scene::Scene::viewport_frames();
+        self.vf_draw_cache = Default::default();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_items();
+        }
+        self.gui.on_document_changed();
         host.document_changed(&self.doc);
     }
 
@@ -1690,10 +1697,13 @@ impl Game {
         self.play_here = None;
         let rs = self.render_state.clone();
         self.trim_memory(rs.as_ref(), false);
-        // Immediately clear play touch state so no held thumbstick/jump or
-        // queued game touches linger after Stop Play.
-        self.touch.zones.playing = false;
-        let _ = self.touch.take_game_events();
+        // Immediately clear play touch & grab state so no held thumbstick/jump,
+        // leaked TouchOwner::Game finger, or camera look_grab lingers after Stop Play.
+        self.touch.reset_for_play_stop();
+        self.look_grab = None;
+        self.game_grab = None;
+        self.game_cursor_hidden = false;
+        self.highlight_index = None;
         crate::emote_wheel::close();
         drag_input::reset();
         // A TextBox focused in Play (the chat bar) doesn't keep the
@@ -1741,6 +1751,11 @@ impl Game {
         if let Some(other) = &s.other_doc {
             rustudio_physics::physics::clear_shared(other.id);
         }
+        for c in s.clients.iter().flatten() {
+            if let Some(doc) = &c.doc {
+                rustudio_physics::physics::clear_shared(doc.id);
+            }
+        }
         if let Some(d) = s.saved_doc.take() {
             self.doc = d;
         }
@@ -1765,6 +1780,7 @@ impl Game {
         self.textures.trim();
         rustudio_render::skin::clear_caches();
         rustudio_physics::physics_mesh::clear_shape_cache();
+        rustudio_physics::collision::clear_cache();
         rustudio_core::assets::clear_place_generated();
         rustudio_engine::runtime::clear_engine_caches();
         host.document_changed(&self.doc);

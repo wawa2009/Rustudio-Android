@@ -571,6 +571,7 @@ pub(crate) struct ThreadedPlay {
     follow_local_input: bool,
     deferred_dt: f32,
     queued_edits: Option<EditorEdits>,
+    pending_view_target: Option<PlayViewTarget>,
 }
 
 struct WorkerHost {
@@ -940,6 +941,13 @@ impl Publication {
         s.presentation = Some(frame.view);
         if replaced {
             game.scene = Default::default();
+            game.draw_cache = Default::default();
+            game.vf_scene = rustudio_render::scene::Scene::viewport_frames();
+            game.vf_draw_cache = Default::default();
+            if let Some(renderer) = game.renderer.as_mut() {
+                renderer.clear_items();
+            }
+            game.gui.on_document_changed();
             host.document_changed(&game.doc);
         }
     }
@@ -1013,7 +1021,7 @@ impl Game {
         startup.apply(self, &mut receiver, host);
         self.play_thread = Some(ThreadedPlay {
             worker, pending: None, source: Some(source), receiver, follow_local_input: false,
-            deferred_dt: 0.0, queued_edits: None,
+            deferred_dt: 0.0, queued_edits: None, pending_view_target: None,
         });
     }
 
@@ -1032,6 +1040,9 @@ impl Game {
                 self.push_log(level, text);
             }
         }
+        let rs = self.render_state.clone();
+        self.trim_memory(rs.as_ref(), false);
+        self.doc.trim_history_emergency();
         let mut doc = Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone());
         doc.kind = self.doc.kind;
         doc.path.clone_from(&self.doc.path);
@@ -1069,6 +1080,9 @@ impl Game {
             game.keep_game_settings = keep_game_settings;
             game.fixed_dt = fixed_dt;
             game.start_play_with_clients(mode, worker_host, false, live_ids, client_count);
+            if let Some(s) = game.play.as_mut() {
+                s.saved_doc = None;
+            }
         }) {
             Ok(worker) => worker,
             Err(err) => {
@@ -1127,6 +1141,7 @@ impl Game {
         let dt = (dt + std::mem::take(&mut threaded.deferred_dt)).min(rustudio_core::mech::MAX_FRAME_DT);
         let follow_input = std::mem::take(&mut threaded.follow_local_input);
         let wait_for_publication = (!cfg!(target_os = "android") && follow_input) || textbox_edit;
+        let pending_switch = threaded.pending_view_target.take();
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");
@@ -1135,7 +1150,13 @@ impl Game {
                 let _tick = rustudio_core::bench::scope("gameplay_step");
                 game.poll_assets();
                 let keyboard = input.apply(game);
-                game.step_play(dt, worker_host, &keyboard, true)
+                let switched = if let Some(target) = pending_switch {
+                    game.show_play_target(target, worker_host);
+                    true
+                } else {
+                    false
+                };
+                game.step_play(dt, worker_host, &keyboard, true) || switched
             };
             let _capture = rustudio_core::bench::scope("gameplay_capture");
             let ui = updated.then(|| worker_host.hooks.capture_play_ui(game)).flatten();
@@ -1161,6 +1182,9 @@ impl Game {
     }
 
     pub(crate) fn threaded_luau(&mut self, side: Side, code: &str, identity: u8) -> Option<String> {
+        if rustudio_engine::debugger::is_paused() {
+            return Some("Debugger is paused; resume before running Luau.".into());
+        }
         let edits = EditorEdits::take(self);
         let worker = self.play_thread.as_mut()?;
         worker.queue_edits(edits);
@@ -1177,6 +1201,9 @@ impl Game {
     /// first, as for a Luau command) and waits for its answer. None when
     /// Play isn't threaded or the worker is gone.
     pub(crate) fn on_play_worker<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Game) -> R + Send + 'static) -> Option<R> {
+        if rustudio_engine::debugger::is_paused() {
+            return None;
+        }
         self.play_thread.as_ref()?;
         let edits = EditorEdits::take(self);
         let worker = self.play_thread.as_mut()?;
@@ -1203,8 +1230,11 @@ enum Receive {
 impl ThreadedPlay {
     fn queue_edits(&mut self, edits: EditorEdits) {
         if let Some(queued) = &mut self.queued_edits {
-            debug_assert_eq!(queued.side, edits.side);
-            queued.edits.extend(edits.edits);
+            if queued.side == edits.side {
+                queued.edits.extend(edits.edits);
+            } else {
+                *queued = edits;
+            }
         } else {
             self.queued_edits = Some(edits);
         }
@@ -1255,6 +1285,7 @@ impl Game {
         match threaded.receive(self, host, true) {
             Receive::Available => {}
             Receive::Pending => {
+                threaded.pending_view_target = Some(target);
                 self.play_thread = Some(threaded);
                 return;
             }
@@ -1283,6 +1314,10 @@ impl Game {
 
     pub fn has_play_worker(&self) -> bool {
         self.play_thread.is_some()
+    }
+
+    pub fn pending_play_view_target(&self) -> Option<PlayViewTarget> {
+        self.play_thread.as_ref().and_then(|t| t.pending_view_target)
     }
 
     pub fn queue_play_side(
@@ -1323,16 +1358,43 @@ impl Game {
     pub(super) fn stop_play_worker(&mut self) {
         rustudio_engine::debugger::abort_pause();
         let Some(worker) = self.play_thread.take() else { return };
-        if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
-            self.append_play_output(publication.log);
+        #[cfg(target_os = "android")]
+        {
+            if let Some(Ok((publication, _))) =
+                worker.pending.map(|reply| reply.recv_timeout(std::time::Duration::from_millis(250)))
+            {
+                self.append_play_output(publication.log);
+            }
+            let quiet = self.quiet_stop;
+            if let Ok(Ok(logs)) = worker
+                .worker
+                .submit(move |game, worker_host| {
+                    game.quiet_stop = quiet;
+                    game.stop_play(worker_host);
+                    std::mem::take(&mut game.log)
+                })
+                .map(|reply| reply.recv_timeout(std::time::Duration::from_millis(250)))
+            {
+                self.append_play_output(logs);
+            }
         }
-        let quiet = self.quiet_stop;
-        if let Ok(Ok(logs)) = worker.worker.submit(move |game, worker_host| {
-            game.quiet_stop = quiet;
-            game.stop_play(worker_host);
-            std::mem::take(&mut game.log)
-        }).map(|reply| reply.recv()) {
-            self.append_play_output(logs);
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
+                self.append_play_output(publication.log);
+            }
+            let quiet = self.quiet_stop;
+            if let Ok(Ok(logs)) = worker
+                .worker
+                .submit(move |game, worker_host| {
+                    game.quiet_stop = quiet;
+                    game.stop_play(worker_host);
+                    std::mem::take(&mut game.log)
+                })
+                .map(|reply| reply.recv())
+            {
+                self.append_play_output(logs);
+            }
         }
     }
 }

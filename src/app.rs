@@ -797,6 +797,7 @@ impl RustudioApp {
             ed.start.open_page(&page);
         }
         // The last session's layout and view settings (plain runs only).
+        ed.init_native_plugin_suite();
         let mut dock = default_dock_for(ed.builtin_tools);
         let mut layout = None;
         let mut panels = crate::panels::Panels::default();
@@ -1064,7 +1065,21 @@ impl Editor {
     /// Manage Plugins, permission prompts, Publish as Plugin.
     pub fn plugins_ui(&mut self, ctx: &egui::Context) {
         let client = self.game.account.shared_client();
-        crate::plugin_store::ui::show(ctx, &mut self.plugin_store, client);
+        let (suite_dir, suite) = if self.plugin_store.ui.open {
+            (crate::plugin_host::source::rustudio_suite_plugins_dir(), self.suite_items())
+        } else {
+            (None, Vec::new())
+        };
+        let suite_actions = crate::plugin_store::ui::show(
+            ctx,
+            &mut self.plugin_store,
+            client,
+            suite_dir.as_deref(),
+            &suite,
+        );
+        if !suite_actions.is_empty() {
+            self.apply_suite_actions(suite_actions);
+        }
         if std::mem::take(&mut self.plugin_store.ui.request_import_file) {
             self.open_local_plugin_file_picker();
         }
@@ -1154,6 +1169,7 @@ impl Editor {
         }
         if self.harness.plugins_started && !self.harness.no_plugins && !self.plugin_store.safe_mode {
             self.plugins.replace_builtins(self.builtin_tools);
+            self.sync_native_builtins();
             if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
                 self.plugins.wake_plugin_by_name("ViewSelector");
             }
@@ -1220,6 +1236,7 @@ impl Editor {
         let read_origin = std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none();
         let _ = std::thread::Builder::new()
             .name("local-place-open".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let place = if read_origin {
                     worker_path
@@ -2397,7 +2414,12 @@ impl Editor {
                     for (i, n) in nodes.iter().enumerate() {
                         let mut p_ref = root_model;
                         let mut cur_p = n.parent;
+                        let mut steps = 0usize;
                         while let Some(pi) = cur_p {
+                            if steps >= nodes.len() {
+                                break;
+                            }
+                            steps += 1;
                             if let Some(Some(r)) = made.get(pi) {
                                 p_ref = *r;
                                 break;
@@ -5476,7 +5498,7 @@ impl eframe::App for RustudioApp {
             // never stalls on dozens of queued intermediate Move events.
             coalesce_touch_moves(&mut raw.events);
             let kb_open = self.keyboard.height(ctx) > 0.0;
-            self.ed.virtual_mouse.process_touches(ctx, raw, &self.ed.game.touch.zones, kb_open);
+            self.ed.virtual_mouse.process_touches(ctx, raw, &self.ed.game.touch.zones, kb_open || start_page);
             self.ed.game.touch.set_enabled(!start_page, raw);
             self.ed.game.touch.filter(ctx, raw, self.ed.game.frame_no);
             // (the clipboard first: it swaps egui-winit's pastes, Ctrl+V,
@@ -5697,10 +5719,7 @@ impl RustudioApp {
             // rate so animation playback and timeline scrubbing never freeze or stutter.
             let anim_plugin_open = ed.plugin_ui.has_open_animation_widget();
             if anim_plugin_open {
-                // Cap idle animation-plugin repaints to ~30 Hz (33 ms) so Mali-G52
-                // does not burn full 60 Hz frame budgets while idle; user input and
-                // DOM mutations still trigger immediate repaints.
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(PLUGIN_IDLE_INTERVAL);
             }
@@ -5973,14 +5992,26 @@ impl RustudioApp {
                             }
                         } else {
                             if let Some(lua) = self.ed.plugins.edit_lua() {
-                                let _ = lua.gc_step();
+                                if level >= 15 && lua.used_memory() > 32 * 1024 * 1024 {
+                                    let _ = lua.gc_collect();
+                                } else {
+                                    let _ = lua.gc_step();
+                                }
                             }
                             if self.ed.game.play.is_some() {
-                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, |rt, _, _| {
-                                    let _ = rt.lua.gc_step();
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, move |rt, _, _| {
+                                    if level >= 15 && rt.lua.used_memory() > 32 * 1024 * 1024 {
+                                        let _ = rt.lua.gc_collect();
+                                    } else {
+                                        let _ = rt.lua.gc_step();
+                                    }
                                 });
-                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, |rt, _, _| {
-                                    let _ = rt.lua.gc_step();
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, move |rt, _, _| {
+                                    if level >= 15 && rt.lua.used_memory() > 32 * 1024 * 1024 {
+                                        let _ = rt.lua.gc_collect();
+                                    } else {
+                                        let _ = rt.lua.gc_step();
+                                    }
                                 });
                             }
                         }
@@ -6104,8 +6135,9 @@ impl RustudioApp {
         #[cfg(target_os = "android")]
         if let Some(cpu) = self.cpu_usage {
             let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
+            let cpu_s = if cpu.is_finite() { cpu.clamp(0.0, 10.0) } else { 0.0 };
             crate::android::perf_hint::frame(
-                std::time::Duration::from_secs_f32(cpu.max(0.0)),
+                std::time::Duration::from_secs_f32(cpu_s),
                 std::time::Duration::from_secs_f32(1.0 / hz),
             );
         }
@@ -6154,7 +6186,8 @@ impl RustudioApp {
         if !self.play_fills_screen() {
             let ed = &mut self.ed;
             if ctx.input(|i| i.viewport().visible() != Some(false)) && !ed.on_start_page() {
-                if !std::mem::take(&mut self.plugins_ticked_between_frames) || ed.plugin_ui.has_queued_input() {
+                let sep_dragged_tick = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
+                if (!sep_dragged_tick && !std::mem::take(&mut self.plugins_ticked_between_frames)) || ed.plugin_ui.has_queued_input() {
                     let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
@@ -6346,10 +6379,10 @@ impl RustudioApp {
         }
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
+            ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true, &mut ed.game.touch.zones);
             ed.sync_orientation(false);
             ed.confirm_ui(&ctx);
             ed.import_error_modal(&ctx);
-        ed.local_load_modal(&ctx);
             ed.local_load_modal(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
@@ -6488,6 +6521,7 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_testbar_rect"), testbar_resp.response.rect));
             if hide_ribbon_for_kb || ed.ui.ribbon_collapsed {
                 let tbr = testbar_resp.response.rect;
                 ui.painter().hline(tbr.x_range(), tbr.max.y, egui::Stroke::new(1.0, theme::current().divider));
@@ -6823,6 +6857,28 @@ impl RustudioApp {
         });
         self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
+        #[cfg(target_os = "android")]
+        if let Some(tbr) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("rustudio_testbar_rect"))) {
+            if tbr.is_positive() {
+                self.ed.game.touch.zones.direct_drag.push(tbr);
+            }
+        }
+        // Activate the cached-viewport fast path on Frame 1 when a finger/pointer
+        // starts dragging any dock separator or floating-window resize/title handle,
+        // preventing a 1-frame Vulkan target reallocation stall.
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let drag_origin_on_handle = primary_down
+            && ctx.input(|i| i.pointer.press_origin())
+                .is_some_and(|origin| self.ed.mobile_drag_rects.iter().any(|r| r.expand(4.0).contains(origin)));
+        if !primary_down {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), false);
+            });
+        } else if drag_origin_on_handle {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), true);
+            });
+        }
         let _dock_scope = rustudio_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = if self.panels.popped.is_empty() {
             Vec::new()
@@ -6845,7 +6901,6 @@ impl RustudioApp {
                         }
                     }
                 }
-                crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
                 DockArea::new(&mut self.dock)
                     .style(theme::dock_style(ui.ctx()))
                     .show_add_buttons(false)
@@ -6855,10 +6910,6 @@ impl RustudioApp {
                 crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
             });
         drop(_dock_scope);
-        ctx.data_mut(|d| {
-            let sep_now = d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged_this_frame")).unwrap_or(false);
-            d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), sep_now);
-        });
         self.reset_document_tabs();
         self.panel_windows(&ctx, &windows, dock_rect);
         // Render touch-friendly in-viewport floating windows (draggable, resizable, click-to-collapse).
@@ -6907,6 +6958,15 @@ impl RustudioApp {
             let mut viewer = Viewer { ed: &mut self.ed, window: None, windows: &windows };
             self.mobile_windows.show(&ctx, dock_rect, modal_open, |ui, tab| viewer.ui(ui, tab))
         };
+        let sep_drag_ended = ctx.data_mut(|d| {
+            let sep_now = d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged_this_frame")).unwrap_or(false);
+            let prev = d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false);
+            d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), sep_now);
+            prev && !sep_now
+        });
+        if sep_drag_ended {
+            ctx.request_repaint();
+        }
         // Apply floating window rail restores after `mobile_windows.show` so the restored
         // window is not clamped against the click-frame dock_rect shrunken by the collapse rail.
         let deferred_restore_floating = ctx.data_mut(|d| {
@@ -6962,9 +7022,8 @@ impl RustudioApp {
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
         });
         self.ed.mobile_drag_rects.extend(modal_drag_rects);
-        if self.ed.game.play_game_input() {
-            self.ed.game.touch.zones.direct_drag.clear();
-        } else {
+        self.ed.game.touch.zones.direct_drag.clear();
+        if !self.ed.game.play_game_input() {
             self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
         }
         self.reset_document_tabs();
@@ -7057,14 +7116,23 @@ impl RustudioApp {
                         // without requiring the user to toggle Plugin Mode.
                         let raw = crate::plugin_host::widgets_ui::float_size(&tab)
                             .unwrap_or([dock_rect.width() * 0.72, dock_rect.height() * 0.48]);
-                        let size = egui::vec2(raw[0].max(220.0), raw[1].max(160.0))
-                            .min(dock_rect.size() - egui::vec2(12.0, 12.0));
-                        let at = dock_rect.center() - size / 2.0;
+                        let max_sz = if dock_rect.is_finite() {
+                            (dock_rect.size() - egui::vec2(12.0, 12.0)).max(egui::vec2(220.0, 160.0))
+                        } else {
+                            egui::vec2(420.0, 320.0)
+                        };
+                        let size = egui::vec2(raw[0].max(220.0), raw[1].max(160.0)).min(max_sz);
+                        let at = if dock_rect.is_finite() { dock_rect.center() - size / 2.0 } else { egui::pos2(40.0, 40.0) };
                         let title = self.ed.resolved_tab_title(&tab);
                         self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
                     } else if let Some(size) = crate::plugin_host::widgets_ui::float_size(&tab) {
-                        let size = egui::vec2(size[0].max(60.0), size[1].max(40.0)).min(dock_rect.size() - egui::vec2(8.0, 8.0));
-                        let at = dock_rect.center() - size / 2.0;
+                        let max_sz = if dock_rect.is_finite() {
+                            (dock_rect.size() - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0))
+                        } else {
+                            egui::vec2(420.0, 320.0)
+                        };
+                        let size = egui::vec2(size[0].max(60.0), size[1].max(40.0)).min(max_sz);
+                        let at = if dock_rect.is_finite() { dock_rect.center() - size / 2.0 } else { egui::pos2(40.0, 40.0) };
                         let surface = self.dock.add_window(vec![tab]);
                         if let Some(w) = self.dock.get_window_state_mut(surface) {
                             w.set_position(at).set_size(size);
@@ -7130,7 +7198,10 @@ impl RustudioApp {
         let ed = &mut self.ed;
         ed.open_script_tabs(&mut self.dock, &mut self.panels);
         ed.process_place_tab_actions(&mut self.dock, &mut self.panels);
-        crate::panels::record_homes(&self.dock, &mut self.panels.homes);
+        let sep_dragged = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false));
+        if !sep_dragged {
+            crate::panels::record_homes(&self.dock, &mut self.panels.homes);
+        }
         self.ed.ui.popped.clear();
         if !self.panels.popped.is_empty() {
             self.ed.ui.popped.extend(self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())));
@@ -7149,8 +7220,10 @@ impl RustudioApp {
         } else {
             self.ed.ui.viewport_hidden = false;
         }
-        if let Some(s) = self.layout.as_mut() {
-            s.tick(&ctx, &self.dock, &self.panels, &self.mobile_windows, &self.ed);
+        if !sep_dragged {
+            if let Some(s) = self.layout.as_mut() {
+                s.tick(&ctx, &self.dock, &self.panels, &self.mobile_windows, &self.ed);
+            }
         }
         let ed = &mut self.ed;
         ed.insert_popup_ui(&ctx);
@@ -7327,7 +7400,7 @@ impl RustudioApp {
             return;
         }
         let fps_cap = rustudio_core::rustudio_settings::fps_limit();
-        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) || ed.virtual_mouse.has_active_touch();
+        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) || ed.virtual_mouse.has_active_touch() || ed.game.touch.any();
         let high_priority_repaint = ed.drag.is_some()
             || ed.game.play.is_some()
             || ed.game.is_starting_play()
@@ -7433,6 +7506,7 @@ impl RustudioApp {
             });
         if stop {
             ed.stop_play();
+            ctx.request_repaint();
         } else if dock {
             // Back to Studio around the game: the next frame is the editor's
             // (`frame`), the game in the dock's 3D view until Fill the Screen.
@@ -7506,6 +7580,7 @@ impl RustudioApp {
         }
         self.mobile_windows.fill_drag_handle_rects_filtered(&mut self.ed.mobile_drag_rects, pm_filter);
         let sep_rects = ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), false);
             std::mem::take(
                 d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")),
             )
@@ -7513,6 +7588,19 @@ impl RustudioApp {
         self.ed.mobile_drag_rects.extend(sep_rects);
         self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let drag_origin_on_handle = primary_down
+            && ctx.input(|i| i.pointer.press_origin())
+                .is_some_and(|origin| self.ed.mobile_drag_rects.iter().any(|r| r.expand(4.0).contains(origin)));
+        if !primary_down {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), false);
+            });
+        } else if drag_origin_on_handle {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), true);
+            });
+        }
 
         let modal_open = self.is_modal_open(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
@@ -7542,11 +7630,17 @@ impl RustudioApp {
                 let open = want.unwrap_or(!is_open);
                 if open {
                     let title = self.ed.plugin_widget_title(n);
+                    let max_sz = if dock_rect.is_finite() {
+                        (dock_rect.size() - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0))
+                    } else {
+                        egui::vec2(420.0, 320.0)
+                    };
                     let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
-                        egui::vec2(s[0].max(60.0), s[1].max(40.0))
-                            .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+                        egui::vec2(s[0].max(60.0), s[1].max(40.0)).min(max_sz)
                     });
-                    let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+                    let init_pos = init_size.map(|sz| {
+                        if dock_rect.is_finite() { dock_rect.center() - sz * 0.5 } else { egui::pos2(40.0, 40.0) }
+                    });
                     self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
                 } else {
                     let id = crate::mobile_windows::window_id_for_tab(&tab);
@@ -7585,11 +7679,17 @@ impl RustudioApp {
         }
         for tab in docked_plugins {
             let title = self.ed.resolved_tab_title(&tab);
+            let max_sz = if dock_rect.is_finite() {
+                (dock_rect.size() - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0))
+            } else {
+                egui::vec2(420.0, 320.0)
+            };
             let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
-                egui::vec2(s[0].max(60.0), s[1].max(40.0))
-                    .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+                egui::vec2(s[0].max(60.0), s[1].max(40.0)).min(max_sz)
             });
-            let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+            let init_pos = init_size.map(|sz| {
+                if dock_rect.is_finite() { dock_rect.center() - sz * 0.5 } else { egui::pos2(40.0, 40.0) }
+            });
             self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
         }
 
@@ -7649,6 +7749,15 @@ impl RustudioApp {
                 _ => {}
             },
         );
+        let sep_drag_ended = ctx.data_mut(|d| {
+            let sep_now = d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged_this_frame")).unwrap_or(false);
+            let prev = d.get_temp::<bool>(egui::Id::new("egui_dock_separator_dragged")).unwrap_or(false);
+            d.insert_temp(egui::Id::new("egui_dock_separator_dragged"), sep_now);
+            prev && !sep_now
+        });
+        if sep_drag_ended {
+            ctx.request_repaint();
+        }
         for action in mobile_actions {
             match action {
                 crate::mobile_windows::MobileWindowAction::DockBack(tab) => {

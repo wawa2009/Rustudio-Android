@@ -18,6 +18,7 @@ pub struct Draft {
 
 pub struct DraftStore {
     root: PathBuf,
+    existing_files: HashSet<String>,
     keys: HashMap<u64, String>,
     sources: HashMap<u64, String>,
     drafts: HashMap<u64, Draft>,
@@ -31,8 +32,21 @@ impl DraftStore {
         Self::new(base.join("rustudio/script-drafts").join(place.to_string()))
     }
     fn new(root: PathBuf) -> Self {
+        // Scan the draft directory once so register() skips synchronous flash I/O
+        // for the 99%+ of scripts that have no saved local draft on disk.
+        let mut existing_files = HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".json") {
+                        existing_files.insert(name.to_string());
+                    }
+                }
+            }
+        }
         Self {
             root,
+            existing_files,
             keys: HashMap::new(),
             sources: HashMap::new(),
             drafts: HashMap::new(),
@@ -54,8 +68,12 @@ impl DraftStore {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("ref-{id}"));
+        let filename = format!("{key}.json");
         self.keys.insert(id, key);
         self.sources.insert(id, source.clone());
+        if !self.existing_files.contains(&filename) {
+            return Ok(());
+        }
         let path = self.path(id).unwrap();
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -180,8 +198,13 @@ impl DraftStore {
         self.drafts.remove(&id);
         self.sources.remove(&id);
         self.dirty.remove(&id);
-        if let Some(path) = self.path(id) {
-            let _ = std::fs::remove_file(path);
+        if let Some(key) = self.keys.get(&id) {
+            let filename = format!("{key}.json");
+            if self.existing_files.remove(&filename) {
+                if let Some(path) = self.path(id) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
         self.keys.remove(&id);
     }

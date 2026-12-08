@@ -110,7 +110,13 @@ pub unsafe fn with_native_activity<T>(
         // SAFETY: `clazz` is the framework's global reference to the
         // Activity, live as long as the ANativeActivity is.
         let activity = unsafe { env.as_cast_raw::<JObject>(&clazz)? };
-        f(env, &activity)
+        let r = f(env, &activity);
+        if env.exception_check() {
+            if let Err(e) = env.exception_catch() {
+                return Err(e);
+            }
+        }
+        r
     })
     .map_err(|e: jni::errors::Error| e.to_string())
 }

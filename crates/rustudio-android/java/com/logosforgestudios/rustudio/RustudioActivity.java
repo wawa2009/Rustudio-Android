@@ -756,6 +756,9 @@ public class RustudioActivity extends NativeActivity {
         exitHarvester.setPriority(Thread.MIN_PRIORITY);
         exitHarvester.start();
         super.onCreate(savedInstanceState);
+        if (isFinishing()) {
+            return;
+        }
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
         imeView = new ImeProxyView(this);
@@ -1043,7 +1046,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             nativeOnTrimMemory(level);
         }
     }
@@ -1060,11 +1063,15 @@ public class RustudioActivity extends NativeActivity {
         if (requestCode == REQ_UNKNOWN_SOURCES) {
             maybeResumePendingInstall();
         } else if (requestCode == REQ_SAF_CREATE_DOC) {
-            String uri = null;
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                uri = data.getData().toString();
-            }
-            nativeOnSafDocumentCreated(uri);
+            final String uri = (resultCode == RESULT_OK && data != null && data.getData() != null)
+                    ? data.getData().toString()
+                    : null;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    nativeOnSafDocumentCreated(uri);
+                }
+            }, "rustudio-saf-export").start();
         } else if (requestCode == REQ_SAF_OPEN_DOC) {
             if (resultCode != RESULT_OK || data == null) {
                 nativeOnSafDocumentOpened("");
@@ -1870,7 +1877,10 @@ public class RustudioActivity extends NativeActivity {
                 // Printable characters sent as KeyEvent (some OEM keyboards)
                 if (down) {
                     int uni = event.getUnicodeChar();
-                    if (uni != 0 && !Character.isISOControl(uni)) {
+                    if ((uni & android.view.KeyCharacterMap.COMBINING_ACCENT) == 0
+                            && Character.isValidCodePoint(uni)
+                            && uni != 0
+                            && !Character.isISOControl(uni)) {
                         if (composingLen > 0) {
                             nativeImeDelete(composingLen, 0);
                             composingLen = 0;
@@ -1880,7 +1890,10 @@ public class RustudioActivity extends NativeActivity {
                     }
                 } else if (up) {
                     int uni = event.getUnicodeChar();
-                    if (uni != 0 && !Character.isISOControl(uni)) {
+                    if ((uni & android.view.KeyCharacterMap.COMBINING_ACCENT) == 0
+                            && Character.isValidCodePoint(uni)
+                            && uni != 0
+                            && !Character.isISOControl(uni)) {
                         return true;
                     }
                 }
