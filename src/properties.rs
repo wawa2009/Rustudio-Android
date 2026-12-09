@@ -80,7 +80,7 @@ pub struct PropertiesState {
     drag: Option<(u8, usize, usize)>,
     /// The edit box as last laid out: (row key, galley, text origin, rect).
     edit_layout: Option<(String, std::sync::Arc<egui::Galley>, Pos2, Rect)>,
-    cache: HashMap<(String, bool), Vec<Category>>,
+    cache: HashMap<(String, bool), std::rc::Rc<Vec<Category>>>,
     /// Row labels drawn last frame, in order (the self-test reads them).
     pub drawn: Vec<String>,
     /// Studio's BrickColor palette popup, when open.
@@ -776,16 +776,18 @@ impl Editor {
             .iter()
             .all(|r| !matches!(self.game.doc.prop(*r, "CanCollide"), Some(Variant::Bool(false))));
         let api_ready = rustudio_core::api::get().is_some();
-        let mut cats = if api_ready {
+        let first_cats: std::rc::Rc<Vec<Category>> = if api_ready {
             self.props
                 .cache
                 .entry((class.clone(), can_collide))
-                .or_insert_with(|| crate::props_layout::rows(&class, can_collide))
+                .or_insert_with(|| std::rc::Rc::new(crate::props_layout::rows(&class, can_collide)))
                 .clone()
         } else {
-            crate::props_layout::rows(&class, can_collide)
+            std::rc::Rc::new(crate::props_layout::rows(&class, can_collide))
         };
+        let mut merged_cats: Option<Vec<Category>> = None;
         if sel.len() > 1 {
+            let mut cats = (*first_cats).clone();
             let mut seen_classes: HashSet<String> = HashSet::new();
             seen_classes.insert(class.clone());
             for &r in &sel[1..] {
@@ -795,18 +797,18 @@ impl Editor {
                 if !seen_classes.insert(other_class.clone()) {
                     continue;
                 }
-                let other_cats = if api_ready {
+                let other_cats: std::rc::Rc<Vec<Category>> = if api_ready {
                     self.props
                         .cache
                         .entry((other_class.clone(), can_collide))
-                        .or_insert_with(|| crate::props_layout::rows(&other_class, can_collide))
+                        .or_insert_with(|| std::rc::Rc::new(crate::props_layout::rows(&other_class, can_collide)))
                         .clone()
                 } else {
-                    crate::props_layout::rows(&other_class, can_collide)
+                    std::rc::Rc::new(crate::props_layout::rows(&other_class, can_collide))
                 };
                 let mut other_props: HashMap<String, bool> = HashMap::new();
                 let mut other_frames: Vec<(&'static str, Frame)> = Vec::new();
-                for oc in &other_cats {
+                for oc in other_cats.iter() {
                     for row in &oc.rows {
                         match row {
                             Row::Prop(n, ro) => {
@@ -838,7 +840,9 @@ impl Editor {
                 }
                 cats.retain(|cat| !cat.rows.is_empty());
             }
+            merged_cats = Some(cats);
         }
+        let cats: &[Category] = merged_cats.as_deref().unwrap_or(first_cats.as_slice());
         let filter = self.props.filter.trim().to_lowercase();
         let mut edits: Vec<Edit> = Vec::new();
         let prev_sel_id = egui::Id::new("props_scroll_last_sel");
@@ -861,7 +865,7 @@ impl Editor {
                 let width = ui.available_width();
                 let x0 = ui.cursor().min.x;
                 let mut p = Painter { ui, width, x0 };
-                for cat in &cats {
+                for cat in cats {
                     let rows: Vec<&Row> = cat
                         .rows
                         .iter()

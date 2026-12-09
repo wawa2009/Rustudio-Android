@@ -375,7 +375,7 @@ impl Renderer {
             self.vf.blit = Some(Blit { pipeline, layout });
         }
         let mut encoder: Option<wgpu::CommandEncoder> = None;
-        let max_vf_draws: usize = usize::MAX;
+        let max_vf_draws: usize = if cfg!(target_os = "android") { 2 } else { usize::MAX };
         let mut vf_draws_this_frame: usize = 0;
         for (&vf, req) in reqs {
             let gen = self.vf.gen.get(&vf).copied().unwrap_or(0);

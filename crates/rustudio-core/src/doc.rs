@@ -770,7 +770,15 @@ pub fn sanitize_dom_for_serialization(dom: &mut WeakDom, roots: &[Ref]) {
         }
         if class.as_str() == "Sound" {
             if let Some(pitch) = inst.properties.remove(&ustr("Pitch")) {
-                if !inst.properties.contains_key(&ustr("PlaybackSpeed")) { inst.properties.insert(ustr("PlaybackSpeed"), pitch); }
+                let speed_is_default = match inst.properties.get(&ustr("PlaybackSpeed")) {
+                    None => true,
+                    Some(Variant::Float32(v)) => (*v - 1.0).abs() < 1e-6,
+                    Some(Variant::Float64(v)) => (*v - 1.0).abs() < 1e-6,
+                    _ => false,
+                };
+                if speed_is_default {
+                    inst.properties.insert(ustr("PlaybackSpeed"), pitch);
+                }
             }
         }
         stack.extend_from_slice(inst.children());
@@ -1557,14 +1565,15 @@ impl Document {
     /// junk, sparse/reordered composite property tags, and newer/unknown properties.
     pub fn decode_xml(bytes: &[u8]) -> Result<WeakDom, String> {
         let trimmed = strip_bom_and_leading_ws(bytes);
+        let clean = strip_invalid_xml_char_refs(trimmed);
         let read_unknown_opts = || {
             rbx_xml::DecodeOptions::new()
                 .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown)
         };
-        match rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
+        match rbx_xml::from_reader(Cursor::new(clean.as_ref()), read_unknown_opts()) {
             Ok(dom) => Ok(dom),
             Err(first_err) => {
-                if let Some(fixed) = normalize_roblox_xml(trimmed) {
+                if let Some(fixed) = normalize_roblox_xml(clean.as_ref()) {
                     rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts())
                         .map_err(|e| e.to_string())
                 } else {
@@ -1599,6 +1608,19 @@ impl Document {
                             );
                             return Ok(dom);
                         }
+                        if let Some((dom, dropped)) = bisect_drop_failing_props(&salvaged.bytes) {
+                            log::warn!(
+                                "Binary decode salvage recovered after dropping {} failing PROP chunk(s)",
+                                dropped
+                            );
+                            return Ok(dom);
+                        }
+                    } else if let Some((dom, dropped)) = bisect_drop_failing_props(bin_slice) {
+                        log::warn!(
+                            "Binary decode recovered after dropping {} failing PROP chunk(s)",
+                            dropped
+                        );
+                        return Ok(dom);
                     }
                     Err(first_err.to_string())
                 }
@@ -1658,9 +1680,20 @@ impl Document {
                 }
             }
         } else {
-            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
-            Self::decode(&bytes)?
+            let streamed = std::fs::File::open(path)
+                .ok()
+                .and_then(|file| rbx_binary::from_reader(std::io::BufReader::new(file)).ok());
+            match streamed {
+                Some(dom) => {
+                    crate::load_trace::mark("place streamed (binary)");
+                    dom
+                }
+                None => {
+                    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
+                    Self::decode(&bytes)?
+                }
+            }
         };
         crate::load_trace::mark("place parsed");
         let kind = kind_from_ext.unwrap_or_else(|| infer_doc_kind(&dom));
@@ -1833,6 +1866,23 @@ impl Document {
 
     /// Writes only the given instances as a model file.
     pub fn save_selection_to(&self, refs: &[Ref], path: &Path) -> Result<(), String> {
+        let is_lua = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"));
+        if is_lua {
+            let top = self.top_level(refs);
+            if let Some(&r) = top.first() {
+                if let Some(inst) = self.dom.get_by_ref(r) {
+                    if matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                        let src = match inst.properties.get(&ustr("Source")) {
+                            Some(Variant::String(s)) => s.as_bytes(),
+                            _ => b"",
+                        };
+                        return write_atomic(path, src);
+                    }
+                }
+            }
+        }
         let xml = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
@@ -6947,6 +6997,7 @@ fn decompress_binary_chunk<'a>(
     Some(std::borrow::Cow::Owned(decompressed))
 }
 
+#[allow(dead_code)]
 fn inspect_prop_chunk_type(comp_len: u32, uncomp_len: u32, payload: &[u8]) -> Option<u8> {
     if (uncomp_len as usize) < 9 {
         return None;
@@ -7103,6 +7154,8 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
     let mut saw_end = false;
     let mut max_ref: i32 = 0;
     let mut last_prnt_idx: Option<usize> = None;
+    let mut seen_type_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut total_inst_count: u32 = 0;
 
     // Pass 1: parse chunk envelope, filter unknown/unsupported PROP chunks, track max referent.
     while pos < bin_slice.len() {
@@ -7139,6 +7192,8 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
                 let parsed = decompress_binary_chunk(comp_len, uncomp_len, payload)
                     .and_then(|d| parse_inst_chunk(&d));
                 if let Some(ref inst) = parsed {
+                    seen_type_ids.insert(inst.type_id);
+                    total_inst_count = total_inst_count.saturating_add(inst.referents.len() as u32);
                     for &r in &inst.referents {
                         if r > max_ref {
                             max_ref = r;
@@ -7159,9 +7214,18 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
                 break;
             }
             b"PROP" => {
-                if inspect_prop_chunk_type(comp_len, uncomp_len, payload)
-                    .is_some_and(is_supported_binary_prop_type)
-                {
+                let prop_ok = decompress_binary_chunk(comp_len, uncomp_len, payload).is_some_and(|d| {
+                    if d.len() < 8 {
+                        return false;
+                    }
+                    let type_id = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                    let name_len = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize;
+                    let ty_pos = 8usize.saturating_add(name_len);
+                    ty_pos < d.len()
+                        && (seen_type_ids.is_empty() || seen_type_ids.contains(&type_id))
+                        && is_supported_binary_prop_type(d[ty_pos])
+                });
+                if prop_ok {
                     chunks.push(SalvageChunk::Raw(chunk_raw));
                 } else {
                     skipped_props += 1;
@@ -7275,6 +7339,16 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
         synthesized_end = true;
     }
 
+    if !seen_type_ids.is_empty() && out.len() >= 24 {
+        let orig_types = u32::from_le_bytes([out[16], out[17], out[18], out[19]]);
+        let orig_insts = u32::from_le_bytes([out[20], out[21], out[22], out[23]]);
+        let new_types = seen_type_ids.len() as u32;
+        if orig_types != new_types || orig_insts != total_inst_count {
+            out[16..20].copy_from_slice(&new_types.to_le_bytes());
+            out[20..24].copy_from_slice(&total_inst_count.to_le_bytes());
+        }
+    }
+
     if skipped_unknown == 0
         && skipped_props == 0
         && remapped_referents == 0
@@ -7293,6 +7367,113 @@ fn salvage_binary_chunks(bin_slice: &[u8]) -> Option<BinarySalvage> {
         sanitized_prnt,
         synthesized_end,
     })
+}
+
+fn bisect_drop_failing_props(bin_slice: &[u8]) -> Option<(WeakDom, usize)> {
+    if bin_slice.len() < 32 || !bin_slice.starts_with(ROBLOX_BIN_MAGIC) {
+        return None;
+    }
+    let mut chunks: Vec<(&[u8], bool)> = Vec::new();
+    let mut prop_indices: Vec<usize> = Vec::new();
+    let mut pos = 32usize;
+    while pos + 16 <= bin_slice.len() {
+        let tag = &bin_slice[pos..pos + 4];
+        let comp_len = u32::from_le_bytes(bin_slice[pos + 4..pos + 8].try_into().ok()?);
+        let uncomp_len = u32::from_le_bytes(bin_slice[pos + 8..pos + 12].try_into().ok()?);
+        let raw_len = if comp_len > 0 { comp_len as usize } else { uncomp_len as usize };
+        let chunk_end = pos.checked_add(16)?.checked_add(raw_len)?;
+        if chunk_end > bin_slice.len() {
+            break;
+        }
+        let is_prop = tag == b"PROP";
+        if is_prop {
+            prop_indices.push(chunks.len());
+        }
+        chunks.push((&bin_slice[pos..chunk_end], is_prop));
+        pos = chunk_end;
+        if tag == b"END\0" {
+            break;
+        }
+    }
+    if prop_indices.is_empty() {
+        return None;
+    }
+    let build = |skip: &[bool]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(bin_slice.len());
+        buf.extend_from_slice(&bin_slice[..32]);
+        for (i, (raw, _)) in chunks.iter().enumerate() {
+            if !skip[i] {
+                buf.extend_from_slice(raw);
+            }
+        }
+        buf
+    };
+    let mut all_props_skipped = vec![false; chunks.len()];
+    for &idx in &prop_indices {
+        all_props_skipped[idx] = true;
+    }
+    let base_dom = rbx_binary::from_reader(Cursor::new(build(&all_props_skipped))).ok()?;
+    let mut keep = vec![true; chunks.len()];
+    let mut bad: Vec<usize> = Vec::new();
+    let mut work: Vec<Vec<usize>> = vec![prop_indices];
+    let mut steps = 0usize;
+    while let Some(group) = work.pop() {
+        steps += 1;
+        if steps > 1024 {
+            for idx in group {
+                keep[idx] = false;
+                bad.push(idx);
+            }
+            for rem in work.drain(..) {
+                for idx in rem {
+                    keep[idx] = false;
+                    bad.push(idx);
+                }
+            }
+            break;
+        }
+        if group.is_empty() {
+            continue;
+        }
+        let mut test_skip = vec![false; chunks.len()];
+        for (i, &k) in keep.iter().enumerate() {
+            if !k {
+                test_skip[i] = true;
+            }
+        }
+        for &idx in &group {
+            test_skip[idx] = false;
+        }
+        let mut other_skip = vec![true; chunks.len()];
+        for (i, (_, is_prop)) in chunks.iter().enumerate() {
+            if !*is_prop {
+                other_skip[i] = false;
+            }
+        }
+        for &idx in &group {
+            other_skip[idx] = false;
+        }
+        if rbx_binary::from_reader(Cursor::new(build(&other_skip))).is_ok() {
+            continue;
+        }
+        if group.len() == 1 {
+            keep[group[0]] = false;
+            bad.push(group[0]);
+        } else {
+            let mid = group.len() / 2;
+            work.push(group[mid..].to_vec());
+            work.push(group[..mid].to_vec());
+        }
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    let skip: Vec<bool> = keep.iter().map(|&k| !k).collect();
+    if let Ok(dom) = rbx_binary::from_reader(Cursor::new(build(&skip))) {
+        Some((dom, bad.len()))
+    } else {
+        Some((base_dom, bad.len()))
+    }
 }
 
 /// A new ScriptGuid in Studio's form (`{8-4-4-4-12}` upper-case hex, v4).
@@ -7493,4 +7674,85 @@ mod binary_salvage_tests {
         assert!(!workspace_server_authority(&doc));
         assert!(!doc_id_server_authority(doc.id));
     }
+}
+
+
+/// Strips XML 1.0-invalid numeric character references (such as `&#24;` from
+/// Roblox's XML writer in `EmotesDataInternal` or `Text` properties) outside
+/// CDATA sections so `rbx_xml`'s strict XML 1.0 parser can decode `.rbxlx`
+/// files produced by Roblox Studio. Borrows without copying when none exist.
+fn strip_invalid_xml_char_refs(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i = i + 9 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some((end, valid)) = parse_xml_char_ref(bytes, i) {
+                if !valid {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut pos = start + 2;
+    let (radix, first_digit) = match bytes.get(pos) {
+        Some(b'x' | b'X') => {
+            pos += 1;
+            (16u32, pos)
+        }
+        _ => (10u32, pos),
+    };
+    let mut cp: u32 = 0;
+    let mut overflow = false;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b';' {
+            if pos == first_digit {
+                return None;
+            }
+            let valid = !overflow
+                && matches!(
+                    cp,
+                    0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+                );
+            return Some((pos + 1, valid));
+        }
+        let digit = match (radix, b) {
+            (10, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'a'..=b'f') => (b - b'a' + 10) as u32,
+            (16, b'A'..=b'F') => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if !overflow {
+            match cp.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
+                Some(v) => cp = v,
+                None => overflow = true,
+            }
+        }
+        pos += 1;
+    }
+    None
 }

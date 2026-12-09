@@ -556,6 +556,18 @@ impl PluginUi {
         }
     }
 
+    /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
+    /// drawn over the viewport).
+    pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
+        self.core.core_hit_at(p)
+    }
+
+    /// True when a painted or interactive `CoreGui` object (such as a floating
+    /// plugin toolbar or button) covers screen point `p`.
+    pub fn core_gui_at(&self, p: Pos2) -> bool {
+        self.core.core_hit_at(p).is_some()
+    }
+
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
     pub fn collect_viewport_frames(&self, out: &mut HashSet<Ref>) {
         out.extend(self.core.viewport_frames().iter().copied());
@@ -697,6 +709,13 @@ fn str_prop(d: &Document, r: Ref, name: &str) -> String {
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
         _ => String::new(),
     }
+}
+
+/// Whether widget `r` still has a panel: a widget the plugin destroyed
+/// stays in the DataModel (Lua may still hold it) with no parent, and its
+/// panel goes, as in Studio.
+fn widget_alive(d: &Document, r: Ref) -> bool {
+    r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
 }
 
 fn key_name(k: egui::Key) -> Option<&'static str> {
@@ -1050,7 +1069,7 @@ impl Editor {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
-                let alive = s.r.is_some() && doc.exists(s.r);
+                let alive = widget_alive(doc, s.r);
                 let enabled = alive && matches!(doc.prop(s.r, "Enabled"), Some(Variant::Bool(true)));
                 s.enabled = enabled;
                 s.want = enabled && at == front;
@@ -1288,7 +1307,7 @@ impl Editor {
             let drag_rects = slot.gui.direct_drag_rects(rect);
             if !drag_rects.is_empty() {
                 ctx.data_mut(|d| {
-                    d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
+                    d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_plugin_direct_drag_rects"))
                         .extend(drag_rects);
                 });
             }
@@ -1381,19 +1400,26 @@ impl Editor {
                 _ => None,
             })
         });
+        let vp_layer = resp.layer_id;
+        let on_vp_layer = |p: Pos2| {
+            ctx.layer_id_at(p).is_none_or(|l| {
+                l == vp_layer || l.order == egui::Order::Background
+            })
+        };
         let pointer = primary_press_pos
+            .filter(|p| on_vp_layer(*p))
             .or_else(|| resp.hover_pos())
             .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .or_else(|| {
                 if self.plugin_ui.view_buttons[0]
                     || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
                 {
-                    ctx.input(|i| i.pointer.interact_pos())
+                    ctx.input(|i| i.pointer.interact_pos()).filter(|p| on_vp_layer(*p))
                 } else {
                     None
                 }
             })
-            .or(event_pos)
+            .or_else(|| event_pos.filter(|p| on_vp_layer(*p)))
             .filter(|p| rect.contains(*p));
         let prev_xy = self.plugin_ui.view.xy;
         let was_over = prev_xy.is_some();
@@ -1404,7 +1430,8 @@ impl Editor {
         let active_plugin = self.plugins.active_plugin().is_some();
         if let Some(p) = pointer {
             let ray = self.game.cam.ray(rect, p);
-            let xy_rel = [p.x - rect.min.x, p.y - rect.min.y];
+            let core_scale = self.plugin_ui.core.core_scale();
+            let xy_rel = [(p.x - rect.min.x) / core_scale, (p.y - rect.min.y) / core_scale];
             let camera_orbiting = !allow_input
                 || self.game.look_grab.is_some()
                 || self.game.touch.mode() == Some(rustudio_engine::touch_input::Mode::Look);
@@ -3039,7 +3066,7 @@ impl Editor {
                     // SAFETY: the context document stays put during this lookup.
                     let doc = unsafe { &*doc };
                     if let Some(s) = self.plugin_ui.slots.iter().find(|s| {
-                        s.at == at && s.key.starts_with(&prefix) && doc.exists(s.r)
+                        s.at == at && s.key.starts_with(&prefix) && widget_alive(doc, s.r)
                             && (str_prop(doc, s.r, "Title") == wname || str_prop(doc, s.r, "Name") == wname)
                     }) {
                         key = s.key.clone();

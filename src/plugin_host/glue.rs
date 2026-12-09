@@ -112,7 +112,6 @@ impl Editor {
                 }
                 if self.builtin_tools.plugins_enabled {
                     let _ = self.plugins.load_builtins_with_choices(self.builtin_tools);
-                let _ = self.plugins.load_bundled_suite();
                     if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
                         self.plugins.wake_plugin_by_name("ViewSelector");
                     }

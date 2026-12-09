@@ -1100,7 +1100,22 @@ pub fn display_cutout_insets() -> [i32; 4] {
     if sdk_int() < 28 {
         return [0; 4];
     }
-    with_activity(|env, activity| {
+    static FALLBACK_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FALLBACK_PX: [std::sync::atomic::AtomicI32; 4] = [
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+        std::sync::atomic::AtomicI32::new(0),
+    ];
+    if FALLBACK_CACHED.load(std::sync::atomic::Ordering::Relaxed) {
+        return [
+            FALLBACK_PX[0].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[1].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[2].load(std::sync::atomic::Ordering::Relaxed),
+            FALLBACK_PX[3].load(std::sync::atomic::Ordering::Relaxed),
+        ];
+    }
+    let res = with_activity(|env, activity| {
         let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
         let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
         let insets = env
@@ -1133,7 +1148,12 @@ pub fn display_cutout_insets() -> [i32; 4] {
             ])
         }
     })
-    .unwrap_or([0; 4])
+    .unwrap_or([0; 4]);
+    for i in 0..4 {
+        FALLBACK_PX[i].store(res[i], std::sync::atomic::Ordering::Relaxed);
+    }
+    FALLBACK_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    res
 }
 
 /// Requests or releases Android API 26+ pointer capture on RustudioActivity's captureView.
@@ -1192,4 +1212,30 @@ pub fn exit_app() {
         env.call_method(activity, jni_str!("exitApp"), jni_sig!("()V"), &[])?;
         Ok(())
     });
+}
+
+static MCP_FOREGROUND_SERVICE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_mcp_foreground_service_active() -> bool {
+    MCP_FOREGROUND_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_mcp_foreground_service_active(active: bool) {
+    let prev = MCP_FOREGROUND_SERVICE_ACTIVE.swap(active, std::sync::atomic::Ordering::AcqRel);
+    if prev == active {
+        return;
+    }
+    let res = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setMcpForegroundServiceActive"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(active)],
+        )?;
+        Ok(())
+    });
+    if res.is_err() && active {
+        MCP_FOREGROUND_SERVICE_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
 }

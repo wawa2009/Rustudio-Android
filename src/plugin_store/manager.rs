@@ -244,7 +244,7 @@ impl PluginManager {
             loading_name: p.name.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec(&guard) {
-            let _ = super::atomic_write(&self.boot_guard_path(), &bytes);
+            let _ = std::fs::write(self.boot_guard_path(), &bytes);
         }
         self.boot_guard_active = true;
         self.boot_guard_frames = 0;
@@ -392,12 +392,6 @@ impl PluginManager {
 
     /// Once a frame.
     pub fn tick(&mut self, client: Option<SharedClient>, frame_no: u64, can_execute_plugins: bool) {
-        for flag_path in anr_flag_paths(&self.store.root) {
-            if flag_path.exists() {
-                let _ = std::fs::remove_file(&flag_path);
-                self.info("Previous session exited with an ANR; crash log saved and plugins preserved.");
-            }
-        }
         if !self.started && self.loading_on() && can_execute_plugins {
             self.started = true;
             self.queue_startup();
@@ -407,7 +401,7 @@ impl PluginManager {
         if frame_no >= 2 && can_execute_plugins {
             if let Some(p) = self.startup.pop_front() {
                 if !self.runtime.loaded().contains(&p.id) {
-                    if p.kind == PluginKind::Installed && super::verify_model_file(&p.path).is_err() {
+                    if p.kind == PluginKind::Installed && !super::is_valid_model_file(&p.path) {
                         let _ = std::fs::remove_file(&p.path);
                         self.info(format!("Plugin {} payload was damaged; queuing repair", p.name));
                         if let Some(aid) = p.asset_id {
@@ -439,11 +433,12 @@ impl PluginManager {
                 self.clear_boot_guard();
             }
         }
-        if watcher::reload_on_change_setting() {
+        let reload_on_change = watcher::reload_on_change_setting();
+        if reload_on_change {
         if let Some(w) = self.watcher.as_mut() {
             let changes = w.tick();
             if !changes.is_empty() {
-                let lines = watcher::apply(&self.store, self.runtime.as_mut(), &changes, watcher::reload_on_change_setting());
+                let lines = watcher::apply(&self.store, self.runtime.as_mut(), &changes, reload_on_change);
                 for (level, text) in lines {
                     self.lines.push(Line { level, text });
                 }
@@ -1043,17 +1038,39 @@ impl PluginManager {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let bytes = std::fs::read(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
+        let mut head = bytes.as_slice();
+        if let Some(rest) = head.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            head = rest;
+        }
+        while let Some((&b, rest)) = head.split_first() {
+            if b.is_ascii_whitespace() {
+                head = rest;
+            } else {
+                break;
+            }
+        }
         let target_ext = match raw_ext.as_str() {
             "rbxm" => "rbxm",
             "rbxmx" => "rbxmx",
             "lua" | "luau" => "lua",
+            "" | "bin" | "xml" | "txt" | "dat" => {
+                if head.starts_with(b"<roblox!") {
+                    "rbxm"
+                } else if head.starts_with(b"<roblox") || head.starts_with(b"<?xml") || head.starts_with(b"<!--") {
+                    "rbxmx"
+                } else {
+                    return Err(format!(
+                        "Unsupported plugin file type '.{raw_ext}' (expected .rbxm, .rbxmx, .lua, or .luau)"
+                    ));
+                }
+            }
             _ => {
                 return Err(format!(
                     "Unsupported plugin file type '.{raw_ext}' (expected .rbxm, .rbxmx, .lua, or .luau)"
                 ));
             }
         };
-        let bytes = std::fs::read(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
         if matches!(target_ext, "rbxm" | "rbxmx") {
             super::check_model_bytes(&bytes)?;
         }

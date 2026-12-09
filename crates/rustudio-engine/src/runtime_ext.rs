@@ -557,22 +557,33 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     // ReadVoxelChannels, CopyRegion) puts back only such a copy: one made
     // from the saved grid would be flushed as an edit of SmoothGrid, which
     // a Team Create session sends to the server (and it refuses it).
+    let read_only = matches!(
+        name,
+        "ReadVoxels" | "ReadVoxelChannels" | "CopyRegion" | "WorldToCellPreferSolid" | "WorldToCellPreferEmpty"
+    );
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
-            Some((r, v)) if r == this => (v, true),
+            Some((r, v)) if r == this => (TerrainGrid::Own(v), true),
             other => {
                 w.terrain_edit = other;
-                match Voxels::from_dom(&w.d().dom) {
-                    Some(Ok(v)) => (v, false),
-                    _ => (Voxels::empty(), false),
+                if read_only {
+                    drop(w);
+                    query_parts(lua)?;
+                    let shared = terrain_state(lua)?.map(|(_, v, _)| v);
+                    (shared.map_or_else(|| TerrainGrid::Own(Voxels::empty()), TerrainGrid::Shared), false)
+                } else {
+                    match Voxels::from_dom(&w.d().dom) {
+                        Some(Ok(v)) => (TerrainGrid::Own(v), false),
+                        _ => (TerrainGrid::Own(Voxels::empty()), false),
+                    }
                 }
             }
         }
     };
-    let keep_read = |lua: &Lua, voxels: Voxels| -> mlua::Result<()> {
-        if pending {
-            world(lua)?.terrain_edit = Some((this, voxels));
+    let keep_read = |lua: &Lua, voxels: TerrainGrid| -> mlua::Result<()> {
+        if let (true, TerrainGrid::Own(v)) = (pending, voxels) {
+            world(lua)?.terrain_edit = Some((this, v));
         }
         Ok(())
     };
@@ -883,8 +894,36 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
         }
         _ => {}
     }
-    world(lua)?.terrain_edit = Some((this, voxels));
+    if let TerrainGrid::Own(v) = voxels {
+        world(lua)?.terrain_edit = Some((this, v));
+    }
     none()
+}
+
+/// Grid handle for Terrain calls: owned copy for edits, or shared cached decoded
+/// grid from `terrain_state` for read-only calls (upstream 653d24f).
+enum TerrainGrid {
+    Own(rustudio_core::terrain::Voxels),
+    Shared(std::sync::Arc<rustudio_core::terrain::Voxels>),
+}
+
+impl std::ops::Deref for TerrainGrid {
+    type Target = rustudio_core::terrain::Voxels;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            TerrainGrid::Own(v) => v,
+            TerrainGrid::Shared(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for TerrainGrid {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            TerrainGrid::Own(v) => v,
+            TerrainGrid::Shared(_) => unreachable!("terrain edit on read-only shared grid"),
+        }
+    }
 }
 
 /// Writes scripts' terrain edits back to Terrain.SmoothGrid (and
@@ -4617,6 +4656,12 @@ fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::
     let props = layout_props();
     for mark in marks {
         let (r, tree) = match *mark {
+            doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
+                if let Some(p) = name_sorts_siblings(d, r) {
+                    roots.insert(p);
+                }
+                continue;
+            }
             doc::Mark::Prop(r, name) if props.contains(&name) => (r, false),
             doc::Mark::Tree(r) => (r, true),
             _ => continue,
@@ -4635,6 +4680,21 @@ fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::
             roots.insert(r);
         }
     }
+}
+
+/// Parent whose children a renamed GUI object `r` reorders (only under a
+/// UIGridStyleLayout with SortOrder::Name; avoids ~20 ms undrawn scans on rename).
+fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
+    let i = d.dom.get_by_ref(r)?;
+    if !doc::is_a(&i.class, "GuiBase2d") {
+        return None;
+    }
+    let p = i.parent();
+    let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
+        d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
+            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+    });
+    sorted.then_some(p)
 }
 
 fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r: Ref) -> bool {
@@ -4890,6 +4950,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
 
         let mut boxes = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
+        let mut undrawn_left = rustudio_core::mech::GUI_UNDRAWN_READS_PER_PASS;
+        let mut deferred = Vec::new();
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 laid.insert(r);
@@ -4899,11 +4961,17 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             } else {
                 let was_laid = laid.remove(&r);
                 if all || was_laid || w.listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
+                    if undrawn_left == 0 {
+                        deferred.push(r);
+                        continue;
+                    }
+                    undrawn_left -= 1;
                     boxes.push((r, None));
                 }
             }
         }
         w.listen_new.clear();
+        w.listen_new.extend(deferred);
         w.abs_laid = laid;
         for (r, drawn) in boxes {
             // A seeded zero box waits until it is inside a LayerCollector.
@@ -5226,6 +5294,7 @@ fn enum_item(lua: &Lua, en: &str, item: &str) -> mlua::Result<Value> {
 fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let b = |v: bool| Ok(Some(Value::Boolean(v)));
     let touch = crate::touch_input::game_touch();
+    let emul_touch = crate::gui::Gui::device_emulator_is_touch();
     match (class, key) {
         ("UserInputService", "VREnabled") => b(false),
         ("UserInputService", "GamepadEnabled") => b(world(lua)?.input.gamepads != 0),
@@ -5245,16 +5314,16 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("UserInputService", "AccelerometerEnabled") => b(crate::device_sensors::available().0),
         ("UserInputService", "GyroscopeEnabled") => b(crate::device_sensors::available().1),
         ("UserInputService", "KeyboardEnabled") => {
-            b(!touch || (crate::touch_input::kbm_active() && crate::touch_input::has_hardware_keyboard()))
+            b(!touch || (!emul_touch && crate::touch_input::kbm_active() && crate::touch_input::has_hardware_keyboard()))
         }
         ("UserInputService", "MouseEnabled") => {
-            b(!touch || (crate::touch_input::kbm_active() && crate::touch_input::has_hardware_mouse()))
+            b(!touch || (!emul_touch && crate::touch_input::kbm_active() && crate::touch_input::has_hardware_mouse()))
         }
         ("UserInputService", "PreferredInput") => {
             let has_gamepad = world(lua)?.input.gamepads != 0;
             let pref = if has_gamepad {
                 "Gamepad"
-            } else if touch && !crate::touch_input::kbm_active() {
+            } else if touch && (emul_touch || !crate::touch_input::kbm_active()) {
                 "Touch"
             } else {
                 "KeyboardAndMouse"
